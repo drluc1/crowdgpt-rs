@@ -114,25 +114,7 @@ fn parse_target_warmup(md: &Value) -> (u64, bool) {
         ));
         return (0, false);
     }
-    let val = match raw {
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Some(i)
-            } else if let Some(u) = n.as_u64() {
-                i64::try_from(u).ok()
-            } else if let Some(f) = n.as_f64() {
-                if f.is_finite() && f.fract() == 0.0 {
-                    Some(f as i64)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        }
-        Value::String(s) => s.trim().parse::<i64>().ok(),
-        _ => None,
-    };
+    let val = value_as_i64(raw);
     match val {
         Some(v) if (0..=MAX_TARGET_WARMUP_STEPS).contains(&v) => (v as u64, true),
         Some(_) => {
@@ -150,7 +132,8 @@ fn parse_target_warmup(md: &Value) -> (u64, bool) {
     }
 }
 
-fn parse_task_meta(client: &mut Client, md: &Value) -> TaskMeta {
+/// Record the delta codec the coordinator asks for, logging when it changes.
+fn update_server_codec(client: &mut Client, md: &Value) {
     let cross = md.get("crossCheck").and_then(|v| v.as_object());
     let srv_codec = value_string_lower(cross.and_then(|o| o.get("targetDeltaCodec")));
     let srv_engram = value_string_lower(cross.and_then(|o| o.get("targetEngramCodec")));
@@ -179,6 +162,10 @@ fn parse_task_meta(client: &mut Client, md: &Value) -> TaskMeta {
             log_info(&msg);
         }
     }
+}
+
+fn parse_task_meta(md: &Value) -> TaskMeta {
+    let cross = md.get("crossCheck").and_then(|v| v.as_object());
     let mut cohort_mode = cross
         .and_then(|o| o.get("enabled"))
         .and_then(|v| v.as_bool())
@@ -506,7 +493,8 @@ fn run_round_with_heartbeat(
         Some(v) => v,
         None => return Ok(()),
     };
-    let mut meta = parse_task_meta(client, &md);
+    update_server_codec(client, &md);
+    let mut meta = parse_task_meta(&md);
     if meta.tid.is_empty() {
         return Ok(());
     }
@@ -546,7 +534,8 @@ fn run_round_with_heartbeat(
             return Ok(());
         };
         md = md2;
-        meta = parse_task_meta(client, &md);
+        update_server_codec(client, &md);
+        meta = parse_task_meta(&md);
         hb.set_tid(Some(meta.tid.clone()));
         if meta.tid.is_empty() {
             log_warn("Coordinator task metadata missing taskId.");
@@ -1218,4 +1207,122 @@ fn run_round_with_heartbeat(
     }
     upload_delta_file(client, token, &tmp_path, delta_size, &meta_val);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cohort_md(extra: Value) -> Value {
+        let mut cc = json!({
+            "enabled": true,
+            "targetSeed": 42,
+            "targetLocalSteps": 64,
+            "targetBatchSize": 2,
+            "targetAccumSteps": 32,
+            "targetAutocast": "BF16",
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            cc[k] = v.clone();
+        }
+        json!({"taskId": "t-1", "crossCheck": cc})
+    }
+
+    #[test]
+    fn solo_task_uses_defaults() {
+        let m = parse_task_meta(&json!({"taskId": 17, "createdAt": "1700000000000"}));
+        assert_eq!(m.tid, "17");
+        assert!(!m.cohort_mode);
+        assert_eq!(m.cc_seed, None);
+        assert_eq!(m.cc_optim, "any");
+        assert_eq!((m.lr, m.lr_from_server, m.warmup), (DEFAULT_CLIENT_LR, false, 0));
+        assert_eq!(m.created_at, Some(1.7e12));
+    }
+
+    #[test]
+    fn cohort_fields_parse_from_numbers_and_strings() {
+        let m = parse_task_meta(&cohort_md(json!({
+            "targetSeed": "7",
+            "targetBatchSize": 4.0,
+            "targetOptimizer": " AdamW_FP32 ",
+            "targetLr": "3e-4",
+            "targetWarmupSteps": 8,
+        })));
+        assert!(m.cohort_mode);
+        assert_eq!(m.cc_seed, Some(7));
+        assert_eq!(m.cc_steps, Some(64));
+        assert_eq!(m.cc_bs, Some(4));
+        assert_eq!(m.cc_accum, Some(32));
+        assert_eq!(m.cc_autocast.as_deref(), Some("bf16"));
+        assert_eq!(m.cc_optim, "adamw_fp32");
+        assert_eq!((m.lr, m.lr_from_server, m.warmup), (3e-4, true, 8));
+    }
+
+    #[test]
+    fn incomplete_cohort_falls_back_to_solo() {
+        for missing in [
+            "targetSeed",
+            "targetLocalSteps",
+            "targetBatchSize",
+            "targetAccumSteps",
+            "targetAutocast",
+        ] {
+            let mut md = cohort_md(json!({}));
+            md["crossCheck"].as_object_mut().unwrap().remove(missing);
+            let m = parse_task_meta(&md);
+            assert!(!m.cohort_mode, "{missing} missing should disable cohort mode");
+            assert_eq!((m.cc_seed, m.cc_steps, m.cc_bs, m.cc_accum), (None, None, None, None));
+            assert_eq!(m.cc_autocast, None);
+        }
+        // Zero or negative sizes count as missing.
+        assert!(!parse_task_meta(&cohort_md(json!({"targetBatchSize": 0}))).cohort_mode);
+        assert!(!parse_task_meta(&cohort_md(json!({"targetLocalSteps": -1}))).cohort_mode);
+    }
+
+    #[test]
+    fn target_lr_rejects_invalid_values() {
+        let lr = |v: Value| parse_target_lr(&json!({"crossCheck": {"targetLr": v}}));
+        assert_eq!(lr(json!(5e-4)), (5e-4, true));
+        assert_eq!(lr(json!(MAX_TARGET_LR)), (MAX_TARGET_LR, true));
+        for bad in [json!(true), json!(0), json!(-1e-4), json!(0.5), json!("abc"), json!(null)] {
+            assert_eq!(lr(bad.clone()), (DEFAULT_CLIENT_LR, false), "targetLr={bad}");
+        }
+        assert_eq!(parse_target_lr(&json!({})), (DEFAULT_CLIENT_LR, false));
+    }
+
+    #[test]
+    fn target_warmup_rejects_invalid_values() {
+        let w = |v: Value| parse_target_warmup(&json!({"crossCheck": {"targetWarmupSteps": v}}));
+        assert_eq!(w(json!(0)), (0, true));
+        assert_eq!(w(json!(MAX_TARGET_WARMUP_STEPS)), (MAX_TARGET_WARMUP_STEPS as u64, true));
+        assert_eq!(w(json!(4.0)), (4, true));
+        assert_eq!(w(json!(" 6 ")), (6, true));
+        for bad in [json!(MAX_TARGET_WARMUP_STEPS + 1), json!(-1), json!(2.5), json!(true), json!("x")] {
+            assert_eq!(w(bad.clone()), (0, false), "targetWarmupSteps={bad}");
+        }
+    }
+
+    #[test]
+    fn cohort_optimizer_mapping() {
+        assert_eq!(cohort_optimizer("adamw_fp32").unwrap().as_deref(), Some("adamw32"));
+        assert_eq!(cohort_optimizer("adamw32").unwrap().as_deref(), Some("adamw32"));
+        assert_eq!(cohort_optimizer("any").unwrap(), None);
+        assert_eq!(cohort_optimizer("lion").unwrap(), None);
+        let err = cohort_optimizer("adamw8bit").unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<ClientError>(),
+            Some(ClientError::CohortAbort(_))
+        ));
+    }
+
+    #[test]
+    fn vram_estimate_grows_with_batch_size() {
+        use crate::client::{ALLOWED_BATCH_SIZES, estimate_vram_bytes};
+        let est: Vec<u64> = ALLOWED_BATCH_SIZES
+            .iter()
+            .map(|&bs| estimate_vram_bytes(bs, 2048, false))
+            .collect();
+        assert!(est.windows(2).all(|p| p[0] < p[1]));
+        assert!(estimate_vram_bytes(2, 2048, true) < estimate_vram_bytes(2, 2048, false));
+    }
 }
