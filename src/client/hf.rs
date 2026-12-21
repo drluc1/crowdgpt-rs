@@ -489,6 +489,43 @@ fn mtime(path: &Path) -> SystemTime {
         .unwrap_or(UNIX_EPOCH)
 }
 
+/// Remove `<blob>.lock` files (left by the Python client's `filelock`) whose
+/// blob is gone. A lock is removed only while we hold it ourselves, so one
+/// that another process holds is never touched.
+fn prune_orphan_locks(blobs: &Path) {
+    use std::os::fd::AsRawFd;
+    let Ok(rd) = fs::read_dir(blobs) else { return };
+    let mut removed = 0usize;
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some(blob) = name.strip_suffix(".lock") else {
+            continue;
+        };
+        if !blob.ends_with(".safetensors") || blobs.join(blob).exists() {
+            continue;
+        }
+        let part = blobs.join(format!("{blob}.part"));
+        if part.exists() {
+            continue;
+        }
+        let Ok(f) = File::open(&p) else { continue };
+        let fd = f.as_raw_fd();
+        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            continue;
+        }
+        if fs::remove_file(&p).is_ok() {
+            removed += 1;
+        }
+        unsafe { libc::flock(fd, libc::LOCK_UN) };
+    }
+    if removed > 0 {
+        log_info(&format!(
+            "[cache] removed {removed} stale weight lock files"
+        ));
+    }
+}
+
 pub fn prune_hf_cache(state_dir: &Path) {
     let hf_root = state_dir.join("hf_weights");
     if hf_root.is_dir() {
@@ -560,6 +597,7 @@ pub fn prune_hf_cache(state_dir: &Path) {
                 }
             }
         }
+        prune_orphan_locks(&blobs);
         if fs::read_dir(&hf_root)
             .map(|mut it| it.next().is_none())
             .unwrap_or(false)
@@ -615,5 +653,44 @@ pub fn prune_hf_cache(state_dir: &Path) {
                 let _ = fs::remove_file(&p);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn orphan_locks_are_removed_only_when_free() {
+        let dir = std::env::temp_dir().join(format!("crowdgpt-locks-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let touch = |n: &str| File::create(dir.join(n)).unwrap();
+        touch("model__a__1.safetensors");
+        touch("model__a__1.safetensors.lock");
+        touch("model__b__1.safetensors.lock");
+        touch("engram__c__1.safetensors.lock");
+        touch("other.lock");
+        let held = File::open(dir.join("engram__c__1.safetensors.lock")).unwrap();
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+
+        prune_orphan_locks(&dir);
+
+        assert!(
+            dir.join("model__a__1.safetensors.lock").exists(),
+            "blob present"
+        );
+        assert!(
+            !dir.join("model__b__1.safetensors.lock").exists(),
+            "orphan, free"
+        );
+        assert!(
+            dir.join("engram__c__1.safetensors.lock").exists(),
+            "held by another fd"
+        );
+        assert!(dir.join("other.lock").exists(), "not a weight lock");
+        drop(held);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
