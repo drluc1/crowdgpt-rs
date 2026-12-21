@@ -556,14 +556,14 @@ pub fn fetch_task_metadata(
                 log_info(&format!("{msg} (waiting for peers)"));
             } else {
                 let d = r.detail();
-                log_info(&format!(
-                    "{}",
-                    if d.is_empty() {
+                log_info(
+                    &(if d.is_empty() {
                         "waiting for available work".to_string()
                     } else {
                         d
-                    }
-                ));
+                    })
+                    .to_string(),
+                );
             }
             if !interruptible_sleep(10.0, hb) {
                 return Ok(None);
@@ -583,7 +583,7 @@ pub fn fetch_task_metadata(
                     if let (Some(f), Some(t)) = (fill, total) {
                         log_info(&format!("Pool matchmaking {f}/{t} (waiting for peers)"));
                     } else if let Some(msg) = md.get("message").and_then(|v| v.as_str()) {
-                        log_info(&format!("{msg}"));
+                        log_info(msg);
                     }
                     if !interruptible_sleep(10.0, hb) {
                         return Ok(None);
