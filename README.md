@@ -23,16 +23,40 @@ What one `micro_step` does:
   finite guard, engram sparse Adam (`lr=1e-4, betas=(0.9,0.999)`), and the
   `_wte_project_step` shared-component projection (`beta=0.1`).
 
+## Requirements
+
+- **Linux** (x86_64) and Rust 1.85 or newer (edition 2024).
+- **An NVIDIA GPU with compute capability 5.0 to 9.0**: Maxwell, Pascal, Volta,
+  Turing, Ampere, Ada and Hopper (GTX 900/10 series, RTX 20/30/40 series and the
+  matching data-centre cards). The kernels are compiled at runtime by NVRTC for
+  the GPU it finds, so there is no per-card build.
+  Blackwell cards (RTX 50 series, compute capability 10.x/12.x) are **not
+  supported yet**: NVRTC 12.4 cannot target them.
+- **A driver for CUDA 12.4 or newer** (R550+).
+- **About 7 GB of free VRAM**: weights and gradients stay on the GPU in fp32.
+  The benchmark peaks at 6.4 GB at batch 2 × 2048 tokens; the client picks the
+  batch size from the memory it finds free.
+- **NVRTC 12.4 and cuBLAS 12.4.** They are not linked at build time: `run.sh`
+  loads them from the `nvidia` pip packages. If you already run the Python
+  CrowdGPT client, its venv is found automatically. Otherwise:
+
+  ```bash
+  python3 -m venv ~/cuda124
+  ~/cuda124/bin/pip install "nvidia-cuda-nvrtc-cu12==12.4.*" "nvidia-cublas-cu12==12.4.*"
+  export CROWDGPT_NVIDIA_DIR=$(echo ~/cuda124/lib/python3*/site-packages/nvidia)
+  ```
+
+So far it has only been tested on a GTX 1080 Ti (sm_61).
+
 ## Build and run
 
-The GPU is a GTX 1080 Ti (sm_61). The system `nvcc` is too new for sm_61, so
-kernels are compiled at runtime by **NVRTC 12.4** from the crowdgpt venv, and
-cuBLAS 12.4 comes from the same venv. `run.sh` sets `LD_LIBRARY_PATH` (with a
-small shim for the unversioned `libnvrtc.so` / `libcublas*.so` names) and runs
-the release binary.
+`run.sh` sets `LD_LIBRARY_PATH` to the CUDA 12.4 libraries (with a small shim
+for the unversioned `libnvrtc.so` / `libcublas*.so` names) and runs the release
+binary.
 
 ```bash
-cd ~/crowdgpt-rs
+git clone https://github.com/jpmlima/crowdgpt-rs
+cd crowdgpt-rs
 cargo build --release
 cargo test --release
 ```
