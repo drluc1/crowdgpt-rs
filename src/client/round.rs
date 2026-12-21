@@ -6,27 +6,28 @@ use anyhow::{Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::backend::Precision;
 use crate::client::hf::fetch_weights_from_hf;
 use crate::client::net::{Heartbeat, fetch_task, fetch_task_metadata, wait_for_round};
 use crate::client::upload::upload_delta_file;
 use crate::client::{
     CAL_MAX_MICRO_HARD, CAL_MIN_MICRO, CAL_TIME_BUDGET, Client, ClientError, DATASET_REPO_ID,
-    DEFAULT_CLIENT_LR, EXPECTED_ENGRAM_BYTES, EXPECTED_MODEL_BYTES, EXPECTED_WEIGHT_BYTES,
-    MAX_TARGET_LR, MAX_TARGET_WARMUP_STEPS, NONFINITE_STEP_LIMIT, ServerCodec,
-    THROUGHPUT_MIN_TRAIN_S, UPLOAD_BUFFER_MIN, err_cohort_abort, err_coordinator, hash_seed,
-    log_info, log_warn, record_throughput, round_to,
+    DEFAULT_CLIENT_LR, EXPECTED_ENGRAM_BYTES, EXPECTED_MODEL_BYTES, MAX_TARGET_LR,
+    MAX_TARGET_WARMUP_STEPS, NONFINITE_STEP_LIMIT, ServerCodec, THROUGHPUT_MIN_TRAIN_S,
+    UPLOAD_BUFFER_MIN, err_cohort_abort, err_coordinator, hash_seed, log_info, log_warn,
+    record_throughput, round_to,
 };
 use crate::data::StreamingShardDataset;
 use crate::delta::{
-    SparseConfig, build_spk1_block, build_spk2_block, engram_q4_encode_rows, f32_to_bf16,
-    round_ties_even, select_rows_by_mass, write_delta_file, write_dense_delta_file, write_ngd1,
+    SparseConfig, SparseStats, build_spk1_block, build_spk2_block, engram_q4_encode_rows,
+    f32_to_bf16, round_ties_even, select_rows_by_mass, write_delta_file, write_dense_delta_file,
+    write_ngd1,
 };
 use crate::engine::Engine;
 use crate::params::{DIM, EXPECTED_ENGRAM_NUMEL, EXPECTED_MODEL_NUMEL, FlatSafetensors};
 
 struct TaskMeta {
     tid: String,
-    gs: Option<Value>,
     sl: usize,
     cohort_mode: bool,
     cc_seed: Option<i64>,
@@ -269,7 +270,6 @@ fn parse_task_meta(md: &Value) -> TaskMeta {
                     .unwrap_or_else(|| v.to_string())
             })
             .unwrap_or_default(),
-        gs: md.get("globalStep").cloned(),
         sl: 2048,
         cohort_mode,
         cc_seed,
@@ -433,18 +433,368 @@ fn sparse_min_entries() -> usize {
         .unwrap_or(1)
 }
 
-const _: () = {
-    // Keep the weight-byte constants referenced for validation below.
-    let _ = EXPECTED_WEIGHT_BYTES;
-    let _ = EXPECTED_ENGRAM_BYTES;
-    let _ = EXPECTED_MODEL_BYTES;
-};
-
 fn now_unix_nanos() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0)
+}
+
+/// What a round trains on: the task metadata and the base weights.
+struct RoundInputs {
+    md: Value,
+    meta: TaskMeta,
+    optim_mode: Option<String>,
+    model_base: FlatSafetensors,
+    engram_base: Option<FlatSafetensors>,
+}
+
+/// Fetch the task metadata and its base weights, from Hugging Face when the
+/// task points there and from the coordinator stream otherwise. `None` means
+/// there is nothing to train this round.
+fn load_task_and_weights(
+    client: &mut Client,
+    token: Option<&str>,
+    hb: &Heartbeat,
+) -> Result<Option<RoundInputs>> {
+    log_info("Fetching task metadata...");
+    let mut md = match fetch_task_metadata(client, token, Some(hb))? {
+        Some(v) => v,
+        None => return Ok(None),
+    };
+    update_server_codec(client, &md);
+    let mut meta = parse_task_meta(&md);
+    if meta.tid.is_empty() {
+        return Ok(None);
+    }
+    hb.set_tid(Some(meta.tid.clone()));
+    let mut optim_mode = cohort_optimizer(&meta.cc_optim)?;
+    let mut model_base: Option<FlatSafetensors> = None;
+    let mut engram_base: Option<FlatSafetensors> = None;
+    let engram_active = client.engram_active;
+
+    if client.cfg.use_hf_weights {
+        let src = md
+            .get("weights")
+            .and_then(|w| w.get("source"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if src == "huggingface" {
+            log_info("Checking weights on Hugging Face...");
+            match fetch_weights_from_hf(client, &md, Some(hb)) {
+                Ok((m, e)) => {
+                    model_base = Some(m);
+                    engram_base = e;
+                }
+                Err(e) => {
+                    if hb.should_stop() {
+                        return Ok(None);
+                    }
+                    log_warn(&format!("Hugging Face weight download failed: {e}"));
+                    log_warn("Falling back to coordinator weight stream...");
+                }
+            }
+        }
+    }
+    if model_base.is_none() || (engram_active && engram_base.is_none()) {
+        log_info("Downloading weights from coordinator...");
+        let fetched = fetch_task(client, token, Some(hb))?;
+        let Some((md2, wb)) = fetched else {
+            return Ok(None);
+        };
+        md = md2;
+        update_server_codec(client, &md);
+        meta = parse_task_meta(&md);
+        hb.set_tid(Some(meta.tid.clone()));
+        if meta.tid.is_empty() {
+            log_warn("Coordinator task metadata missing taskId.");
+            return Ok(None);
+        }
+        optim_mode = cohort_optimizer(&meta.cc_optim)?;
+        let needed = EXPECTED_MODEL_BYTES
+            + if engram_active {
+                EXPECTED_ENGRAM_BYTES
+            } else {
+                0
+            };
+        if wb.len() < needed {
+            bail!(
+                "Incomplete coordinator payload: got {}, expected {needed}",
+                wb.len()
+            );
+        }
+        let mut wb = wb;
+        let eng = if engram_active {
+            let mut rest = wb.split_off(EXPECTED_MODEL_BYTES);
+            rest.truncate(EXPECTED_ENGRAM_BYTES);
+            Some(FlatSafetensors::from_bf16_le_bytes(
+                rest,
+                EXPECTED_ENGRAM_NUMEL,
+            )?)
+        } else {
+            None
+        };
+        wb.truncate(EXPECTED_MODEL_BYTES);
+        let mb = FlatSafetensors::from_bf16_le_bytes(wb, EXPECTED_MODEL_NUMEL)?;
+        model_base = Some(mb);
+        engram_base = eng;
+    }
+    let Some(model_base) = model_base else {
+        bail!("no model weights were loaded");
+    };
+    Ok(Some(RoundInputs {
+        md,
+        meta,
+        optim_mode,
+        model_base,
+        engram_base,
+    }))
+}
+
+/// The precision for this round: the client's own, unless a cohort task asks
+/// for another. `None` means the cohort needs bf16 and this GPU cannot run it.
+fn round_precision(client: &Client, meta: &TaskMeta) -> Option<Precision> {
+    let mut precision = client.precision;
+    if meta.cohort_mode {
+        match meta.cc_autocast.as_deref() {
+            Some("bf16") => {
+                if !client.gpu.supports_bf16() {
+                    log_info(&format!(
+                        "[COHORT] cannot reach bf16 on {} — aborting round",
+                        client.backend_kind.label()
+                    ));
+                    return None;
+                }
+                precision = crate::backend::Precision::Bf16;
+            }
+            Some("fp32") => {
+                if precision == crate::backend::Precision::Bf16 {
+                    log_info("[COHORT] server requires fp32 — disabling autocast");
+                }
+                precision = crate::backend::Precision::Fp32;
+            }
+            _ => {}
+        }
+    }
+
+    Some(precision)
+}
+
+/// Select the engram rows that carry most of the update mass and encode their
+/// deltas with `engram_codec` (`q4` or `bf16`). Returns (row indices, bytes).
+fn encode_engram_delta(
+    engine: &Engine,
+    engram_base: Option<&FlatSafetensors>,
+    engram_codec: &str,
+) -> Result<(Vec<u32>, Vec<u8>)> {
+    let mut engram_idx: Vec<u32> = Vec::new();
+    let mut engram_vals: Vec<u8> = Vec::new();
+    {
+        if let Some(eb) = engram_base {
+            let dim = DIM;
+            let nrows = EXPECTED_ENGRAM_NUMEL / dim;
+            let max_frac = parse_sparse_env_float("CROWDGPT_ENGRAM_DELTA_MAX_FRAC", 0.10);
+            let mass_frac = parse_sparse_env_float("CROWDGPT_ENGRAM_DELTA_MASS", 0.995);
+            let mut masses = vec![0.0f64; nrows];
+            let chunk_rows = 1024usize;
+            let mut base_buf = vec![0f32; chunk_rows * dim];
+            let mut r0 = 0usize;
+            while r0 < nrows {
+                let cnt = chunk_rows.min(nrows - r0);
+                eb.read_f32(r0 * dim, &mut base_buf[..cnt * dim])?;
+                for r in 0..cnt {
+                    let row = r0 + r;
+                    let trow = &engine.engram_table[row * dim..(row + 1) * dim];
+                    let brow = &base_buf[r * dim..(r + 1) * dim];
+                    let mut m = 0.0f64;
+                    for d in 0..dim {
+                        m += (trow[d] - brow[d]).abs() as f64;
+                    }
+                    masses[row] = m;
+                }
+                r0 += cnt;
+            }
+            let (selected, covered, omitted) = select_rows_by_mass(&masses, max_frac, mass_frac);
+            if !selected.is_empty() {
+                let n = selected.len();
+                let row_bytes = if engram_codec == "q4" {
+                    crate::delta::engram_q4_row_bytes(dim)
+                } else {
+                    dim * 2
+                };
+                log_info(&format!(
+                    "[ENGRAM] {n} rows ({:.2}% of table, {:.1} MB {engram_codec}) cover {:.2}% of update mass{}",
+                    n as f64 / nrows as f64 * 100.0,
+                    n as f64 * row_bytes as f64 / 1024.0 / 1024.0,
+                    covered * 100.0,
+                    if omitted > 1e-4 {
+                        format!(
+                            " [cap {:.0}% cut {:.2}%]",
+                            max_frac * 100.0,
+                            omitted * 100.0
+                        )
+                    } else {
+                        String::new()
+                    }
+                ));
+                let mut rows_f32 = vec![0f32; n * dim];
+                let mut b = vec![0f32; dim];
+                for (k, &row) in selected.iter().enumerate() {
+                    eb.read_f32(row * dim, &mut b)?;
+                    let trow = &engine.engram_table[row * dim..(row + 1) * dim];
+                    for d in 0..dim {
+                        rows_f32[k * dim + d] = trow[d] - b[d];
+                    }
+                    engram_idx.push(row as u32);
+                }
+                if engram_codec == "q4" {
+                    engram_vals = engram_q4_encode_rows(&rows_f32, n, dim)?;
+                } else {
+                    engram_vals = Vec::with_capacity(n * dim * 2);
+                    for &v in &rows_f32 {
+                        engram_vals.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+                    }
+                }
+                log_info(&format!(
+                    "[ENGRAM] uploading {} sparse row updates ({engram_codec})",
+                    engram_idx.len()
+                ));
+            }
+        }
+    }
+    Ok((engram_idx, engram_vals))
+}
+
+/// The encoded base-weight delta. The dense and NGD1 codecs are written
+/// straight to the file, so for them `block` stays empty.
+struct BaseDelta {
+    codec: &'static str,
+    block: Vec<u8>,
+    meta: Map<String, Value>,
+    sparse_stats: Option<SparseStats>,
+    sparse_frac: f64,
+}
+
+/// Choose the base delta codec (`sparse`, `ngd1` or dense `off`) and build the
+/// sparse block when that is the one chosen. NGD1 cannot carry engram rows.
+fn encode_base_delta(
+    client: &Client,
+    engine: &Engine,
+    model_base: &FlatSafetensors,
+    has_engram: bool,
+) -> Result<BaseDelta> {
+    let codec_want = effective_codec(client);
+    let codec: &'static str;
+    let mut block: Vec<u8> = Vec::new();
+    let mut base_meta = Map::new();
+    let mut sparse_stats = None;
+    let mut sparse_frac_used = 0.0f64;
+    if codec_want == "sparse" {
+        codec = "sparse";
+        sparse_frac_used = sparse_fraction(client);
+        let cfg = SparseConfig::new(sparse_frac_used, sparse_min_entries(), true)
+            .unwrap_or_else(|_| SparseConfig::default());
+        if client.sparse_container == "sk1" {
+            let (b, st) = build_spk1_block(&engine.w_host, model_base, &engine.params.offs, &cfg)?;
+            block = b;
+            sparse_stats = Some(st);
+        } else {
+            let (b, st) = build_spk2_block(&engine.w_host, model_base, &cfg)?;
+            block = b;
+            sparse_stats = Some(st);
+        }
+        let st = sparse_stats.as_ref().unwrap();
+        base_meta.insert("baseCodec".into(), json!("sparse"));
+        base_meta.insert("baseBytes".into(), json!(block.len()));
+        base_meta.insert("baseCount".into(), json!(st.emitted));
+    } else if codec_want == "ngd1" && !has_engram {
+        codec = "ngd1";
+    } else {
+        codec = "off";
+    }
+    Ok(BaseDelta {
+        codec,
+        block,
+        meta: base_meta,
+        sparse_stats,
+        sparse_frac: sparse_frac_used,
+    })
+}
+
+/// Write the submit header and the delta to `tmp_path`, removing the file if
+/// writing fails, and log its size. Returns the file size in bytes.
+#[allow(clippy::too_many_arguments)]
+fn write_delta(
+    tmp_path: &std::path::Path,
+    header_bytes: &[u8],
+    base: &BaseDelta,
+    engine: &Engine,
+    model_base: &FlatSafetensors,
+    engram_idx: &[u32],
+    engram_vals: &[u8],
+    sparse_container: &str,
+) -> Result<u64> {
+    let write_res: Result<u64> = (|| match base.codec {
+        "sparse" => write_delta_file(
+            tmp_path,
+            header_bytes,
+            &base.block,
+            engram_idx,
+            engram_vals,
+            6,
+        ),
+        "ngd1" => {
+            use std::io::Write;
+            let mut f = std::fs::File::create(tmp_path)?;
+            f.write_all(header_bytes)?;
+            write_ngd1(&mut f, &engine.w_host, model_base)?;
+            f.flush()?;
+            Ok(std::fs::metadata(tmp_path)?.len())
+        }
+        _ => write_dense_delta_file(
+            tmp_path,
+            header_bytes,
+            &engine.w_host,
+            model_base,
+            engram_idx,
+            engram_vals,
+            6,
+        ),
+    })();
+    let delta_size = match write_res {
+        Ok(sz) => sz,
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp_path);
+            return Err(e);
+        }
+    };
+    match base.codec {
+        "sparse" => {
+            if let Some(st) = base.sparse_stats.as_ref() {
+                let m = if st.mass > 0.0 {
+                    st.mass_sent / st.mass
+                } else {
+                    0.0
+                };
+                log_info(&format!(
+                    "[CODEC] {} {:.1}%: {}/{} entries ({:.1}% of |delta|), {:.1} MB, 2-bit error {:.1}% of sent values",
+                    sparse_container,
+                    base.sparse_frac * 100.0,
+                    st.emitted,
+                    st.coords,
+                    m * 100.0,
+                    delta_size as f64 / 1024.0 / 1024.0,
+                    st.quant_error() * 100.0
+                ));
+            }
+        }
+        "ngd1" => log_info(&format!(
+            "[CODEC] ngd1 payload {:.1} MB",
+            delta_size as f64 / 1024.0 / 1024.0
+        )),
+        _ => {}
+    }
+    Ok(delta_size)
 }
 
 pub fn run_single_round(client: &mut Client, token: Option<&str>) -> Result<()> {
@@ -488,112 +838,21 @@ fn run_round_with_heartbeat(
     rs: &Value,
     hb: &Heartbeat,
 ) -> Result<()> {
-    log_info("Fetching task metadata...");
-    let mut md = match fetch_task_metadata(client, token, Some(hb))? {
-        Some(v) => v,
-        None => return Ok(()),
-    };
-    update_server_codec(client, &md);
-    let mut meta = parse_task_meta(&md);
-    if meta.tid.is_empty() {
+    let Some(RoundInputs {
+        md,
+        meta,
+        optim_mode,
+        model_base,
+        engram_base,
+    }) = load_task_and_weights(client, token, hb)?
+    else {
         return Ok(());
-    }
-    hb.set_tid(Some(meta.tid.clone()));
-    let mut optim_mode = cohort_optimizer(&meta.cc_optim)?;
-    let mut model_base: Option<FlatSafetensors> = None;
-    let mut engram_base: Option<FlatSafetensors> = None;
+    };
     let engram_active = client.engram_active;
 
-    if client.cfg.use_hf_weights {
-        let src = md
-            .get("weights")
-            .and_then(|w| w.get("source"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if src == "huggingface" {
-            log_info("Checking weights on Hugging Face...");
-            match fetch_weights_from_hf(client, &md, Some(hb)) {
-                Ok((m, e)) => {
-                    model_base = Some(m);
-                    engram_base = e;
-                }
-                Err(e) => {
-                    if hb.should_stop() {
-                        return Ok(());
-                    }
-                    log_warn(&format!("Hugging Face weight download failed: {e}"));
-                    log_warn("Falling back to coordinator weight stream...");
-                }
-            }
-        }
-    }
-    if model_base.is_none() || (engram_active && engram_base.is_none()) {
-        log_info("Downloading weights from coordinator...");
-        let fetched = fetch_task(client, token, Some(hb))?;
-        let Some((md2, wb)) = fetched else {
-            return Ok(());
-        };
-        md = md2;
-        update_server_codec(client, &md);
-        meta = parse_task_meta(&md);
-        hb.set_tid(Some(meta.tid.clone()));
-        if meta.tid.is_empty() {
-            log_warn("Coordinator task metadata missing taskId.");
-            return Ok(());
-        }
-        optim_mode = cohort_optimizer(&meta.cc_optim)?;
-        let needed = EXPECTED_MODEL_BYTES
-            + if engram_active {
-                EXPECTED_ENGRAM_BYTES
-            } else {
-                0
-            };
-        if wb.len() < needed {
-            bail!(
-                "Incomplete coordinator payload: got {}, expected {needed}",
-                wb.len()
-            );
-        }
-        let mut wb = wb;
-        let eng = if engram_active {
-            let mut rest = wb.split_off(EXPECTED_MODEL_BYTES);
-            rest.truncate(EXPECTED_ENGRAM_BYTES);
-            Some(FlatSafetensors::from_bf16_le_bytes(
-                rest,
-                EXPECTED_ENGRAM_NUMEL,
-            )?)
-        } else {
-            None
-        };
-        wb.truncate(EXPECTED_MODEL_BYTES);
-        let mb = FlatSafetensors::from_bf16_le_bytes(wb, EXPECTED_MODEL_NUMEL)?;
-        model_base = Some(mb);
-        engram_base = eng;
-    }
-    let model_base = model_base.unwrap();
-
-    let mut precision = client.precision;
-    if meta.cohort_mode {
-        match meta.cc_autocast.as_deref() {
-            Some("bf16") => {
-                if !client.gpu.supports_bf16() {
-                    log_info(&format!(
-                        "[COHORT] cannot reach bf16 on {} — aborting round",
-                        client.backend_kind.label()
-                    ));
-                    return Ok(());
-                }
-                precision = crate::backend::Precision::Bf16;
-            }
-            Some("fp32") => {
-                if precision == crate::backend::Precision::Bf16 {
-                    log_info("[COHORT] server requires fp32 — disabling autocast");
-                }
-                precision = crate::backend::Precision::Fp32;
-            }
-            _ => {}
-        }
-    }
+    let Some(precision) = round_precision(client, &meta) else {
+        return Ok(());
+    };
 
     let sl = meta.sl;
     let beta = emb_shared_beta(meta.created_at);
@@ -968,114 +1227,17 @@ fn run_round_with_heartbeat(
 
     // ---- Engram sparse delta ----
     let engram_codec = effective_engram_codec(client);
-    let mut engram_idx: Vec<u32> = Vec::new();
-    let mut engram_vals: Vec<u8> = Vec::new();
-    if engram_active {
-        if let Some(eb) = engram_base.as_ref() {
-            let dim = DIM;
-            let nrows = EXPECTED_ENGRAM_NUMEL / dim;
-            let max_frac = parse_sparse_env_float("CROWDGPT_ENGRAM_DELTA_MAX_FRAC", 0.10);
-            let mass_frac = parse_sparse_env_float("CROWDGPT_ENGRAM_DELTA_MASS", 0.995);
-            let mut masses = vec![0.0f64; nrows];
-            let chunk_rows = 1024usize;
-            let mut base_buf = vec![0f32; chunk_rows * dim];
-            let mut r0 = 0usize;
-            while r0 < nrows {
-                let cnt = chunk_rows.min(nrows - r0);
-                eb.read_f32(r0 * dim, &mut base_buf[..cnt * dim])?;
-                for r in 0..cnt {
-                    let row = r0 + r;
-                    let trow = &engine.engram_table[row * dim..(row + 1) * dim];
-                    let brow = &base_buf[r * dim..(r + 1) * dim];
-                    let mut m = 0.0f64;
-                    for d in 0..dim {
-                        m += (trow[d] - brow[d]).abs() as f64;
-                    }
-                    masses[row] = m;
-                }
-                r0 += cnt;
-            }
-            let (selected, covered, omitted) = select_rows_by_mass(&masses, max_frac, mass_frac);
-            if !selected.is_empty() {
-                let n = selected.len();
-                let row_bytes = if engram_codec == "q4" {
-                    crate::delta::engram_q4_row_bytes(dim)
-                } else {
-                    dim * 2
-                };
-                log_info(&format!(
-                    "[ENGRAM] {n} rows ({:.2}% of table, {:.1} MB {engram_codec}) cover {:.2}% of update mass{}",
-                    n as f64 / nrows as f64 * 100.0,
-                    n as f64 * row_bytes as f64 / 1024.0 / 1024.0,
-                    covered * 100.0,
-                    if omitted > 1e-4 {
-                        format!(
-                            " [cap {:.0}% cut {:.2}%]",
-                            max_frac * 100.0,
-                            omitted * 100.0
-                        )
-                    } else {
-                        String::new()
-                    }
-                ));
-                let mut rows_f32 = vec![0f32; n * dim];
-                let mut b = vec![0f32; dim];
-                for (k, &row) in selected.iter().enumerate() {
-                    eb.read_f32(row * dim, &mut b)?;
-                    let trow = &engine.engram_table[row * dim..(row + 1) * dim];
-                    for d in 0..dim {
-                        rows_f32[k * dim + d] = trow[d] - b[d];
-                    }
-                    engram_idx.push(row as u32);
-                }
-                if engram_codec == "q4" {
-                    engram_vals = engram_q4_encode_rows(&rows_f32, n, dim)?;
-                } else {
-                    engram_vals = Vec::with_capacity(n * dim * 2);
-                    for &v in &rows_f32 {
-                        engram_vals.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
-                    }
-                }
-                log_info(&format!(
-                    "[ENGRAM] uploading {} sparse row updates ({engram_codec})",
-                    engram_idx.len()
-                ));
-            }
-        }
-    }
+    let (engram_idx, engram_vals) = encode_engram_delta(
+        &engine,
+        engram_base.as_ref().filter(|_| engram_active),
+        &engram_codec,
+    )?;
     let has_engram = !engram_idx.is_empty();
     let engram_sparse_count = engram_idx.len();
 
     // ---- Base delta codec ----
-    let codec_want = effective_codec(client);
-    let codec: &str;
-    let mut block: Vec<u8> = Vec::new();
-    let mut base_meta = Map::new();
-    let mut sparse_stats = None;
-    let mut sparse_frac_used = 0.0f64;
-    if codec_want == "sparse" {
-        codec = "sparse";
-        sparse_frac_used = sparse_fraction(client);
-        let cfg = SparseConfig::new(sparse_frac_used, sparse_min_entries(), true)
-            .unwrap_or_else(|_| SparseConfig::default());
-        if client.sparse_container == "sk1" {
-            let (b, st) = build_spk1_block(&engine.w_host, &model_base, &engine.params.offs, &cfg)?;
-            block = b;
-            sparse_stats = Some(st);
-        } else {
-            let (b, st) = build_spk2_block(&engine.w_host, &model_base, &cfg)?;
-            block = b;
-            sparse_stats = Some(st);
-        }
-        let st = sparse_stats.as_ref().unwrap();
-        base_meta.insert("baseCodec".into(), json!("sparse"));
-        base_meta.insert("baseBytes".into(), json!(block.len()));
-        base_meta.insert("baseCount".into(), json!(st.emitted));
-    } else if codec_want == "ngd1" && !has_engram {
-        codec = "ngd1";
-    } else {
-        codec = "off";
-    }
+    let base = encode_base_delta(client, &engine, &model_base, has_engram)?;
+    let codec = base.codec;
 
     // ---- Submit metadata ----
     let diloco_inner: i64 = std::env::var("CROWDGPT_DILOCO_INNER")
@@ -1094,7 +1256,7 @@ fn run_round_with_heartbeat(
     obj.insert("engramSparseCount".into(), json!(engram_sparse_count));
     obj.insert("engramCodec".into(), json!(engram_codec));
     obj.insert("deltaCodec".into(), json!(codec));
-    for (k, v) in base_meta {
+    for (k, v) in base.meta.clone() {
         obj.insert(k, v);
     }
     obj.insert("paradigm".into(), json!("backprop"));
@@ -1124,7 +1286,6 @@ fn run_round_with_heartbeat(
     );
     obj.insert("lossStd".into(), json!(fl_std));
     obj.insert("lossSamples".into(), json!(round_loss_count));
-    let _ = meta.gs;
     let meta_val = Value::Object(obj);
     let pl = serde_json::to_string(&meta_val)?;
     let mut header_bytes = Vec::with_capacity(4 + pl.len());
@@ -1137,66 +1298,16 @@ fn run_round_with_heartbeat(
         std::process::id(),
         now_unix_nanos()
     ));
-    let write_res: Result<u64> = (|| match codec {
-        "sparse" => write_delta_file(
-            &tmp_path,
-            &header_bytes,
-            &block,
-            &engram_idx,
-            &engram_vals,
-            6,
-        ),
-        "ngd1" => {
-            use std::io::Write;
-            let mut f = std::fs::File::create(&tmp_path)?;
-            f.write_all(&header_bytes)?;
-            write_ngd1(&mut f, &engine.w_host, &model_base)?;
-            f.flush()?;
-            Ok(std::fs::metadata(&tmp_path)?.len())
-        }
-        _ => write_dense_delta_file(
-            &tmp_path,
-            &header_bytes,
-            &engine.w_host,
-            &model_base,
-            &engram_idx,
-            &engram_vals,
-            6,
-        ),
-    })();
-    let delta_size = match write_res {
-        Ok(sz) => sz,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-    };
-    match codec {
-        "sparse" => {
-            if let Some(st) = sparse_stats.as_ref() {
-                let m = if st.mass > 0.0 {
-                    st.mass_sent / st.mass
-                } else {
-                    0.0
-                };
-                log_info(&format!(
-                    "[CODEC] {} {:.1}%: {}/{} entries ({:.1}% of |delta|), {:.1} MB, 2-bit error {:.1}% of sent values",
-                    client.sparse_container,
-                    sparse_frac_used * 100.0,
-                    st.emitted,
-                    st.coords,
-                    m * 100.0,
-                    delta_size as f64 / 1024.0 / 1024.0,
-                    st.quant_error() * 100.0
-                ));
-            }
-        }
-        "ngd1" => log_info(&format!(
-            "[CODEC] ngd1 payload {:.1} MB",
-            delta_size as f64 / 1024.0 / 1024.0
-        )),
-        _ => {}
-    }
+    let delta_size = write_delta(
+        &tmp_path,
+        &header_bytes,
+        &base,
+        &engine,
+        &model_base,
+        &engram_idx,
+        &engram_vals,
+        &client.sparse_container,
+    )?;
 
     // Hand the delta to the uploader only if no refusal arrived before commit.
     if !hb.commit() {
