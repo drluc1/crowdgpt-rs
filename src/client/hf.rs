@@ -441,7 +441,7 @@ pub fn fetch_weights_from_hf(
                 .map(|c| c.chars().take(10).collect::<String>())
                 .unwrap_or_else(|| format!("rev {revision}"));
             log_info(&format!(
-                "♻️ {} unchanged on Hugging Face ({id}…): using cached copy, no download",
+                "{} unchanged on Hugging Face ({id}…): using cached copy, no download",
                 j.label
             ));
         }

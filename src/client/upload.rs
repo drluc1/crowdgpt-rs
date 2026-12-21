@@ -72,7 +72,7 @@ fn await_async_finalize(
                     }
                     if !told {
                         log_info(
-                            "⏳ Server is finishing the upload in the background; waiting for its result...",
+                            "Server is finishing the upload in the background; waiting for its result...",
                         );
                         told = true;
                     }
@@ -160,7 +160,7 @@ fn finalize_chunked_upload(
             }
             if !told {
                 log_info(&format!(
-                    "⏳ The server is still finalizing this upload from the attempt that timed out; checking every {}s for up to {} min",
+                    "The server is still finalizing this upload from the attempt that timed out; checking every {}s for up to {} min",
                     FINALIZE_PENDING_POLL_S as u64,
                     (FINALIZE_PENDING_WAIT_S / 60.0) as u64
                 ));
@@ -255,7 +255,7 @@ fn chunked_submit_once(
                             .map(|v| v.max(1) as u64)
                             .unwrap_or(60);
                         log_info(&format!(
-                            "⏳ Server rate-limited chunk {}/{}; waiting {}s",
+                            "Server rate-limited chunk {}/{}; waiting {}s",
                             idx + 1,
                             chunks,
                             retry_after
@@ -295,7 +295,7 @@ fn chunked_submit_once(
             }
         }
         log_info(&format!(
-            "  ✓ chunk {}/{} ({:.1}/{:.1} MB)",
+            "  chunk {}/{} ({:.1}/{:.1} MB)",
             idx + 1,
             chunks,
             end as f64 / 1024.0 / 1024.0,
@@ -348,7 +348,7 @@ pub fn upload_delta_file(
     meta: &Value,
 ) -> bool {
     log_info(&format!(
-        "⬆️ Uploading {:.1} MB delta to server...",
+        "Uploading {:.1} MB delta to server...",
         delta_size as f64 / 1024.0 / 1024.0
     ));
     let headers = client.base_headers(token);
@@ -414,7 +414,7 @@ pub fn upload_delta_file(
                 && j.get("reason").and_then(|v| v.as_str()) == Some("already_submitted")
             {
                 log_info(
-                    "✅ Submitted successfully! (server already had this delta; an earlier attempt landed)",
+                    "Submitted successfully! (server already had this delta; an earlier attempt landed)",
                 );
                 accepted = true;
             } else if j
@@ -426,10 +426,10 @@ pub fn upload_delta_file(
                     .get("reason")
                     .and_then(|v| v.as_str())
                     .unwrap_or("duplicate");
-                log_info(&format!("⏭️ Not counted by server ({reason})"));
+                log_info(&format!("Not counted by server ({reason})"));
                 outcome = Some(("not_counted".into(), reason.to_string()));
             } else {
-                log_info("✅ Submitted successfully!");
+                log_info("Submitted successfully!");
                 accepted = true;
             }
             if accepted {
@@ -442,16 +442,16 @@ pub fn upload_delta_file(
             if code == 401 {
                 if auth_really_rejected(&client.http, &client.cfg.server, &headers) {
                     log_warn(&format!(
-                        "❌ Round lost — the server refused your session during the upload (HTTP 401): {detail}. You stay signed in."
+                        "Round lost — the server refused your session during the upload (HTTP 401): {detail}. You stay signed in."
                     ));
                 } else {
                     log_warn(&format!(
-                        "❌ Round lost — upload got HTTP 401 but your session is still valid (proxy hiccup?): {detail}"
+                        "Round lost — upload got HTTP 401 but your session is still valid (proxy hiccup?): {detail}"
                     ));
                 }
             } else if code == 403 {
                 log_warn(&format!(
-                    "❌ Round lost — coordinator rejected the upload (HTTP 403): {}",
+                    "Round lost — coordinator rejected the upload (HTTP 403): {}",
                     if detail.is_empty() {
                         "forbidden".into()
                     } else {
@@ -460,7 +460,7 @@ pub fn upload_delta_file(
                 ));
             } else if code == 426 {
                 log_warn(&format!(
-                    "❌ Round lost — client update required (HTTP 426): {}",
+                    "Round lost — client update required (HTTP 426): {}",
                     if detail.is_empty() {
                         "update the client".into()
                     } else {
@@ -469,7 +469,7 @@ pub fn upload_delta_file(
                 ));
             } else {
                 log_warn(&format!(
-                    "❌ Round lost — submit failed (HTTP {code}): {detail}"
+                    "Round lost — submit failed (HTTP {code}): {detail}"
                 ));
             }
             outcome = Some(("lost".into(), format!("HTTP {code}: {detail}")));
@@ -480,7 +480,7 @@ pub fn upload_delta_file(
         Err(e) => {
             if is_upload_unconfirmed(&e) {
                 log_warn(&format!(
-                    "⚠️ Upload not confirmed: {e}. It may still have counted."
+                    "Upload not confirmed: {e}. It may still have counted."
                 ));
                 outcome = Some((
                     "not_counted".into(),

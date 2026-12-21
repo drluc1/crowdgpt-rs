@@ -231,7 +231,7 @@ fn parse_task_meta(md: &Value) -> TaskMeta {
             || cc_accum.is_none()
             || cc_autocast.is_none())
     {
-        log_warn("⚠️ Cross-check metadata incomplete; disabling cohort mode for this round");
+        log_warn("Cross-check metadata incomplete; disabling cohort mode for this round");
         cohort_mode = false;
         cc_seed = None;
         cc_steps = None;
@@ -1010,7 +1010,7 @@ fn run_round_with_heartbeat(
         } else {
             *skipped += 1;
             log_warn(&format!(
-                "⚠️ Non-finite gradients at micro-step {micro_step}: optimizer step skipped ({}/{})",
+                "Non-finite gradients at micro-step {micro_step}: optimizer step skipped ({}/{})",
                 *skipped, NONFINITE_STEP_LIMIT
             ));
             Ok(*skipped < NONFINITE_STEP_LIMIT)

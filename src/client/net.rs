@@ -166,10 +166,7 @@ pub fn post_json_with_retry(
                     if total_waited + wait > limit_s {
                         return Ok(r);
                     }
-                    log_info(&format!(
-                        "⏳ {} {current}; waiting {}s",
-                        r.status, wait as u64
-                    ));
+                    log_info(&format!("{} {current}; waiting {}s", r.status, wait as u64));
                     sleep_secs(wait.min(3600.0));
                     total_waited += wait;
                     transient_waits += 1;
@@ -181,7 +178,7 @@ pub fn post_json_with_retry(
                         .and_then(|v| v.get("detail").map(|d| d.to_string()));
                     if !quiet.contains(&r.status) {
                         log_warn(&format!(
-                            "❌ {} refused by {current}: {}",
+                            "{} refused by {current}: {}",
                             r.status,
                             detail.unwrap_or_else(|| r.text().chars().take(300).collect())
                         ));
@@ -345,7 +342,7 @@ pub fn wait_auth_rejected(client: &mut Client) {
     client.auth_backoff_last = now;
     let wait = client.auth_backoff_s;
     log_warn(&format!(
-        "⚠️ The server is not accepting your session right now (401). Staying signed in and retrying in {}s. If this persists, sign in again.",
+        "The server is not accepting your session right now (401). Staying signed in and retrying in {}s. If this persists, sign in again.",
         wait as u64
     ));
     sleep_secs(wait);
@@ -431,7 +428,7 @@ pub fn wait_for_round(client: &Client, token: Option<&str>) -> Result<Option<Val
         } else if r.status == 403 {
             let detail = r.detail();
             log_warn(&format!(
-                "⛔ coordinator refused the round status request (403): {}",
+                "coordinator refused the round status request (403): {}",
                 if detail.is_empty() {
                     "forbidden".to_string()
                 } else {
@@ -503,7 +500,7 @@ pub fn fetch_task_metadata(
         if r.status == 401 {
             if !auth_really_rejected(&client.http, &client.cfg.server, &base) {
                 log_warn(
-                    "⚠️ HTTP 401 on the task request, but your session is still valid on the server (proxy hiccup?). Retrying...",
+                    "HTTP 401 on the task request, but your session is still valid on the server (proxy hiccup?). Retrying...",
                 );
                 sleep_secs(10.0);
                 continue;
@@ -514,7 +511,7 @@ pub fn fetch_task_metadata(
         if r.status == 403 {
             let detail = r.detail();
             log_warn(&format!(
-                "⛔ coordinator rejected the task request (403): {}",
+                "coordinator rejected the task request (403): {}",
                 if detail.is_empty() {
                     "forbidden".to_string()
                 } else {
@@ -531,7 +528,7 @@ pub fn fetch_task_metadata(
         if r.status == 426 {
             let detail = r.detail();
             log_warn(&format!(
-                "⬆️ update required by the coordinator: {}",
+                "update required by the coordinator: {}",
                 if detail.is_empty() {
                     "install a newer client".to_string()
                 } else {
@@ -552,7 +549,7 @@ pub fn fetch_task_metadata(
             let fill = r.header("X-Pool-Fill").map(str::to_string);
             let size = r.header("X-Pool-Size").map(str::to_string);
             if let Some(f) = fill {
-                let mut msg = format!("⏳ Pool matchmaking {f}");
+                let mut msg = format!("Pool matchmaking {f}");
                 if let Some(s) = size {
                     msg.push_str(&format!("/{s}"));
                 }
@@ -560,7 +557,7 @@ pub fn fetch_task_metadata(
             } else {
                 let d = r.detail();
                 log_info(&format!(
-                    "⏳ {}",
+                    "{}",
                     if d.is_empty() {
                         "waiting for available work".to_string()
                     } else {
@@ -584,9 +581,9 @@ pub fn fetch_task_metadata(
                     let fill = md.get("poolFill").and_then(|v| v.as_u64());
                     let total = md.get("poolSize").and_then(|v| v.as_u64());
                     if let (Some(f), Some(t)) = (fill, total) {
-                        log_info(&format!("⏳ Pool matchmaking {f}/{t} (waiting for peers)"));
+                        log_info(&format!("Pool matchmaking {f}/{t} (waiting for peers)"));
                     } else if let Some(msg) = md.get("message").and_then(|v| v.as_str()) {
-                        log_info(&format!("⏳ {msg}"));
+                        log_info(&format!("{msg}"));
                     }
                     if !interruptible_sleep(10.0, hb) {
                         return Ok(None);
@@ -758,7 +755,7 @@ pub fn fetch_task(
         if status == 401 {
             if !auth_really_rejected(&client.http, &client.cfg.server, &base) {
                 log_warn(
-                    "⚠️ HTTP 401 on the weights download, but your session is still valid on the server (proxy hiccup?). Retrying...",
+                    "HTTP 401 on the weights download, but your session is still valid on the server (proxy hiccup?). Retrying...",
                 );
                 sleep_secs(10.0);
                 continue;
@@ -769,7 +766,7 @@ pub fn fetch_task(
         if status == 403 {
             let detail = extract_detail(&resp_headers, &body);
             log_warn(&format!(
-                "⛔ coordinator rejected the task request (403): {}",
+                "coordinator rejected the task request (403): {}",
                 if detail.is_empty() {
                     "forbidden".to_string()
                 } else {
@@ -786,7 +783,7 @@ pub fn fetch_task(
         if status == 426 {
             let detail = extract_detail(&resp_headers, &body);
             log_warn(&format!(
-                "⬆️ update required by the coordinator: {}",
+                "update required by the coordinator: {}",
                 if detail.is_empty() {
                     "update the client".to_string()
                 } else {
@@ -821,7 +818,7 @@ pub fn fetch_task(
             let fill = header_value(&resp_headers, "X-Pool-Fill").map(str::to_string);
             let size = header_value(&resp_headers, "X-Pool-Size").map(str::to_string);
             if let Some(f) = fill {
-                let mut msg = format!("⏳ Pool matchmaking {f}");
+                let mut msg = format!("Pool matchmaking {f}");
                 if let Some(s) = size {
                     msg.push_str(&format!("/{s}"));
                 }
@@ -860,7 +857,7 @@ pub fn fetch_task(
             wb.len()
         ));
         if wb.len() < EXPECTED_WEIGHT_BYTES {
-            log_warn(&format!("⚠️ inline truncated at {}; retrying", wb.len()));
+            log_warn(&format!("inline truncated at {}; retrying", wb.len()));
             sleep_secs(10.0);
             continue;
         }
@@ -991,7 +988,7 @@ impl Heartbeat {
             "Stopping without upload."
         };
         log_warn(&format!(
-            "⛔ coordinator refused this client during the round: {detail}. {tail}"
+            "coordinator refused this client during the round: {detail}. {tail}"
         ));
     }
 
