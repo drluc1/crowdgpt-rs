@@ -363,7 +363,7 @@ pub fn record_throughput(
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as u64)
+        .map(|d| d.as_secs())
         .unwrap_or(0);
     cur.insert(
         mode.to_string(),
@@ -448,7 +448,7 @@ impl Client {
         let data = load_throughput(&self.state_dir);
         let dev = data
             .get("devices")?
-            .get(&self.throughput_key())?
+            .get(self.throughput_key())?
             .as_object()?;
         let mut rates: Vec<f64> = Vec::new();
         for (_mode, v) in dev {

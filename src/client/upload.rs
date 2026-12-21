@@ -186,7 +186,7 @@ fn chunked_submit_once(
     chunk_size: u64,
 ) -> Result<HttpResponse> {
     let total = std::fs::metadata(delta_path)?.len();
-    let chunks = ((total + chunk_size - 1) / chunk_size).max(1);
+    let chunks = total.div_ceil(chunk_size).max(1);
     let checksum = sha256_file(delta_path)?;
     let mut init_payload = meta.as_object().cloned().unwrap_or_default();
     init_payload.insert("totalBytes".into(), json!(total));

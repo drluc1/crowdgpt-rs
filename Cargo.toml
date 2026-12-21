@@ -2,6 +2,7 @@
 name = "crowdgpt-rs"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
 license = "GPL-3.0-only"
 description = "Rust GPU client for CrowdGPT (CUDA, ROCm and Metal)"
 repository = "https://github.com/jpmlima/crowdgpt-rs"

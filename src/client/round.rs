@@ -706,10 +706,9 @@ fn run_round_with_heartbeat(
     };
     engine.configure_lr(base_lr as f32, eng_lr as f32, meta.warmup, beta);
     let mbt = bs * sl;
-    let accum = if meta.cohort_mode && meta.cc_accum.is_some() {
-        meta.cc_accum.unwrap().max(1)
-    } else {
-        (round_ties_even(131072.0 / mbt as f64) as usize).max(1)
+    let accum = match meta.cc_accum.filter(|_| meta.cohort_mode) {
+        Some(a) => a.max(1),
+        None => (round_ties_even(131072.0 / mbt as f64) as usize).max(1),
     };
     let ls = 1.0f32 / accum as f32;
     let cohort_steps = meta.cc_steps.unwrap_or(0) as usize;
@@ -800,20 +799,20 @@ fn run_round_with_heartbeat(
         if hb.should_stop() {
             return Ok(());
         }
-        if cal_count > 0 {
-            if !step_window_end(
+        if cal_count > 0
+            && !step_window_end(
                 &mut engine,
                 cal_count,
                 accum,
                 &mut applied,
                 &mut skipped,
                 micro_step,
-            )? {
-                log_warn(&format!(
-                    "Training produced non-finite gradients {skipped} times; abandoning this task without uploading (a NaN/Inf delta gets the whole subnet banned for 24 h)."
-                ));
-                return Ok(());
-            }
+            )?
+        {
+            log_warn(&format!(
+                "Training produced non-finite gradients {skipped} times; abandoning this task without uploading (a NaN/Inf delta gets the whole subnet banned for 24 h)."
+            ));
+            return Ok(());
         }
     }
 
@@ -1235,7 +1234,10 @@ mod tests {
         assert!(!m.cohort_mode);
         assert_eq!(m.cc_seed, None);
         assert_eq!(m.cc_optim, "any");
-        assert_eq!((m.lr, m.lr_from_server, m.warmup), (DEFAULT_CLIENT_LR, false, 0));
+        assert_eq!(
+            (m.lr, m.lr_from_server, m.warmup),
+            (DEFAULT_CLIENT_LR, false, 0)
+        );
         assert_eq!(m.created_at, Some(1.7e12));
     }
 
@@ -1270,8 +1272,14 @@ mod tests {
             let mut md = cohort_md(json!({}));
             md["crossCheck"].as_object_mut().unwrap().remove(missing);
             let m = parse_task_meta(&md);
-            assert!(!m.cohort_mode, "{missing} missing should disable cohort mode");
-            assert_eq!((m.cc_seed, m.cc_steps, m.cc_bs, m.cc_accum), (None, None, None, None));
+            assert!(
+                !m.cohort_mode,
+                "{missing} missing should disable cohort mode"
+            );
+            assert_eq!(
+                (m.cc_seed, m.cc_steps, m.cc_bs, m.cc_accum),
+                (None, None, None, None)
+            );
             assert_eq!(m.cc_autocast, None);
         }
         // Zero or negative sizes count as missing.
@@ -1284,8 +1292,19 @@ mod tests {
         let lr = |v: Value| parse_target_lr(&json!({"crossCheck": {"targetLr": v}}));
         assert_eq!(lr(json!(5e-4)), (5e-4, true));
         assert_eq!(lr(json!(MAX_TARGET_LR)), (MAX_TARGET_LR, true));
-        for bad in [json!(true), json!(0), json!(-1e-4), json!(0.5), json!("abc"), json!(null)] {
-            assert_eq!(lr(bad.clone()), (DEFAULT_CLIENT_LR, false), "targetLr={bad}");
+        for bad in [
+            json!(true),
+            json!(0),
+            json!(-1e-4),
+            json!(0.5),
+            json!("abc"),
+            json!(null),
+        ] {
+            assert_eq!(
+                lr(bad.clone()),
+                (DEFAULT_CLIENT_LR, false),
+                "targetLr={bad}"
+            );
         }
         assert_eq!(parse_target_lr(&json!({})), (DEFAULT_CLIENT_LR, false));
     }
@@ -1294,18 +1313,33 @@ mod tests {
     fn target_warmup_rejects_invalid_values() {
         let w = |v: Value| parse_target_warmup(&json!({"crossCheck": {"targetWarmupSteps": v}}));
         assert_eq!(w(json!(0)), (0, true));
-        assert_eq!(w(json!(MAX_TARGET_WARMUP_STEPS)), (MAX_TARGET_WARMUP_STEPS as u64, true));
+        assert_eq!(
+            w(json!(MAX_TARGET_WARMUP_STEPS)),
+            (MAX_TARGET_WARMUP_STEPS as u64, true)
+        );
         assert_eq!(w(json!(4.0)), (4, true));
         assert_eq!(w(json!(" 6 ")), (6, true));
-        for bad in [json!(MAX_TARGET_WARMUP_STEPS + 1), json!(-1), json!(2.5), json!(true), json!("x")] {
+        for bad in [
+            json!(MAX_TARGET_WARMUP_STEPS + 1),
+            json!(-1),
+            json!(2.5),
+            json!(true),
+            json!("x"),
+        ] {
             assert_eq!(w(bad.clone()), (0, false), "targetWarmupSteps={bad}");
         }
     }
 
     #[test]
     fn cohort_optimizer_mapping() {
-        assert_eq!(cohort_optimizer("adamw_fp32").unwrap().as_deref(), Some("adamw32"));
-        assert_eq!(cohort_optimizer("adamw32").unwrap().as_deref(), Some("adamw32"));
+        assert_eq!(
+            cohort_optimizer("adamw_fp32").unwrap().as_deref(),
+            Some("adamw32")
+        );
+        assert_eq!(
+            cohort_optimizer("adamw32").unwrap().as_deref(),
+            Some("adamw32")
+        );
         assert_eq!(cohort_optimizer("any").unwrap(), None);
         assert_eq!(cohort_optimizer("lion").unwrap(), None);
         let err = cohort_optimizer("adamw8bit").unwrap_err();

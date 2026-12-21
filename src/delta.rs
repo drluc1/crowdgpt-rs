@@ -237,7 +237,7 @@ pub fn dequantise_2bit_f16(codes: &[u8], cents: &[f16; 4]) -> Vec<f32> {
 
 pub fn pack_2bit(codes: &[u8]) -> Vec<u8> {
     let n = codes.len();
-    let mut out = vec![0u8; (n + 3) / 4];
+    let mut out = vec![0u8; n.div_ceil(4)];
     for (i, &c) in codes.iter().enumerate() {
         out[i / 4] |= (c & 3) << (2 * (i % 4));
     }
@@ -672,7 +672,7 @@ pub fn write_dense_bf16<W: Write>(
 
 fn ngd1_frame(values: &[f32]) -> Result<Vec<u8>> {
     let n = values.len();
-    let nb = ((n + 1023) / 1024).max(1);
+    let nb = n.div_ceil(1024).max(1);
     let mut padded = vec![0f32; nb * 1024];
     padded[..n].copy_from_slice(values);
     let mut frame = Vec::new();
@@ -691,7 +691,7 @@ fn ngd1_frame(values: &[f32]) -> Result<Vec<u8>> {
         frame.extend_from_slice(&scale.to_le_bytes());
     }
     // Sign bits packed little-endian (numpy packbits bitorder=little).
-    let mut bits = vec![0u8; (nb * 1024 + 7) / 8];
+    let mut bits = vec![0u8; (nb * 1024).div_ceil(8)];
     for (i, &v) in padded.iter().enumerate() {
         if v >= 0.0 {
             bits[i / 8] |= 1 << (i % 8);
@@ -780,8 +780,8 @@ pub fn select_rows_by_mass(
 }
 
 pub fn engram_q4_row_bytes(dim: usize) -> usize {
-    let n_blocks = (dim + ENGRAM_Q4_BLOCK - 1) / ENGRAM_Q4_BLOCK;
-    n_blocks * 2 + (dim + 1) / 2
+    let n_blocks = dim.div_ceil(ENGRAM_Q4_BLOCK);
+    n_blocks * 2 + dim.div_ceil(2)
 }
 
 /// Encode `n_rows` row-major float32 deltas into the q4 wire layout.
@@ -792,9 +792,9 @@ pub fn engram_q4_encode_rows(rows_f32: &[f32], n_rows: usize, dim: usize) -> Res
     if rows_f32.len() != n_rows * dim {
         bail!("engram rows len {} != {}*{}", rows_f32.len(), n_rows, dim);
     }
-    let n_blocks = (dim + ENGRAM_Q4_BLOCK - 1) / ENGRAM_Q4_BLOCK;
+    let n_blocks = dim.div_ceil(ENGRAM_Q4_BLOCK);
     let scale_len = n_blocks * 2;
-    let packed_len = (dim + 1) / 2;
+    let packed_len = dim.div_ceil(2);
     let row_bytes = scale_len + packed_len;
     let mut out = vec![0u8; n_rows * row_bytes];
     for r in 0..n_rows {
@@ -917,7 +917,7 @@ mod tests {
         for n in 0..10usize {
             let codes: Vec<u8> = (0..n).map(|i| ((i * 7) % 4) as u8).collect();
             let packed = pack_2bit(&codes);
-            assert_eq!(packed.len(), (n + 3) / 4);
+            assert_eq!(packed.len(), n.div_ceil(4));
             assert_eq!(unpack_2bit(&packed, n), codes);
         }
     }
@@ -1002,9 +1002,9 @@ mod tests {
         assert_eq!(enc.len(), 2 * 792);
         // decode and check cosine
         let decode = |raw: &[u8], nr: usize, d: usize| -> Vec<f32> {
-            let n_blocks = (d + 127) / 128;
+            let n_blocks = d.div_ceil(128);
             let scale_len = n_blocks * 2;
-            let packed = (d + 1) / 2;
+            let packed = d.div_ceil(2);
             let rb = scale_len + packed;
             let mut out = vec![0f32; nr * d];
             for r in 0..nr {

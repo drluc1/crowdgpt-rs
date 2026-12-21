@@ -253,7 +253,7 @@ impl Backend for CudaBackend {
         for (i, a) in args.iter().enumerate() {
             match *a {
                 Arg::Ptr(p) => slots[i] = p,
-                Arg::I32(v) => slots[i] = v as i32 as u32 as u64,
+                Arg::I32(v) => slots[i] = v as u32 as u64,
                 Arg::U32(v) => slots[i] = v as u64,
                 Arg::I64(v) => slots[i] = v as u64,
                 Arg::F32(v) => {
