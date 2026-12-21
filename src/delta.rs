@@ -5,9 +5,9 @@
 //! bf16 values, the dense bf16 stream, the NGD1 1-bit container and the sparse
 //! engram tail (bf16 rows or q4 rows).
 
-use anyhow::{bail, Result};
-use flate2::write::GzEncoder;
+use anyhow::{Result, bail};
 use flate2::Compression;
+use flate2::write::GzEncoder;
 use half::f16;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -120,11 +120,7 @@ fn split_magnitudes(a: &[f32], iters: usize) -> (Vec<bool>, f64, f64) {
         }
         return (big, m, m);
     }
-    (
-        big,
-        (total - s_big) / (n - nb) as f64,
-        s_big / nb as f64,
-    )
+    (big, (total - s_big) / (n - nb) as f64, s_big / nb as f64)
 }
 
 fn quantise_2bit_stat(v: &[f32]) -> (Vec<u8>, [f32; 4]) {
@@ -133,17 +129,27 @@ fn quantise_2bit_stat(v: &[f32]) -> (Vec<u8>, [f32; 4]) {
     }
     let n = v.len();
     let mu = v.iter().map(|&x| x as f64).sum::<f64>() / n as f64;
-    let var = v.iter().map(|&x| {
-        let d = x as f64 - mu;
-        d * d
-    }).sum::<f64>() / n as f64;
+    let var = v
+        .iter()
+        .map(|&x| {
+            let d = x as f64 - mu;
+            d * d
+        })
+        .sum::<f64>()
+        / n as f64;
     let mut sd = var.sqrt();
     if sd == 0.0 {
         sd = 1.0;
     }
     let lo = mu - SPK2_SIGMA * sd;
     let hi = mu + SPK2_SIGMA * sd;
-    let edges = [lo, lo + (hi - lo) * 0.25, lo + (hi - lo) * 0.5, lo + (hi - lo) * 0.75, hi];
+    let edges = [
+        lo,
+        lo + (hi - lo) * 0.25,
+        lo + (hi - lo) * 0.5,
+        lo + (hi - lo) * 0.75,
+        hi,
+    ];
     let mut codes = Vec::with_capacity(n);
     for &x in v {
         let xf = x as f64;
@@ -223,7 +229,10 @@ pub fn quantise_2bit(vals: &[f32]) -> (Vec<u8>, [f32; 4]) {
 }
 
 pub fn dequantise_2bit_f16(codes: &[u8], cents: &[f16; 4]) -> Vec<f32> {
-    codes.iter().map(|&c| cents[(c & 3) as usize].to_f32()).collect()
+    codes
+        .iter()
+        .map(|&c| cents[(c & 3) as usize].to_f32())
+        .collect()
 }
 
 pub fn pack_2bit(codes: &[u8]) -> Vec<u8> {
@@ -695,11 +704,7 @@ fn ngd1_frame(values: &[f32]) -> Result<Vec<u8>> {
     Ok(z.finish()?)
 }
 
-pub fn write_ngd1<W: Write>(
-    out: &mut W,
-    w_host: &[f32],
-    base: &FlatSafetensors,
-) -> Result<usize> {
+pub fn write_ngd1<W: Write>(out: &mut W, w_host: &[f32], base: &FlatSafetensors) -> Result<usize> {
     const PIECE: usize = 4_000_000;
     let total = base.numel();
     if w_host.len() != total {
@@ -785,12 +790,7 @@ pub fn engram_q4_encode_rows(rows_f32: &[f32], n_rows: usize, dim: usize) -> Res
         return Ok(Vec::new());
     }
     if rows_f32.len() != n_rows * dim {
-        bail!(
-            "engram rows len {} != {}*{}",
-            rows_f32.len(),
-            n_rows,
-            dim
-        );
+        bail!("engram rows len {} != {}*{}", rows_f32.len(), n_rows, dim);
     }
     let n_blocks = (dim + ENGRAM_Q4_BLOCK - 1) / ENGRAM_Q4_BLOCK;
     let scale_len = n_blocks * 2;
@@ -926,7 +926,10 @@ mod tests {
     fn spk2_constant_chunk_roundtrip() {
         let vals = vec![0.25f32; 64];
         let (codes, cents) = quantise_2bit(&vals);
-        assert_eq!(codes.iter().collect::<std::collections::HashSet<_>>().len(), 1);
+        assert_eq!(
+            codes.iter().collect::<std::collections::HashSet<_>>().len(),
+            1
+        );
         let cf = [
             f16::from_f32(cents[0]),
             f16::from_f32(cents[1]),
@@ -1025,8 +1028,16 @@ mod tests {
             .zip(dec.iter())
             .map(|(&a, &b)| (a as f64) * (b as f64))
             .sum();
-        let na: f64 = rows.iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>().sqrt();
-        let nb: f64 = dec.iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>().sqrt();
+        let na: f64 = rows
+            .iter()
+            .map(|&a| (a as f64) * (a as f64))
+            .sum::<f64>()
+            .sqrt();
+        let nb: f64 = dec
+            .iter()
+            .map(|&a| (a as f64) * (a as f64))
+            .sum::<f64>()
+            .sqrt();
         assert!(dot / (na * nb) > 0.99, "cos {}", dot / (na * nb));
     }
 }

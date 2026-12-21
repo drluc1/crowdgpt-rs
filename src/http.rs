@@ -2,7 +2,7 @@
 //! downloader.  Every non-transport response (including 4xx/5xx) is returned as
 //! an `HttpResponse` so callers can implement the coordinator's refusal rules.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use std::io::Read;
 use std::time::Duration;
 
@@ -121,7 +121,11 @@ fn redact_ids(s: &str) -> String {
                     break;
                 }
             }
-            if good && dots == 3 && j - seg_start <= 3 && (j == bytes.len() || !bytes[j].is_ascii_alphanumeric()) {
+            if good
+                && dots == 3
+                && j - seg_start <= 3
+                && (j == bytes.len() || !bytes[j].is_ascii_alphanumeric())
+            {
                 out.push_str("<ip>");
                 i = j;
                 continue;
@@ -180,7 +184,10 @@ impl HttpClient {
         })
     }
 
-    fn finish(res: std::result::Result<ureq::Response, ureq::Error>, want_body: bool) -> Result<HttpResponse> {
+    fn finish(
+        res: std::result::Result<ureq::Response, ureq::Error>,
+        want_body: bool,
+    ) -> Result<HttpResponse> {
         match res {
             Ok(r) => {
                 let st = r.status();
@@ -262,7 +269,6 @@ impl HttpClient {
         h.push(("Content-Type".into(), "application/json".into()));
         self.post(url, &h, text.as_bytes(), timeout)
     }
-
 }
 
 pub fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {

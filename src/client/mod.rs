@@ -12,7 +12,7 @@ pub(crate) mod round;
 pub(crate) mod upload;
 
 use anyhow::{Context, Result};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -22,11 +22,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::cuda::Gpu;
+use crate::backend::{BackendKind, Device, Precision};
 use crate::http::HttpClient;
-use crate::params::{
-    DIM, HEAD_DIM, LOSS_CHUNK, MLP_HIDDEN, N_HEADS, N_KV_HEADS, N_LAYERS, VOCAB,
-};
+use crate::params::{DIM, HEAD_DIM, LOSS_CHUNK, MLP_HIDDEN, N_HEADS, N_KV_HEADS, N_LAYERS, VOCAB};
 
 pub const CLIENT_VERSION: &str = "4.27";
 pub const DEFAULT_SERVER: &str = "https://server.crowdgpt.net";
@@ -125,6 +123,7 @@ pub struct ClientConfig {
     pub sparse_container: String,
     pub use_hf_weights: bool,
     pub dry_run: bool,
+    pub dtype: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -146,7 +145,9 @@ pub(crate) struct SavedAuth {
 pub(crate) struct Client {
     pub(crate) cfg: ClientConfig,
     pub(crate) http: HttpClient,
-    pub(crate) gpu: Gpu,
+    pub(crate) gpu: Device,
+    pub(crate) backend_kind: BackendKind,
+    pub(crate) precision: Precision,
     pub(crate) device_id: String,
     pub(crate) gpu_name: String,
     pub(crate) compute_cap: String,
@@ -347,9 +348,7 @@ pub fn record_throughput(
         *devices = json!({});
     }
     let dev_obj = devices.as_object_mut().unwrap();
-    let dev = dev_obj
-        .entry(key.to_string())
-        .or_insert_with(|| json!({}));
+    let dev = dev_obj.entry(key.to_string()).or_insert_with(|| json!({}));
     if !dev.is_object() {
         *dev = json!({});
     }
@@ -386,9 +385,6 @@ pub fn round_to(x: f64, digits: i32) -> f64 {
     let m = 10f64.powi(digits);
     (x * m).round() / m
 }
-
-
-
 
 pub(crate) fn hash_seed(s: &str) -> u64 {
     // FNV-1a: deterministic replacement for Python's randomized hash(), only
@@ -445,7 +441,7 @@ impl Client {
     }
 
     pub(crate) fn throughput_key(&self) -> String {
-        format!("CUDA|{}", self.gpu_name)
+        format!("{}|{}", self.backend_kind.header_name(), self.gpu_name)
     }
 
     pub(crate) fn reported_tokens_per_sec(&self) -> Option<f64> {
@@ -473,17 +469,29 @@ impl Client {
             bs_est
         };
         let mut h = vec![
-            ("X-Client-Backend".into(), "CUDA".into()),
+            (
+                "X-Client-Backend".into(),
+                self.backend_kind.header_name().into(),
+            ),
             ("X-Client-Batch-Size".into(), bs_est.to_string()),
             ("X-Client-Batch-Size-Declared".into(), declared.to_string()),
-            ("X-Client-Oom-Downscales".into(), self.bs_downscales.to_string()),
-            ("X-Client-Vram-Gb".into(), format!("{:.2}", self.vram_budget_gb)),
+            (
+                "X-Client-Oom-Downscales".into(),
+                self.bs_downscales.to_string(),
+            ),
+            (
+                "X-Client-Vram-Gb".into(),
+                format!("{:.2}", self.vram_budget_gb),
+            ),
             ("X-Client-Gpu-Name".into(), self.gpu_name.clone()),
-            ("X-Client-Autocast".into(), "fp32".into()),
+            ("X-Client-Autocast".into(), self.precision.label().into()),
             ("X-Client-Optim".into(), "adamw32".into()),
             ("X-Client-Optim-Can-Fp32".into(), "1".into()),
             ("X-Client-Optim-Can-8bit".into(), "0".into()),
-            ("X-Client-Engram".into(), if self.engram_active { "1" } else { "0" }.into()),
+            (
+                "X-Client-Engram".into(),
+                if self.engram_active { "1" } else { "0" }.into(),
+            ),
             ("X-Client-Delta-Codec".into(), "sparse".into()),
             ("X-Client-Engram-Codec".into(), "q4".into()),
             ("X-Client-Target-Lr".into(), "1".into()),
@@ -589,9 +597,7 @@ fn run_register(cfg: &ClientConfig, http: &HttpClient) -> i32 {
     }
     match net::do_register(http, &cfg.server, &username, &email, &password) {
         Ok(token) => {
-            if let Err(e) =
-                save_auth_token(&cfg.state_dir, &cfg.server, &username, &token, true)
-            {
+            if let Err(e) = save_auth_token(&cfg.state_dir, &cfg.server, &username, &token, true) {
                 log_warn(&format!(
                     "Account created, but the session could not be saved: {e}"
                 ));
@@ -647,9 +653,7 @@ fn run_login(cfg: &ClientConfig, http: &HttpClient) -> i32 {
     };
     match net::do_login(http, &cfg.server, &username, &password) {
         Ok(token) => {
-            if let Err(e) =
-                save_auth_token(&cfg.state_dir, &cfg.server, &username, &token, true)
-            {
+            if let Err(e) = save_auth_token(&cfg.state_dir, &cfg.server, &username, &token, true) {
                 log_warn(&format!(
                     "Logged in, but the session could not be saved: {e}"
                 ));
@@ -720,6 +724,49 @@ fn resolve_auth_token(cfg: &ClientConfig, http: &HttpClient) -> Result<Option<St
     Err(2)
 }
 
+fn is_unified_memory(total_bytes: u64) -> bool {
+    // ROCm APUs expose most of system RAM as "VRAM". Treat a device whose
+    // total memory is >= 80% of physical RAM as unified memory.
+    let total_ram_kb = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("MemTotal:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<f64>().ok())
+        })
+        .unwrap_or(0.0);
+    let total_ram = total_ram_kb * 1024.0;
+    total_ram > 0.0 && total_bytes as f64 >= 0.8 * total_ram
+}
+
+/// Choose fp32 or bf16, matching `_pick_autocast` plus local overrides.
+/// CUDA and ROCm default to bf16 (the official client's bf16 autocast path);
+/// Metal defaults to fp32 like the Python MPS client. `CROWDGPT_DTYPE` or
+/// `--dtype` can force either mode.
+fn resolve_precision(cfg: &ClientConfig, kind: BackendKind, gpu: &Device) -> Result<Precision> {
+    let forced = cfg
+        .dtype
+        .clone()
+        .or_else(|| std::env::var("CROWDGPT_DTYPE").ok())
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let want = match forced.as_str() {
+        "" | "auto" => match kind {
+            BackendKind::Cuda | BackendKind::Rocm => Precision::Bf16,
+            BackendKind::Metal => Precision::Fp32,
+        },
+        "bf16" | "bfloat16" => Precision::Bf16,
+        "fp32" | "float32" => Precision::Fp32,
+        other => anyhow::bail!("unknown dtype {other:?} (expected auto|fp32|bf16)"),
+    };
+    if want == Precision::Bf16 && !gpu.supports_bf16() {
+        return Ok(Precision::Fp32);
+    }
+    Ok(want)
+}
+
 pub fn run_client(cfg: ClientConfig) -> Result<i32> {
     ensure_dir(&cfg.state_dir)?;
     let http = HttpClient::new();
@@ -733,22 +780,35 @@ pub fn run_client(cfg: ClientConfig) -> Result<i32> {
         Ok(t) => t,
         Err(code) => return Ok(code),
     };
-    let gpu = Gpu::new().context("CUDA initialisation failed")?;
+    let gpu = Device::new().context("GPU initialisation failed")?;
+    let backend_kind = gpu.kind();
     let gpu_name = gpu.name();
-    let compute_cap = match gpu.compute_capability() {
-        Ok((maj, min)) => format!("sm_{maj}{min}"),
-        Err(_) => String::new(),
+    let compute_cap = match (backend_kind, gpu.compute_capability()) {
+        (BackendKind::Cuda, Some((maj, min))) => format!("sm_{maj}{min}"),
+        _ => String::new(),
     };
+    let precision = resolve_precision(&cfg, backend_kind, &gpu)?;
     let (free_gb, total_gb) = gpu.mem_info_gb();
     let mut budget_gb =
         ((free_gb.min(total_gb) - SAFETY_MARGIN_GB - ALLOCATOR_RESERVE_GB).max(0.25) * 100.0)
             .round()
             / 100.0;
+    let unified = is_unified_memory((total_gb * 1024.0f64.powi(3)) as u64);
+    if backend_kind == BackendKind::Rocm && !unified {
+        if let Ok(frac) = std::env::var("CROWDGPT_ROCM_VRAM_FRACTION") {
+            if let Ok(f) = frac.trim().parse::<f64>() {
+                if (0.5..=1.0).contains(&f) {
+                    budget_gb = (budget_gb * f * 100.0).round() / 100.0;
+                }
+            }
+        }
+    }
     if cfg.vram_gb > 0.0 {
         budget_gb = (budget_gb.min(cfg.vram_gb) * 100.0).round() / 100.0;
     }
     let device_id = load_or_create_device_id(&cfg.state_dir);
-    let engram_active = !cfg.no_engram && std::env::var("CROWDGPT_ENGRAM").unwrap_or_else(|_| "1".into()) == "1";
+    let engram_active =
+        !cfg.no_engram && std::env::var("CROWDGPT_ENGRAM").unwrap_or_else(|_| "1".into()) == "1";
     let sparse_container = {
         let raw = if !cfg.sparse_container.is_empty() {
             cfg.sparse_container.trim().to_ascii_lowercase()
@@ -758,13 +818,19 @@ pub fn run_client(cfg: ClientConfig) -> Result<i32> {
                 .trim()
                 .to_ascii_lowercase()
         };
-        if raw == "sk1" { "sk1".to_string() } else { "sk2".to_string() }
+        if raw == "sk1" {
+            "sk1".to_string()
+        } else {
+            "sk2".to_string()
+        }
     };
     let state_dir = cfg.state_dir.clone();
     let mut client = Client {
         cfg,
         http,
         gpu,
+        backend_kind,
+        precision,
         device_id,
         gpu_name,
         compute_cap,
@@ -779,8 +845,10 @@ pub fn run_client(cfg: ClientConfig) -> Result<i32> {
         sparse_container,
     };
     log_info(&format!(
-        "[client] v{CLIENT_VERSION} CUDA {} | budget {:.2} GB | engram {} | device {}…",
+        "[client] v{CLIENT_VERSION} {} {} | autocast {} | budget {:.2} GB | engram {} | device {}…",
+        backend_kind.label(),
         client.gpu_name,
+        client.precision.label(),
         client.vram_budget_gb,
         if client.engram_active { "on" } else { "off" },
         &client.device_id[..client.device_id.len().min(8)]
@@ -801,7 +869,11 @@ pub fn run_client(cfg: ClientConfig) -> Result<i32> {
             None => Ok(5),
         };
     }
-    let max_rounds = if client.cfg.rounds > 0 { client.cfg.rounds } else { 0 };
+    let max_rounds = if client.cfg.rounds > 0 {
+        client.cfg.rounds
+    } else {
+        0
+    };
     let mut round_count = 0usize;
     while max_rounds == 0 || round_count < max_rounds {
         round_count += 1;
@@ -842,8 +914,6 @@ pub(crate) fn value_str(v: &Value) -> String {
         other => other.to_string(),
     }
 }
-
-
 
 // Keep BTreeMap import used for deterministic JSON output in tests/debug.
 #[allow(dead_code)]

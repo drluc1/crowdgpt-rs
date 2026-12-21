@@ -1,20 +1,59 @@
 #!/usr/bin/env bash
-# Run the CrowdGPT Rust/CUDA client with the CUDA 12.4 userspace libraries from
-# the local crowdgpt venv (the system driver is used for libcuda.so.1).
+# Portable launcher for crowdgpt-rs.
+#
+# On Linux the CUDA user-space libraries (libcublas, libnvrtc) are loaded at
+# runtime, either from the system CUDA toolkit or from an existing CrowdGPT
+# Python virtualenv. ROCm needs no extra setup: libamdhip64, libhipblas and
+# libhiprtc are found automatically (ROCM_PATH / HIP_PATH or /opt/rocm/lib).
+# On macOS the binary runs directly using the system Metal framework.
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-V="${CROWDGPT_NVIDIA_DIR:-$HOME/.local/share/crowdgpt/.venv/lib/python3.11/site-packages/nvidia}"
-if [ ! -d "$V/cublas/lib" ] || [ ! -d "$V/cuda_nvrtc/lib" ]; then
-  echo "run.sh: CUDA 12.4 Python packages not found under $V" >&2
-  echo "set CROWDGPT_NVIDIA_DIR to the site-packages/nvidia directory" >&2
+BIN="$DIR/target/release/crowdgpt-rs"
+
+if [ ! -x "$BIN" ]; then
+  echo "run.sh: $BIN not found; run 'cargo build --release' first" >&2
   exit 1
 fi
-SHIM="$DIR/target/cuda12shim"
+
+if [ "$(uname -s)" != "Linux" ]; then
+  exec "$BIN" "$@"
+fi
+
+# Build a list of candidate library directories. LD_LIBRARY_PATH is only
+# extended when CUDA support libraries are actually present.
+DIRS=""
+add_lib_dir() {
+  [ -d "$1" ] || return 0
+  case ":$DIRS:" in
+    *":$1:"*) ;;
+    *) DIRS="$DIRS:$1" ;;
+  esac
+}
+
+# 1) Explicit override: a directory containing cublas/nvrtc (e.g. the
+#    site-packages/nvidia directory from pip packages).
+if [ -n "${CROWDGPT_NVIDIA_DIR:-}" ]; then
+  for d in "$CROWDGPT_NVIDIA_DIR"/*/lib; do add_lib_dir "$d"; done
+fi
+# 2) CrowdGPT Python venv, if present (kept compatible with the official client).
+VENV_NV="${CROWDGPT_VENV_NVIDIA:-$HOME/.local/share/crowdgpt/.venv/lib/python3.11/site-packages/nvidia}"
+for d in "$VENV_NV"/*/lib; do add_lib_dir "$d"; done
+# 3) System CUDA toolkit.
+for base in /opt/cuda /usr/local/cuda /usr; do
+  add_lib_dir "$base/lib64"
+  add_lib_dir "$base/lib"
+done
+
+SHIM="$DIR/target/libshim"
 mkdir -p "$SHIM"
-ln -sf "$V/cuda_nvrtc/lib/libnvrtc.so.12" "$SHIM/libnvrtc.so"
-ln -sf "$V/cublas/lib/libcublas.so.12" "$SHIM/libcublas.so"
-ln -sf "$V/cublas/lib/libcublasLt.so.12" "$SHIM/libcublasLt.so"
-LIBS=""
-for d in "$V"/*/lib; do [ -d "$d" ] && LIBS="$LIBS:$d"; done
-export LD_LIBRARY_PATH="$SHIM$LIBS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-exec "$DIR/target/release/crowdgpt-rs" "$@"
+if [ -d "$VENV_NV/cuda_nvrtc/lib" ] && [ -d "$VENV_NV/cublas/lib" ]; then
+  ln -sf "$VENV_NV/cuda_nvrtc/lib/libnvrtc.so.12" "$SHIM/libnvrtc.so"
+  ln -sf "$VENV_NV/cublas/lib/libcublas.so.12" "$SHIM/libcublas.so"
+  ln -sf "$VENV_NV/cublas/lib/libcublasLt.so.12" "$SHIM/libcublasLt.so"
+  DIRS="$SHIM$DIRS"
+fi
+
+if [ -n "$DIRS" ]; then
+  export LD_LIBRARY_PATH="${DIRS#:}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+exec "$BIN" "$@"

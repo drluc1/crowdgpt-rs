@@ -1,14 +1,13 @@
+mod backend;
 mod client;
-mod cuda;
 mod data;
 mod delta;
-mod http;
-mod rng;
 mod engine;
-mod gemm;
+mod http;
 mod params;
+mod rng;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 use engine::Engine;
 use params::N_LAYERS;
@@ -17,7 +16,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// CrowdGPT client for CUDA: the default mode is the volunteer client that
+/// CrowdGPT GPU client (CUDA, ROCm, Metal): the default mode is the volunteer client that
 /// talks to a CrowdGPT coordinator (v4.27 protocol); `--bench` keeps the
 /// local training-step throughput benchmark.
 #[derive(Parser, Debug)]
@@ -69,6 +68,9 @@ struct Args {
     /// Sparse container: sk2 (default) or sk1
     #[arg(long)]
     sparse_container: Option<String>,
+    /// Training precision: auto (bf16 on CUDA/ROCm, fp32 on Metal), fp32 or bf16
+    #[arg(long)]
+    dtype: Option<String>,
     /// Fetch task metadata only and exit (0 ok, 5 no task)
     #[arg(long)]
     dry_run: bool,
@@ -191,6 +193,7 @@ fn run_volunteer_client(args: Args) -> Result<()> {
         sparse_container: args.sparse_container.unwrap_or_default(),
         use_hf_weights,
         dry_run: args.dry_run,
+        dtype: args.dtype,
     };
     match client::run_client(cfg) {
         Ok(code) => {
@@ -218,9 +221,9 @@ fn run_bench(args: Args) -> Result<()> {
         bail!("--batch and --seq must be >= 1");
     }
     let nt = args.batch * args.seq;
-    let accum = args.accum.unwrap_or_else(|| {
-        ((131072.0f64 / nt as f64).round() as usize).max(1)
-    });
+    let accum = args
+        .accum
+        .unwrap_or_else(|| ((131072.0f64 / nt as f64).round() as usize).max(1));
     if accum == 0 {
         bail!("--accum must be >= 1");
     }
@@ -242,9 +245,26 @@ fn run_bench(args: Args) -> Result<()> {
         })
     };
 
-    let gpu = cuda::Gpu::new()?;
+    let gpu = backend::Device::new()?;
+    let dtype = args
+        .dtype
+        .clone()
+        .or_else(|| std::env::var("CROWDGPT_DTYPE").ok())
+        .unwrap_or_else(|| "auto".into())
+        .trim()
+        .to_ascii_lowercase();
+    let precision = match dtype.as_str() {
+        "" | "auto" => match gpu.kind() {
+            backend::BackendKind::Metal => backend::Precision::Fp32,
+            _ => backend::Precision::Bf16,
+        },
+        "bf16" | "bfloat16" => backend::Precision::Bf16,
+        "fp32" | "float32" => backend::Precision::Fp32,
+        other => bail!("unknown --dtype {other} (expected auto|fp32|bf16)"),
+    };
     if args.debug {
-        eprintln!("GPU: {}", gpu.info());
+        eprintln!("GPU: {} ({})", gpu.info(), gpu.backend_version());
+        eprintln!("precision: {}", precision.label());
         eprintln!("model: {}", model_path.display());
         match &engram_path {
             Some(p) => eprintln!("engram: {}", p.display()),
@@ -254,8 +274,16 @@ fn run_bench(args: Args) -> Result<()> {
 
     let load_t0 = Instant::now();
     let mut eng = match &engram_path {
-        Some(ep) => Engine::new(gpu, &model_path, ep, args.batch, args.seq, args.seed),
-        None => Engine::new_no_engram(gpu, &model_path, args.batch, args.seq, args.seed),
+        Some(ep) => Engine::new(
+            gpu,
+            &model_path,
+            ep,
+            args.batch,
+            args.seq,
+            args.seed,
+            precision,
+        ),
+        None => Engine::new_no_engram(gpu, &model_path, args.batch, args.seq, args.seed, precision),
     }
     .context("engine init")?;
     if args.debug {
@@ -282,8 +310,8 @@ fn run_bench(args: Args) -> Result<()> {
     let mut y = vec![0i32; nt];
     let ls = 1.0f32 / accum as f32;
 
-    let fill_batch = |eng: &mut Engine, x: &mut Vec<i32>, y: &mut Vec<i32>| {
-        match (&fixed_x, &fixed_y) {
+    let fill_batch =
+        |eng: &mut Engine, x: &mut Vec<i32>, y: &mut Vec<i32>| match (&fixed_x, &fixed_y) {
             (Some(xf), Some(yf)) => {
                 x.copy_from_slice(xf);
                 y.copy_from_slice(yf);
@@ -292,8 +320,7 @@ fn run_bench(args: Args) -> Result<()> {
                 eng.fill_random(x);
                 eng.fill_random(y);
             }
-        }
-    };
+        };
 
     // Warm-up micro-steps accumulate grads just like the bench; the following
     // window_end steps the optimizers once and allocates the Adam state.
@@ -348,23 +375,43 @@ fn run_bench(args: Args) -> Result<()> {
     let round_seq = 2048usize;
     let round_hours = round_steps as f64 * round_seq as f64 / tokens_per_second.max(1e-9) / 3600.0;
     let total_params = params::EXPECTED_MODEL_NUMEL
-        + if engram_path.is_some() { params::EXPECTED_ENGRAM_NUMEL } else { 0 };
+        + if engram_path.is_some() {
+            params::EXPECTED_ENGRAM_NUMEL
+        } else {
+            0
+        };
 
+    let kind = eng.gpu.kind();
+    let (backend_name, device_name) = match kind {
+        backend::BackendKind::Cuda => ("cuda", "cuda:0"),
+        backend::BackendKind::Rocm => ("rocm", "rocm:0"),
+        backend::BackendKind::Metal => ("mps", "mps:0"),
+    };
+    let cuda_ver = if kind == backend::BackendKind::Cuda {
+        serde_json::json!(eng.gpu.backend_version())
+    } else {
+        serde_json::Value::Null
+    };
+    let hip_ver = if kind == backend::BackendKind::Rocm {
+        serde_json::json!(eng.gpu.backend_version())
+    } else {
+        serde_json::Value::Null
+    };
     let result = json!({
         "schema": "ng-throughput-1",
-        "engine": "crowdgpt-rs-cuda",
-        "device": "cuda:0",
-        "backend": "cuda",
+        "engine": "crowdgpt-rs",
+        "device": device_name,
+        "backend": backend_name,
         "torch": serde_json::Value::Null,
-        "hip": serde_json::Value::Null,
-        "cuda": "12.4",
+        "hip": hip_ver,
+        "cuda": cuda_ver,
         "config": {
             "seq": args.seq,
             "batch": args.batch,
             "preset": "real",
             "layers": N_LAYERS,
             "trimmedLayers": 0,
-            "attention": "crowdgpt-rs-cuda",
+            "attention": "crowdgpt-rs",
             "attentionPolicy": "manual",
             "attentionTried": [],
             "compile": "off",
@@ -373,7 +420,7 @@ fn run_bench(args: Args) -> Result<()> {
             "headOnGpu": true,
             "lossCheckpointing": true,
             "checkpointing": true,
-            "weightDtype": "fp32",
+            "weightDtype": precision.label(),
             "model": "Crowd-v1.6",
             "engram": engram_path.is_some(),
         },
@@ -392,7 +439,10 @@ fn run_bench(args: Args) -> Result<()> {
             "peakReservedGb": round_to(peak_reserved_gb, 2),
             "firstLoss": round_to(first_loss as f64, 6),
             "lastLoss": round_to(last_loss as f64, 6),
-            "autocast": { "enabled": false, "dtype": "torch.float32" },
+            "autocast": {
+                "enabled": precision == backend::Precision::Bf16,
+                "dtype": if precision == backend::Precision::Bf16 { "torch.bfloat16" } else { "torch.float32" },
+            },
             "lossChunk": params::LOSS_CHUNK,
         },
         "projection": {

@@ -1,21 +1,61 @@
-// CUDA kernels for the CrowdGPT training step (fp32), compiled at runtime by NVRTC.
-// No headers: NVRTC provides the CUDA builtins directly.
+// Kernels for the CrowdGPT training step.
+//
+// This single source is compiled at runtime by NVRTC (CUDA) and hipRTC (ROCm).
+// The only differences handled here are the warp shuffle intrinsic and the
+// runtime-provided builtins; all kernels use portable reduction helpers so the
+// same code runs on NVIDIA waves of 32 and AMD waves of 32/64.
+//
+// Numerical contract (fp32 mode): plain IEEE fp32 math matching the official
+// client.py fp32 path.
+//
+// Numerical contract (bf16 mode): explicit round-to-nearest-even (RNE) to
+// bfloat16 at the exact points where PyTorch autocast inserts a bf16 cast.
+// All buffers stay fp32; bf16 values are stored as fp32 with the low 16
+// mantissa bits cleared. This is bit-identical to PyTorch's autocast matmuls
+// (bf16 operands, fp32 accumulate, bf16 output) while requiring no native
+// bf16 tensor cores and only one code path across CUDA/ROCm/Metal.
+
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_runtime.h>
+#define WARP_SHFL_DOWN(v, o) __shfl_down((v), (o))
+#else
+#define WARP_SHFL_DOWN(v, o) __shfl_down_sync(0xffffffffu, (v), (o))
+#endif
+
+// Round-to-nearest-even fp32 -> bf16 -> fp32 (matches torch.bfloat16 cast).
+__device__ __forceinline__ float bf16_rne(float x) {
+    unsigned int u = __float_as_uint(x);
+    if ((u & 0x7f800000u) == 0x7f800000u) {
+        if (u & 0x007fffffu) u |= 0x00400000u; // quiet NaN
+    } else {
+        u += 0x7fffu + ((u >> 16) & 1u);
+    }
+    u &= 0xffff0000u;
+    return __uint_as_float(u);
+}
+
+__device__ __forceinline__ int warp_lane() {
+    return (int)(threadIdx.x % (unsigned int)warpSize);
+}
+__device__ __forceinline__ int warp_id() {
+    return (int)(threadIdx.x / (unsigned int)warpSize);
+}
 
 __device__ __forceinline__ float warp_sum(float v) {
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+    for (int o = warpSize / 2; o > 0; o >>= 1) v += WARP_SHFL_DOWN(v, o);
     return v;
 }
 __device__ __forceinline__ float warp_max(float v) {
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, o));
+    for (int o = warpSize / 2; o > 0; o >>= 1) v = fmaxf(v, WARP_SHFL_DOWN(v, o));
     return v;
 }
-// blockDim must be a multiple of 32 (we use 256 or 512). sh must hold >= blockDim/32 floats.
+// blockDim must be a multiple of warpSize; sh must hold >= blockDim/warpSize floats.
 __device__ __forceinline__ float block_sum(float v, float* sh) {
-    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    int lane = warp_lane(), wid = warp_id();
     v = warp_sum(v);
     if (lane == 0) sh[wid] = v;
     __syncthreads();
-    int nw = blockDim.x >> 5;
+    int nw = (int)(blockDim.x / (unsigned int)warpSize);
     float r = 0.f;
     if (wid == 0) {
         r = (lane < nw) ? sh[lane] : 0.f;
@@ -28,11 +68,11 @@ __device__ __forceinline__ float block_sum(float v, float* sh) {
     return res;
 }
 __device__ __forceinline__ float block_max(float v, float* sh) {
-    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    int lane = warp_lane(), wid = warp_id();
     v = warp_max(v);
     if (lane == 0) sh[wid] = v;
     __syncthreads();
-    int nw = blockDim.x >> 5;
+    int nw = (int)(blockDim.x / (unsigned int)warpSize);
     float r = 0.f;
     if (wid == 0) {
         r = (lane < nw) ? sh[lane] : -1e38f;
@@ -45,6 +85,9 @@ __device__ __forceinline__ float block_max(float v, float* sh) {
     return res;
 }
 
+// ---------------------------------------------------------------------------
+// Elementwise utilities
+// ---------------------------------------------------------------------------
 extern "C" __global__ void k_zero(float* x, long long n) {
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long stride = (long long)gridDim.x * blockDim.x;
@@ -70,14 +113,34 @@ extern "C" __global__ void k_add_out(float* out, const float* a, const float* b,
     long long stride = (long long)gridDim.x * blockDim.x;
     for (; i < n; i += stride) out[i] = a[i] + b[i];
 }
-// Build y = a + b*alpha (used for residual variants); also plain copy with alpha=0?
 extern "C" __global__ void k_add_scaled(float* a, const float* b, float alpha, long long n) {
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long stride = (long long)gridDim.x * blockDim.x;
     for (; i < n; i += stride) a[i] += alpha * b[i];
 }
 
-// ---------------- Embedding ----------------
+// bf16 rounding helpers (autocast parity).
+extern "C" __global__ void k_bf16_round(float* x, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) x[i] = bf16_rne(x[i]);
+}
+extern "C" __global__ void k_copy_round_bf16(float* dst, const float* src, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) dst[i] = bf16_rne(src[i]);
+}
+// dst += bf16_rne(src): the gradient-accumulation contract of bf16 autocast
+// (each micro-batch contributes its bf16-rounded gradient to fp32 masters).
+extern "C" __global__ void k_add_round_bf16(float* dst, const float* src, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) dst[i] += bf16_rne(src[i]);
+}
+
+// ---------------------------------------------------------------------------
+// Embedding
+// ---------------------------------------------------------------------------
 // x (already holding engram term) += wte[idx[t]]
 extern "C" __global__ void k_embed_add(float* x, const float* wte, const int* idx, int ntok, int D) {
     int t = blockIdx.x;
@@ -96,9 +159,10 @@ extern "C" __global__ void k_embed_bwd(const float* dx, float* gwte, const int* 
     for (int d = threadIdx.x; d < D; d += blockDim.x) atomicAdd(wr + d, xr[d]);
 }
 
-// ---------------- RoPE / layout ----------------
+// ---------------------------------------------------------------------------
+// RoPE and layout transforms
+// ---------------------------------------------------------------------------
 // in: [B*T, H*Dh] contiguous q/k projection; out: [B, H, T, Dh] rotated.
-// cos_tab/sin_tab: [T, Dh]. grid = B*T*H, block = Dh threads (blockDim >= Dh).
 extern "C" __global__ void k_rope_fwd(float* out, const float* in, const float* cos_tab, const float* sin_tab,
                                       int B, int T, int H, int Dh) {
     int row = blockIdx.x;             // row = (b*T+t)*H + h
@@ -118,7 +182,7 @@ extern "C" __global__ void k_rope_fwd(float* out, const float* in, const float* 
 // grad_in: [B, H, T, Dh] rotated-layout gradient; out: [B*T, H*Dh] layout gradient (R^T applied)
 extern "C" __global__ void k_rope_bwd_flat(float* out, const float* grad_in, const float* cos_tab, const float* sin_tab,
                                            int B, int T, int H, int Dh) {
-    int row = blockIdx.x;             // row = (b*T+t)*H + h
+    int row = blockIdx.x;
     int d = threadIdx.x;
     if (d >= Dh) return;
     int bt = row / H, h = row - bt * H;
@@ -133,7 +197,7 @@ extern "C" __global__ void k_rope_bwd_flat(float* out, const float* grad_in, con
 }
 // expand [B, Nkv, T, Dh] -> [B, H, T, Dh], H = Nkv * nrep (h = kv*nrep + r)
 extern "C" __global__ void k_kv_expand(float* out, const float* in, int B, int T, int Nkv, int H, int Dh, int nrep) {
-    int row = blockIdx.x;             // row = (b*T+t)*H + h
+    int row = blockIdx.x;
     int d = threadIdx.x;
     if (d >= Dh) return;
     int bt = row / H, h = row - bt * H;
@@ -144,7 +208,7 @@ extern "C" __global__ void k_kv_expand(float* out, const float* in, int B, int T
 }
 // expand flat projection [B*T, Nkv*Dh] -> [B, H, T, Dh]
 extern "C" __global__ void k_expand_flat(float* out, const float* in, int B, int T, int Nkv, int H, int Dh, int nrep) {
-    int row = blockIdx.x;             // (b*T+t)*H + h
+    int row = blockIdx.x;
     int d = threadIdx.x;
     if (d >= Dh) return;
     int bt = row / H, h = row - bt * H;
@@ -154,10 +218,9 @@ extern "C" __global__ void k_expand_flat(float* out, const float* in, int B, int
     out[(((long long)b * H + h) * T + t) * Dh + d] = in[src];
 }
 // sum gradient over the nrep query heads per kv head and apply inverse RoPE.
-// grad_in: [B, H, T, Dh]; out: [B*T, Nkv*Dh]
 extern "C" __global__ void k_k_reduce_rope_bwd_flat(float* out, const float* grad_in, const float* cos_tab, const float* sin_tab,
                                                     int B, int T, int Nkv, int H, int Dh, int nrep) {
-    int row = blockIdx.x;             // row = (b*T+t)*Nkv + g
+    int row = blockIdx.x;
     int d = threadIdx.x;
     if (d >= Dh) return;
     int bt = row / Nkv, g = row - bt * Nkv;
@@ -175,9 +238,9 @@ extern "C" __global__ void k_k_reduce_rope_bwd_flat(float* out, const float* gra
     float c = cos_tab[t * Dh + d], s = sin_tab[t * Dh + d];
     out[(long long)row * Dh + d] = acc * c - rot * s;
 }
-// sum gradient over nrep query heads for V. grad_in: [B,H,T,Dh]; out: [B*T, Nkv*Dh]
+// sum gradient over nrep query heads for V.
 extern "C" __global__ void k_v_reduce_flat(float* out, const float* grad_in, int B, int T, int Nkv, int H, int Dh, int nrep) {
-    int row = blockIdx.x;             // row = (b*T+t)*Nkv + g
+    int row = blockIdx.x;
     int d = threadIdx.x;
     if (d >= Dh) return;
     int bt = row / Nkv, g = row - bt * Nkv;
@@ -191,7 +254,7 @@ extern "C" __global__ void k_v_reduce_flat(float* out, const float* grad_in, int
 }
 // [B,H,T,Dh] -> [B*T, H*Dh]
 extern "C" __global__ void k_oh_to_flat(float* out, const float* in, int B, int T, int H, int Dh) {
-    int row = blockIdx.x;             // b*T+t
+    int row = blockIdx.x;
     if (row >= B * T) return;
     int b = row / T, t = row - b * T;
     int W = H * Dh;
@@ -203,7 +266,7 @@ extern "C" __global__ void k_oh_to_flat(float* out, const float* in, int B, int 
 }
 // [B*T, H*Dh] -> [B,H,T,Dh]
 extern "C" __global__ void k_flat_to_oh(float* out, const float* in, int B, int T, int H, int Dh) {
-    int row = blockIdx.x;             // b*T+t
+    int row = blockIdx.x;
     if (row >= B * T) return;
     int b = row / T, t = row - b * T;
     int W = H * Dh;
@@ -214,7 +277,9 @@ extern "C" __global__ void k_flat_to_oh(float* out, const float* in, int B, int 
     }
 }
 
-// ---------------- LayerNorm ----------------
+// ---------------------------------------------------------------------------
+// LayerNorm (always fp32 in both precisions, matching torch autocast)
+// ---------------------------------------------------------------------------
 extern "C" __global__ void k_ln_fwd(float* out, float* mean_out, float* rstd_out,
                                     const float* x, const float* gamma, const float* beta,
                                     int rows, int D, float eps) {
@@ -236,7 +301,6 @@ extern "C" __global__ void k_ln_fwd(float* out, float* mean_out, float* rstd_out
     for (int d = threadIdx.x; d < D; d += blockDim.x)
         yr[d] = (xr[d] - mean) * rstd * gamma[d] + beta[d];
 }
-// dx = rstd*(u - mean(u) - xhat*mean(u*xhat)), u = dout*gamma; if accum, dx += ...
 extern "C" __global__ void k_ln_bwd_dx(float* dx, const float* dout, const float* x,
                                        const float* mean, const float* rstd, const float* gamma,
                                        int rows, int D, int accum) {
@@ -268,7 +332,7 @@ extern "C" __global__ void k_ln_bwd_params(float* g, int beta_off, const float* 
                                            const float* mean, const float* rstd, int rows, int D) {
     __shared__ float shg[8][32];
     __shared__ float shb[8][32];
-    int tx = threadIdx.x & 31, ty = threadIdx.x >> 5;  // 8 row lanes x 32 cols
+    int tx = threadIdx.x & 31, ty = threadIdx.x >> 5;
     int col = blockIdx.x * 32 + tx;
     if (col >= D) return;
     float sg = 0.f, sb = 0.f;
@@ -288,9 +352,9 @@ extern "C" __global__ void k_ln_bwd_params(float* g, int beta_off, const float* 
     }
 }
 
-// ---------------- Attention softmax ----------------
-// scores s: [BH, QS, T] scaled QK^T; rows are absolute query q0+i, keys 0..q0+i visible.
-// In-place softmax over visible keys and zero over masked keys.
+// ---------------------------------------------------------------------------
+// Attention softmax (fp32)
+// ---------------------------------------------------------------------------
 extern "C" __global__ void k_softmax_causal(float* s, int BH, int QS, int T, int q0) {
     __shared__ float sh[32];
     int row = blockIdx.x;
@@ -309,7 +373,6 @@ extern "C" __global__ void k_softmax_causal(float* s, int BH, int QS, int T, int
     for (int j = threadIdx.x; j <= allowed; j += blockDim.x) r[j] = expf(r[j] - mx) * inv;
     for (int j = allowed + 1 + threadIdx.x; j < T; j += blockDim.x) r[j] = 0.f;
 }
-// dp -> dS in place; p unchanged; scale = 1/sqrt(Dh) folded into dS.
 extern "C" __global__ void k_softmax_causal_bwd(float* dp, const float* p, int BH, int QS, int T, int q0, float scale) {
     __shared__ float sh[32];
     int row = blockIdx.x;
@@ -327,18 +390,20 @@ extern "C" __global__ void k_softmax_causal_bwd(float* dp, const float* p, int B
     for (int j = allowed + 1 + threadIdx.x; j < T; j += blockDim.x) dpr[j] = 0.f;
 }
 
-// ---------------- SwiGLU ----------------
-extern "C" __global__ void k_swiglu_fwd(float* out, const float* w1, const float* w2, long long n) {
+// ---------------------------------------------------------------------------
+// SwiGLU (bf16 flag reproduces autocast's rounded silu/mul)
+// ---------------------------------------------------------------------------
+extern "C" __global__ void k_swiglu_fwd(float* out, const float* w1, const float* w2, long long n, int bf16) {
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long stride = (long long)gridDim.x * blockDim.x;
     for (; i < n; i += stride) {
         float a = w1[i];
         float s = a / (1.f + expf(-a));
-        out[i] = s * w2[i];
+        if (bf16) { s = bf16_rne(s); out[i] = bf16_rne(s * w2[i]); }
+        else out[i] = s * w2[i];
     }
 }
-// w1_io/w2_io hold w1/w2 on entry and dw1/dw2 on exit; da is d(out).
-extern "C" __global__ void k_swiglu_bwd(float* w1_io, float* w2_io, const float* da, long long n) {
+extern "C" __global__ void k_swiglu_bwd(float* w1_io, float* w2_io, const float* da, long long n, int bf16) {
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long stride = (long long)gridDim.x * blockDim.x;
     for (; i < n; i += stride) {
@@ -346,13 +411,20 @@ extern "C" __global__ void k_swiglu_bwd(float* w1_io, float* w2_io, const float*
         float sig = 1.f / (1.f + expf(-x));
         float s = x * sig;
         float ds = sig * (1.f + x * (1.f - sig));
-        w1_io[i] = g * y * ds;
-        w2_io[i] = g * s;
+        if (bf16) {
+            float s_bf = bf16_rne(s);
+            w1_io[i] = bf16_rne(g * y * ds);
+            w2_io[i] = bf16_rne(g * s_bf);
+        } else {
+            w1_io[i] = g * y * ds;
+            w2_io[i] = g * s;
+        }
     }
 }
 
-// ---------------- Fused head cross-entropy ----------------
-// logits [rows, V] in place -> grad (softmax - onehot) * scale; loss += sum(lse - tlog) * scale.
+// ---------------------------------------------------------------------------
+// Fused head cross-entropy
+// ---------------------------------------------------------------------------
 extern "C" __global__ void k_ce_grad(float* logits, const int* tgt, int rows, int V, float scale, float* loss) {
     __shared__ float sh[32];
     int r = blockIdx.x;
@@ -379,7 +451,9 @@ extern "C" __global__ void k_ce_grad(float* logits, const int* tgt, int rows, in
     }
 }
 
-// ---------------- Gradient norm ----------------
+// ---------------------------------------------------------------------------
+// Gradient norm
+// ---------------------------------------------------------------------------
 extern "C" __global__ void k_sumsq(const float* x, long long n, float* out) {
     __shared__ float sh[32];
     float s = 0.f;
@@ -390,10 +464,11 @@ extern "C" __global__ void k_sumsq(const float* x, long long n, float* out) {
     if (threadIdx.x == 0) atomicAdd(out, s);
 }
 
-// ---------------- Head chunk pack / unpack ----------------
-// pack rows [b, t0..t0+len) of [B,T,D] into out [B*len, D] (b-major)
+// ---------------------------------------------------------------------------
+// Head chunk pack / unpack
+// ---------------------------------------------------------------------------
 extern "C" __global__ void k_pack_rows(float* out, const float* in, int B, int T, int D, int t0, int len) {
-    int row = blockIdx.x;             // b*len + i
+    int row = blockIdx.x;
     if (row >= B * len) return;
     int b = row / len, i = row - b * len;
     const float* src = in + ((long long)b * T + t0 + i) * D;
@@ -408,5 +483,3 @@ extern "C" __global__ void k_unpack_rows(float* out, const float* in, int B, int
     const float* src = in + (long long)row * D;
     for (int d = threadIdx.x; d < D; d += blockDim.x) dst[d] = src[d];
 }
-
-// ---------------- Encode/decode helpers not needed ----------------

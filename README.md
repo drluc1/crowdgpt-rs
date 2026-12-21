@@ -1,65 +1,82 @@
 # crowdgpt-rs
 
-Rust + CUDA port of the CrowdGPT volunteer client (`client.py`, protocol v4.27)
-for the **Crowd-v1.6** model in fp32. It has two modes:
+GPU client for the **CrowdGPT** volunteer network (`client.py`, protocol v4.27)
+and the **Crowd-v1.6** model. It supports **NVIDIA (CUDA)**, **AMD (ROCm)** and
+**Apple (Metal)** with two training precisions, **fp32** and **bf16 autocast
+parity**.
 
-- **volunteer client** (the default): logs in, fetches tasks from the coordinator,
+The binary has two modes:
+
+- **volunteer client** (default): logs in, fetches tasks from the coordinator,
   trains on the local GPU and uploads the sparse delta;
-- **`--bench`**: the local training-step throughput benchmark, which prints the
-  same JSON as `CrowdGPT/tools/bench_throughput.py`.
+- **`--bench`**: local training-step throughput benchmark (`ng-throughput-1`).
 
-What one `micro_step` does:
+## Backends and precision
 
-- token embedding + hashed bigram **engram** lookup (host table, uploaded rows)
-- 24 pre-LN transformer blocks with RoPE, GQA (16 query / 4 KV heads, 96 dim),
-  chunked causal attention (256-query chunks), SwiGLU MLP
-- activation checkpointing: saves only the 25 residual-stream checkpoints
-  (`~600 MiB` at bs=2, seq=2048) and recomputes each block in backward
-- final LayerNorm + **fused chunked cross-entropy head** (vocab 151669,
-  loss chunk 256, tied `wte` weight): forward + loss + gradients in one pass
-- backward for all blocks, embedding and engram (sparse host gradient map)
-- dense AdamW (`lr=1e-4, betas=(0.9,0.95), wd=0.01`, no decay on 1-D params and
-  `wte`) with host fp32 master weights/moments, gradient norm clip at 1.0,
-  finite guard, engram sparse Adam (`lr=1e-4, betas=(0.9,0.999)`), and the
-  `_wte_project_step` shared-component projection (`beta=0.1`).
+| Backend | Detection | Runtime compiler | BLAS | Default precision | `X-Client-Backend` |
+|---|---|---|---|---|---|
+| NVIDIA CUDA | `libcuda.so.1` | NVRTC (dynamic) | cuBLAS (dynamic) | `bf16` | `CUDA` |
+| AMD ROCm | `libamdhip64.so` | hipRTC (dynamic) | hipBLAS (dynamic) | `bf16` | `ROCM` |
+| Apple Metal | system Metal | Metal Shading Language | MPSMatrixMultiplication | `fp32` | `MPS` |
 
-## Requirements
+`CROWDGPT_BACKEND=auto|cuda|rocm|metal` forces a backend. On Linux `auto` tries
+CUDA first and then ROCm; macOS uses Metal.
 
-- **Linux** (x86_64) and Rust 1.85 or newer (edition 2024).
-- **An NVIDIA GPU with compute capability 5.0 to 9.0**: Maxwell, Pascal, Volta,
-  Turing, Ampere, Ada and Hopper (GTX 900/10 series, RTX 20/30/40 series and the
-  matching data-centre cards). The kernels are compiled at runtime by NVRTC for
-  the GPU it finds, so there is no per-card build.
-  Blackwell cards (RTX 50 series, compute capability 10.x/12.x) are **not
-  supported yet**: NVRTC 12.4 cannot target them.
-- **A driver for CUDA 12.4 or newer** (R550+).
-- **About 7 GB of free VRAM**: weights and gradients stay on the GPU in fp32.
-  The benchmark peaks at 6.4 GB at batch 2 × 2048 tokens; the client picks the
-  batch size from the memory it finds free.
-- **NVRTC 12.4 and cuBLAS 12.4.** They are not linked at build time: `run.sh`
-  loads them from the `nvidia` pip packages. If you already run the Python
-  CrowdGPT client, its venv is found automatically. Otherwise:
+`--dtype auto|fp32|bf16` (or `CROWDGPT_DTYPE`) selects the numeric mode; in the
+volunteer client `CROWDGPT_DTYPE` is the environment fallback. `auto`
+chooses bf16 on CUDA/ROCm and fp32 on Metal, matching the official Python
+client. A cohort task can override this with `crossCheck.targetAutocast`
+(`bf16` or `fp32`); a client that cannot run bf16 aborts the round cleanly.
 
-  ```bash
-  python3 -m venv ~/cuda124
-  ~/cuda124/bin/pip install "nvidia-cuda-nvrtc-cu12==12.4.*" "nvidia-cublas-cu12==12.4.*"
-  export CROWDGPT_NVIDIA_DIR=$(echo ~/cuda124/lib/python3*/site-packages/nvidia)
-  ```
+### bf16 mode
 
-So far it has only been tested on a GTX 1080 Ti (sm_61).
+The bf16 path is **bit-compatible with PyTorch bf16 autocast**, using explicit
+round-to-nearest-even at every point where autocast inserts a bf16 cast:
 
-## Build and run
+- linear projections round inputs, weights and output to bf16 while accumulating
+  in fp32 (`C = round_bf16(round_bf16(A) @ round_bf16(W)^T)`);
+- LayerNorm, softmax, embedding and cross-entropy stay fp32;
+- SwiGLU rounds its intermediate and output;
+- attention runs the fp32 math on bf16-rounded Q/K/V and rounds the result;
+- every micro-batch gradient contribution is rounded to bf16 before being added
+  to the fp32 master gradient.
 
-`run.sh` sets `LD_LIBRARY_PATH` to the CUDA 12.4 libraries (with a small shim
-for the unversioned `libnvrtc.so` / `libcublas*.so` names) and runs the release
-binary.
+All device tensors stay fp32, so the same code runs on every backend and on
+cards without native bf16 tensor cores (including Pascal and Metal). This is
+verified by comparing model losses and per-parameter gradient norms against the
+official Python client on identical inputs.
+
+## Testing and build
 
 ```bash
-git clone https://github.com/jpmlima/crowdgpt-rs
-cd crowdgpt-rs
 cargo build --release
 cargo test --release
 ```
+
+On Linux no CUDA/ROCm toolkit is needed at build time: CUDA is loaded
+dynamically through `cudarc` and ROCm through `libloading`. On macOS the Metal
+framework ships with the OS.
+
+`run.sh` extends `LD_LIBRARY_PATH` automatically using, in order:
+`CROWDGPT_NVIDIA_DIR` (a `site-packages/nvidia` dir), the CrowdGPT Python venv
+(`~/.local/share/crowdgpt/.venv`), and the system CUDA toolkit
+(`/opt/cuda`, `/usr/local/cuda`). ROCm libraries are found via `ROCM_PATH` /
+`HIP_PATH` or `/opt/rocm/lib`.
+
+```bash
+./run.sh --help
+```
+
+## Requirements
+
+- NVIDIA: GPU compute capability 5.0–9.0 (Maxwell through Hopper); runtime
+  compiled by NVRTC for the detected card. About 6–7 GB free VRAM at
+  bs 2 × seq 2048.
+- AMD: ROCm 6 or 7 with HIP, hipBLAS and hipRTC (`libamdhip64`,
+  `libhipblas`, `libhiprtc`). The kernels are compiled by hipRTC for the
+  device's gfx target.
+- Apple: macOS with Metal.
+- Rust 1.85+ (edition 2024).
 
 ## Volunteer client
 
@@ -69,19 +86,22 @@ cargo test --release
 ./run.sh --dry-run                    # fetch task metadata only (exit 0 ok, 5 no task)
 ./run.sh                              # train until stopped
 ./run.sh --rounds 1                   # train one round and exit
+./run.sh --dtype fp32                 # force fp32
+./run.sh --dtype bf16                 # force bf16 autocast parity
 ```
 
-The session, device id, throughput history and Hugging Face weight cache live in
-`~/.local/share/crowdgpt/checkpoints` (shared with the Python client; override with
-`--state-dir` or `CROWDGPT_STATE_DIR`). Other options:
+The session, device id, throughput history and Hugging Face weight cache live
+in `~/.local/share/crowdgpt/checkpoints` (shared with the Python client;
+override with `--state-dir` or `CROWDGPT_STATE_DIR`). Other options:
 
-- `--server URL` coordinator; `--token T` / `CROWDGPT_TOKEN`; `--user` + `--password`
-  / `CROWDGPT_PASSWORD` for a one-off login; `--anon` to train without an account
+- `--server URL` coordinator; `--token T` / `CROWDGPT_TOKEN`; `--user` +
+  `--password` / `CROWDGPT_PASSWORD` for a one-off login; `--anon` to train
+  without an account
 - `--no-engram` (or `CROWDGPT_ENGRAM=0`) to train without the engram table
 - `--vram-gb N` caps the GPU memory budget (default: free memory minus 1.5 GB)
 - `--sparse-container sk2|sk1` (or `CROWDGPT_SPARSE_CONTAINER`), default `sk2`
 - `--no-hf` (or `CROWDGPT_HF_WEIGHTS=0`) streams weights from the coordinator
-  instead of downloading them from Hugging Face
+  instead of Hugging Face
 
 Exit codes: `0` ok, `1` error, `2` authentication/usage error, `5` no task
 (`--dry-run`), `6` cohort abort, `7` coordinator rejected this client.
@@ -89,7 +109,9 @@ Exit codes: `0` ok, `1` error, `2` authentication/usage error, `5` no task
 ## Benchmark
 
 ```bash
-./run.sh --bench --steps 4 --warmup 1 --batch 2 --seq 2048 --out /tmp/bench_rs.json
+./run.sh --bench --steps 4 --warmup 1 --batch 2 --seq 2048 --out /tmp/bench.json
+./run.sh --bench --dtype fp32 --steps 4 --batch 2 --seq 2048
+./run.sh --bench --dtype bf16 --steps 4 --batch 2 --seq 2048
 ```
 
 By default it picks the newest `model__*.safetensors` and
@@ -99,12 +121,28 @@ By default it picks the newest `model__*.safetensors` and
 
 - `--steps N --warmup N --batch N --seq N`
 - `--no-engram` benchmarks the model without the engram table
-- `--accum N` (default `max(1, round(131072 / (batch*seq)))`, i.e. 32 for bs=2, seq=2048)
+- `--accum N` (default `max(1, round(131072 / (batch*seq)))`)
 - `--seed N` for the token RNG
 - `--x-file FILE --y-file FILE`: raw little-endian i32 `batch*seq` tokens for
   reproducible verification against a reference
-- `--debug`: timings, loss, gradient norm on stderr
+- `--debug`: backend, precision, timings, loss and gradient norm on stderr
 - `--grad-report`: per-parameter dense gradient norms after the first warm-up step
+
+The JSON records `backend`, `device`, `cuda`/`hip` version, `weightDtype` and
+`throughput.autocast`.
+
+## Architecture
+
+- `src/backend/`: `Device` / `Buf` / `Arg` abstraction and the CUDA, ROCm and
+  Metal implementations. Kernels live in `src/kernels.cu` (compiled by NVRTC or
+  hipRTC) and `src/kernels.metal` (Metal Shading Language).
+- `src/engine.rs`: Crowd-v1.6 training step (embedding + engram, 24 transformer
+  blocks with RoPE/GQA/chunked causal attention/SwiGLU, activation
+  checkpointing, fused chunked cross-entropy head, fp32/bf16 modes, dense
+  AdamW + sparse engram Adam + shared-component projection).
+- `src/delta.rs`: SPK2/SPK1 sparse, dense bf16, NGD1 and engram q4 codecs.
+- `src/client/`: coordinator protocol, auth, Hugging Face cache, rounds,
+  heartbeat and uploads.
 
 ## License
 

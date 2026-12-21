@@ -1,12 +1,11 @@
-use anyhow::{anyhow, bail, Result};
-use cudarc::driver::{CudaSlice, CudaView, CudaViewMut};
+use anyhow::{Result, anyhow, bail};
 use memmap2::MmapOptions;
 use rayon::prelude::*;
 use serde_json::Value;
 use std::fs::File;
 use std::path::Path;
 
-use crate::cuda::Gpu;
+use crate::backend::{Buf, Device};
 
 pub const VOCAB: usize = 151_669;
 pub const DIM: usize = 1_536;
@@ -44,11 +43,8 @@ pub struct P {
 }
 
 impl P {
-    pub fn view<'a>(&self, w: &'a CudaSlice<f32>) -> CudaView<'a, f32> {
+    pub fn slice(&self, w: &Buf) -> Buf {
         w.slice(self.off..self.off + self.len)
-    }
-    pub fn view_mut<'a>(&self, g: &'a mut CudaSlice<f32>) -> CudaViewMut<'a, f32> {
-        g.slice_mut(self.off..self.off + self.len)
     }
 }
 
@@ -203,13 +199,20 @@ impl FlatSafetensors {
             bail!("read_f32 out of range: {start}+{n} > {}", self.info.numel);
         }
         let bytes = self.bytes();
-        let elem = if self.info.dtype == "F32" { 4usize } else { 2usize };
+        let elem = if self.info.dtype == "F32" {
+            4usize
+        } else {
+            2usize
+        };
         let slice = &bytes[start * elem..(start + n) * elem];
         convert_slice_bf16_to_f32(slice, dst, &self.info.dtype)
     }
 }
 
-pub fn parse_safetensors(path: &Path, expected_numel: usize) -> Result<(memmap2::Mmap, usize, StInfo)> {
+pub fn parse_safetensors(
+    path: &Path,
+    expected_numel: usize,
+) -> Result<(memmap2::Mmap, usize, StInfo)> {
     let file = File::open(path).map_err(|e| anyhow!("open {}: {e}", path.display()))?;
     let mmap = unsafe { MmapOptions::new().map(&file) }
         .map_err(|e| anyhow!("mmap {}: {e}", path.display()))?;
@@ -310,15 +313,12 @@ fn convert_slice_bf16_to_f32(src: &[u8], dst: &mut [f32], dtype: &str) -> Result
     Ok(())
 }
 
-pub fn load_model_safetensors(
-    gpu: &Gpu,
-    path: &Path,
-) -> Result<(CudaSlice<f32>, Vec<f32>)> {
+pub fn load_model_safetensors(dev: &Device, path: &Path) -> Result<(Buf, Vec<f32>)> {
     let (mmap, base, info) = parse_safetensors(path, EXPECTED_MODEL_NUMEL)?;
     let bytes = &mmap[base + info.start as usize..base + info.end as usize];
     let n = info.numel;
     let mut w_host = vec![0f32; n];
-    let mut w_gpu = gpu.stream.alloc_zeros::<f32>(n)?;
+    let w_gpu = dev.alloc(n)?;
 
     let elem = if info.dtype == "F32" { 4usize } else { 2usize };
     let chunk_elems = 8 * 1024 * 1024usize; // 16-32 MiB input chunks
@@ -330,12 +330,11 @@ pub fn load_model_safetensors(
             &mut w_host[start..start + count],
             &info.dtype,
         )?;
-        let mut dst = w_gpu.slice_mut(start..start + count);
-        gpu.stream
-            .memcpy_htod(&w_host[start..start + count], &mut dst)?;
+        let dst = w_gpu.slice(start..start + count);
+        dev.memcpy_htod(&w_host[start..start + count], &dst)?;
         start += count;
     }
-    gpu.sync()?;
+    dev.sync()?;
     Ok((w_gpu, w_host))
 }
 

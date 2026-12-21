@@ -1,0 +1,877 @@
+//! Cross-platform GPU backend for the CrowdGPT training step.
+//!
+//! The engine talks only to [`Device`], [`Buf`] and [`Arg`]. Concrete backends
+//! live in `cuda`, `rocm` and `metal` and implement the small [`Backend`] trait
+//! below. Everything the training loop needs is intentionally narrow:
+//!
+//! * flat `f32` device buffers and views,
+//! * host/device copies and memset,
+//! * SGEMM / strided-batched SGEMM,
+//! * kernel launches by name with pointer + scalar arguments.
+//!
+//! Numerical format support is expressed at the engine level as
+//! [`Precision::Fp32`] or [`Precision::Bf16`].  In bf16 mode the engine keeps
+//! the same f32 buffers and performs explicit round-to-nearest-even to bf16 at
+//! the exact points where PyTorch autocast inserts a bf16 cast.  This is
+//! numerically identical to autocast matmuls (bf16 inputs, f32 accumulate, bf16
+//! output) on every backend and, on GPUs without bf16 tensor cores (e.g.
+//! Pascal), also the fastest path.
+
+use anyhow::{Result, anyhow};
+use std::any::Any;
+use std::fmt;
+use std::sync::Arc;
+
+#[cfg(target_os = "linux")]
+pub mod cuda;
+#[cfg(target_os = "macos")]
+pub mod metal;
+#[cfg(target_os = "linux")]
+pub mod rocm;
+
+pub const KERNEL_NAMES: &[&str] = &[
+    "k_zero",
+    "k_copy",
+    "k_scale",
+    "k_add_inplace",
+    "k_add_out",
+    "k_add_scaled",
+    "k_embed_add",
+    "k_embed_bwd",
+    "k_rope_fwd",
+    "k_rope_bwd_flat",
+    "k_kv_expand",
+    "k_expand_flat",
+    "k_k_reduce_rope_bwd_flat",
+    "k_v_reduce_flat",
+    "k_oh_to_flat",
+    "k_flat_to_oh",
+    "k_ln_fwd",
+    "k_ln_bwd_dx",
+    "k_ln_bwd_params",
+    "k_softmax_causal",
+    "k_softmax_causal_bwd",
+    "k_swiglu_fwd",
+    "k_swiglu_bwd",
+    "k_ce_grad",
+    "k_sumsq",
+    "k_pack_rows",
+    "k_unpack_rows",
+    "k_bf16_round",
+    "k_copy_round_bf16",
+    "k_add_round_bf16",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum BackendKind {
+    Cuda,
+    Rocm,
+    Metal,
+}
+
+impl BackendKind {
+    /// Value sent in `X-Client-Backend` (matches official client.py).
+    pub fn header_name(self) -> &'static str {
+        match self {
+            BackendKind::Cuda => "CUDA",
+            BackendKind::Rocm => "ROCM",
+            BackendKind::Metal => "MPS",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BackendKind::Cuda => "CUDA",
+            BackendKind::Rocm => "ROCm",
+            BackendKind::Metal => "Metal",
+        }
+    }
+}
+
+/// Training numeric mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Precision {
+    Fp32,
+    Bf16,
+}
+
+impl Precision {
+    pub fn label(self) -> &'static str {
+        match self {
+            Precision::Fp32 => "fp32",
+            Precision::Bf16 => "bf16",
+        }
+    }
+}
+
+/// Kernel argument understood by all backends.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub enum Arg {
+    /// Device pointer (absolute address, already offset for views).
+    Ptr(u64),
+    I32(i32),
+    U32(u32),
+    I64(i64),
+    F32(f32),
+}
+
+impl Arg {
+    pub fn buf(b: &Buf) -> Arg {
+        Arg::Ptr(b.ptr())
+    }
+}
+
+/// Anything that can be passed to the `launch!` macro.
+#[allow(dead_code)]
+pub trait IntoArg {
+    fn into_arg(self) -> Arg;
+}
+
+impl IntoArg for Arg {
+    fn into_arg(self) -> Arg {
+        self
+    }
+}
+impl IntoArg for &Buf {
+    fn into_arg(self) -> Arg {
+        Arg::Ptr(self.ptr())
+    }
+}
+impl IntoArg for &mut Buf {
+    fn into_arg(self) -> Arg {
+        Arg::Ptr(self.ptr())
+    }
+}
+impl IntoArg for Buf {
+    fn into_arg(self) -> Arg {
+        Arg::Ptr(self.ptr())
+    }
+}
+impl IntoArg for &i32 {
+    fn into_arg(self) -> Arg {
+        Arg::I32(*self)
+    }
+}
+impl IntoArg for &u32 {
+    fn into_arg(self) -> Arg {
+        Arg::U32(*self)
+    }
+}
+impl IntoArg for &i64 {
+    fn into_arg(self) -> Arg {
+        Arg::I64(*self)
+    }
+}
+impl IntoArg for &f32 {
+    fn into_arg(self) -> Arg {
+        Arg::F32(*self)
+    }
+}
+impl IntoArg for i32 {
+    fn into_arg(self) -> Arg {
+        Arg::I32(self)
+    }
+}
+impl IntoArg for u32 {
+    fn into_arg(self) -> Arg {
+        Arg::U32(self)
+    }
+}
+impl IntoArg for i64 {
+    fn into_arg(self) -> Arg {
+        Arg::I64(self)
+    }
+}
+impl IntoArg for f32 {
+    fn into_arg(self) -> Arg {
+        Arg::F32(self)
+    }
+}
+
+/// Backing storage shared by a buffer and all its views.
+pub(crate) struct Alloc {
+    /// Backend-specific token base (CUDA/ROCm device pointer, Metal buffer token).
+    pub(crate) base: u64,
+    pub(crate) dev: Device,
+    #[allow(dead_code)]
+    pub(crate) bytes: usize,
+    #[allow(dead_code)]
+    pub(crate) native: Box<dyn Any + Send + Sync>,
+}
+
+impl Alloc {
+    fn token(&self, byte_offset: usize) -> u64 {
+        self.dev.inner.make_ptr(self.base, byte_offset)
+    }
+}
+
+impl Drop for Alloc {
+    fn drop(&mut self) {
+        if let Err(e) = self.dev.inner.free_raw(self.base) {
+            eprintln!("[backend] free {:#x} failed: {e}", self.base);
+        }
+    }
+}
+
+/// A contiguous device buffer, or a contiguous view into one.
+#[derive(Clone)]
+pub struct Buf {
+    alloc: Arc<Alloc>,
+    offset: usize, // in bytes
+    len: usize,    // in f32 elements
+}
+
+impl fmt::Debug for Buf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Buf(len={}, off={})", self.len, self.offset)
+    }
+}
+
+#[allow(dead_code)]
+impl Buf {
+    pub fn alloc(dev: &Device, len: usize) -> Result<Self> {
+        let bytes = len
+            .checked_mul(4)
+            .ok_or_else(|| anyhow!("buffer size overflow: {len} f32"))?;
+        dev.inner.alloc(dev, bytes)
+    }
+
+    #[doc(hidden)]
+    pub fn from_parts(
+        dev: Device,
+        base: u64,
+        bytes: usize,
+        offset: usize,
+        len: usize,
+        native: Box<dyn Any + Send + Sync>,
+    ) -> Self {
+        Buf {
+            alloc: Arc::new(Alloc {
+                base,
+                dev,
+                bytes,
+                native,
+            }),
+            offset,
+            len,
+        }
+    }
+
+    /// Number of f32 elements.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Backend-specific address token for element 0 of this view.
+    pub fn ptr(&self) -> u64 {
+        self.alloc.token(self.offset)
+    }
+
+    pub fn base_ptr(&self) -> u64 {
+        self.alloc.base
+    }
+
+    pub(crate) fn byte_offset(&self) -> usize {
+        self.offset
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.len * 4
+    }
+
+    pub fn slice(&self, range: std::ops::Range<usize>) -> Buf {
+        assert!(range.start <= range.end && range.end <= self.len);
+        Buf {
+            alloc: self.alloc.clone(),
+            offset: self.offset + range.start * 4,
+            len: range.end - range.start,
+        }
+    }
+
+    pub fn slice_mut(&mut self, range: std::ops::Range<usize>) -> Buf {
+        self.slice(range)
+    }
+
+    pub fn split_at(&self, mid: usize) -> (Buf, Buf) {
+        (self.slice(0..mid), self.slice(mid..self.len))
+    }
+
+    pub fn split_at_mut(&mut self, mid: usize) -> (Buf, Buf) {
+        (self.slice(0..mid), self.slice(mid..self.len))
+    }
+}
+
+/// Implemented by each concrete backend.
+#[allow(dead_code)]
+pub trait Backend: Send + Sync {
+    fn kind(&self) -> BackendKind;
+    fn name(&self) -> String;
+    fn compute_cap(&self) -> Option<(i32, i32)>;
+    fn supports_bf16(&self) -> bool;
+    /// Version string for benchmark JSON (`"12.4"`, `"7.0"`, `"metal"`...).
+    fn version(&self) -> String;
+
+    /// Allocate `bytes` (rounded up to at least 4) on the device and return a
+    /// zero-length buffer token owning the allocation.
+    fn alloc(&self, dev: &Device, bytes: usize) -> Result<Buf>;
+    /// Translate `(base, byte_offset)` into a launch argument token.
+    fn make_ptr(&self, base: u64, offset: usize) -> u64;
+    /// Release an allocation made by [`Backend::alloc`].
+    fn free_raw(&self, base: u64) -> Result<()>;
+    fn copy_htod(&self, buf: &Buf, src: &[f32]) -> Result<()>;
+    fn copy_raw_htod(&self, buf: &Buf, bytes: &[u8]) -> Result<()>;
+    fn copy_dtoh(&self, buf: &Buf, dst: &mut [f32]) -> Result<()>;
+    fn copy_dtod(&self, dst: &Buf, src: &Buf) -> Result<()>;
+    fn memset_zero(&self, buf: &Buf) -> Result<()>;
+    fn sync(&self) -> Result<()>;
+    /// (free bytes, total bytes)
+    fn mem_info(&self) -> (u64, u64);
+
+    fn launch(
+        &self,
+        name: &str,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        args: &[Arg],
+    ) -> Result<()>;
+
+    /// Row-major GEMM: C[m,n] = alpha * op(A) * op(B) + beta * C.
+    /// `op_a=false`: A is [m,k]; `op_a=true`: A is [k,m].
+    /// `op_b=false`: B is [k,n]; `op_b=true`: B is [n,k].
+    /// Leading dimensions (`lda`, `ldb`, `ldc`) are row strides in elements.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_ld(
+        &self,
+        op_a: bool,
+        op_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &Buf,
+        lda: usize,
+        b: &Buf,
+        ldb: usize,
+        beta: f32,
+        c: &Buf,
+        ldc: usize,
+    ) -> Result<()>;
+
+    /// Row-major GEMM with tightly packed matrices.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm(
+        &self,
+        op_a: bool,
+        op_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &Buf,
+        b: &Buf,
+        beta: f32,
+        c: &Buf,
+    ) -> Result<()> {
+        self.gemm_ld(
+            op_a,
+            op_b,
+            m,
+            n,
+            k,
+            alpha,
+            a,
+            if op_a { m } else { k },
+            b,
+            if op_b { k } else { n },
+            beta,
+            c,
+            n,
+        )
+    }
+
+    /// Strided-batched GEMM with explicit leading dimensions; strides and
+    /// leading dimensions are in elements.
+    #[allow(clippy::too_many_arguments)]
+    fn bgemm_ld(
+        &self,
+        batch: usize,
+        op_a: bool,
+        op_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &Buf,
+        lda: usize,
+        stride_a: usize,
+        b: &Buf,
+        ldb: usize,
+        stride_b: usize,
+        beta: f32,
+        c: &Buf,
+        ldc: usize,
+        stride_c: usize,
+    ) -> Result<()>;
+
+    /// Strided-batched GEMM with tightly packed matrices.
+    #[allow(clippy::too_many_arguments)]
+    fn bgemm(
+        &self,
+        batch: usize,
+        op_a: bool,
+        op_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &Buf,
+        stride_a: usize,
+        b: &Buf,
+        stride_b: usize,
+        beta: f32,
+        c: &Buf,
+        stride_c: usize,
+    ) -> Result<()> {
+        self.bgemm_ld(
+            batch,
+            op_a,
+            op_b,
+            m,
+            n,
+            k,
+            alpha,
+            a,
+            if op_a { m } else { k },
+            stride_a,
+            b,
+            if op_b { k } else { n },
+            stride_b,
+            beta,
+            c,
+            n,
+            stride_c,
+        )
+    }
+}
+
+/// Handle to the selected accelerator.
+#[derive(Clone)]
+pub struct Device {
+    pub(crate) inner: Arc<dyn Backend>,
+}
+
+#[allow(dead_code)]
+impl Device {
+    /// Open the best available backend. `CROWDGPT_BACKEND` may force
+    /// `cuda`, `rocm` or `metal`.
+    pub fn new() -> Result<Self> {
+        let req = std::env::var("CROWDGPT_BACKEND")
+            .unwrap_or_else(|_| "auto".into())
+            .trim()
+            .to_ascii_lowercase();
+        match req.as_str() {
+            "cuda" => Self::cuda(),
+            "rocm" | "hip" => Self::rocm(),
+            "metal" | "mps" => Self::metal(),
+            "" | "auto" => {
+                #[cfg(target_os = "macos")]
+                {
+                    return Self::metal();
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    match Self::cuda() {
+                        Ok(d) => return Ok(d),
+                        Err(e) => {
+                            if let Ok(d) = Self::rocm() {
+                                return Ok(d);
+                            }
+                            return Err(e.context("no CUDA or ROCm device available"));
+                        }
+                    }
+                }
+                #[allow(unreachable_code)]
+                Err(anyhow!("no supported GPU backend on this platform"))
+            }
+            other => Err(anyhow!(
+                "unknown CROWDGPT_BACKEND={other:?} (expected auto|cuda|rocm|metal)"
+            )),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn cuda() -> Result<Self> {
+        Ok(Self {
+            inner: Arc::new(cuda::CudaBackend::new()?),
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn cuda() -> Result<Self> {
+        Err(anyhow!("CUDA backend is only built on Linux"))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn rocm() -> Result<Self> {
+        Ok(Self {
+            inner: Arc::new(rocm::RocmBackend::new()?),
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn rocm() -> Result<Self> {
+        Err(anyhow!("ROCm backend is only built on Linux"))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn metal() -> Result<Self> {
+        Ok(Self {
+            inner: Arc::new(metal::MetalBackend::new()?),
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn metal() -> Result<Self> {
+        Err(anyhow!("Metal backend is only built on macOS"))
+    }
+
+    pub fn kind(&self) -> BackendKind {
+        self.inner.kind()
+    }
+
+    pub fn name(&self) -> String {
+        self.inner.name()
+    }
+
+    pub fn compute_capability(&self) -> Option<(i32, i32)> {
+        self.inner.compute_cap()
+    }
+
+    pub fn supports_bf16(&self) -> bool {
+        self.inner.supports_bf16()
+    }
+
+    pub fn backend_version(&self) -> String {
+        self.inner.version()
+    }
+
+    pub fn alloc(&self, len: usize) -> Result<Buf> {
+        let mut b = Buf::alloc(self, len)?;
+        self.memset_zero(&b)?;
+        let _ = &mut b;
+        Ok(b)
+    }
+
+    pub fn alloc_zeros(&self, len: usize) -> Result<Buf> {
+        self.alloc(len)
+    }
+
+    pub fn copy_htod(&self, buf: &Buf, src: &[f32]) -> Result<()> {
+        assert!(src.len() <= buf.len(), "copy_htod: dst too small");
+        self.inner.copy_htod(buf, src)
+    }
+
+    pub fn copy_dtoh(&self, buf: &Buf, dst: &mut [f32]) -> Result<()> {
+        assert!(dst.len() <= buf.len(), "copy_dtoh: src too small");
+        self.inner.copy_dtoh(buf, dst)
+    }
+
+    pub fn clone_htod(&self, src: &[f32]) -> Result<Buf> {
+        let b = self.alloc(src.len())?;
+        self.copy_htod(&b, src)?;
+        Ok(b)
+    }
+
+    pub fn clone_dtoh(&self, buf: &Buf) -> Result<Vec<f32>> {
+        let mut v = vec![0f32; buf.len()];
+        self.copy_dtoh(buf, &mut v)?;
+        Ok(v)
+    }
+
+    pub fn memcpy_htod(&self, src: &[f32], dst: &Buf) -> Result<()> {
+        self.copy_htod(dst, src)
+    }
+
+    /// Copy 32-bit integer host data into a device buffer. The backend treats
+    /// buffers as untyped byte storage; the f32 copy path is byte-identical.
+    pub fn memcpy_htod_i32(&self, src: &[i32], dst: &Buf) -> Result<()> {
+        let bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(src.as_ptr() as *const u8, src.len() * 4) };
+        self.inner.copy_raw_htod(dst, bytes)
+    }
+
+    pub fn memcpy_dtoh(&self, src: &Buf, dst: &mut [f32]) -> Result<()> {
+        self.copy_dtoh(src, dst)
+    }
+
+    pub fn copy_dtod(&self, dst: &Buf, src: &Buf) -> Result<()> {
+        self.inner.copy_dtod(dst, src)
+    }
+
+    pub fn memset_zero(&self, buf: &Buf) -> Result<()> {
+        self.inner.memset_zero(buf)
+    }
+
+    pub fn sync(&self) -> Result<()> {
+        self.inner.sync()
+    }
+
+    /// (free GiB, total GiB)
+    pub fn mem_info_gb(&self) -> (f64, f64) {
+        let (free, total) = self.inner.mem_info();
+        (
+            free as f64 / 1024.0f64.powi(3),
+            total as f64 / 1024.0f64.powi(3),
+        )
+    }
+
+    pub fn launch(
+        &self,
+        name: &str,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        args: &[Arg],
+    ) -> Result<()> {
+        self.inner.launch(name, grid, block, args)
+    }
+
+    pub fn info(&self) -> String {
+        let (free, _) = self.mem_info_gb();
+        format!("{} (free {:.0} MiB)", self.name(), free * 1024.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm(
+        &self,
+        op_a: bool,
+        op_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &Buf,
+        b: &Buf,
+        beta: f32,
+        c: &Buf,
+    ) -> Result<()> {
+        self.inner.gemm(op_a, op_b, m, n, k, alpha, a, b, beta, c)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_ld(
+        &self,
+        op_a: bool,
+        op_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &Buf,
+        lda: usize,
+        b: &Buf,
+        ldb: usize,
+        beta: f32,
+        c: &Buf,
+        ldc: usize,
+    ) -> Result<()> {
+        let lda = if lda == 0 {
+            if op_a { m } else { k }
+        } else {
+            lda
+        };
+        let ldb = if ldb == 0 {
+            if op_b { k } else { n }
+        } else {
+            ldb
+        };
+        let ldc = if ldc == 0 { n } else { ldc };
+        self.inner
+            .gemm_ld(op_a, op_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_nn(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &Buf,
+        b: &Buf,
+        beta: f32,
+        c: &Buf,
+    ) -> Result<()> {
+        self.gemm(false, false, m, n, k, alpha, a, b, beta, c)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_nt(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &Buf,
+        b: &Buf,
+        beta: f32,
+        c: &Buf,
+    ) -> Result<()> {
+        self.gemm(false, true, m, n, k, alpha, a, b, beta, c)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_tn(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &Buf,
+        b: &Buf,
+        beta: f32,
+        c: &Buf,
+    ) -> Result<()> {
+        self.gemm(true, false, m, n, k, alpha, a, b, beta, c)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bgemm(
+        &self,
+        batch: usize,
+        op_a: bool,
+        op_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &Buf,
+        stride_a: usize,
+        b: &Buf,
+        stride_b: usize,
+        beta: f32,
+        c: &Buf,
+        stride_c: usize,
+    ) -> Result<()> {
+        self.inner.bgemm(
+            batch, op_a, op_b, m, n, k, alpha, a, stride_a, b, stride_b, beta, c, stride_c,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bgemm_ld(
+        &self,
+        batch: usize,
+        op_a: bool,
+        op_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &Buf,
+        lda: usize,
+        stride_a: usize,
+        b: &Buf,
+        ldb: usize,
+        stride_b: usize,
+        beta: f32,
+        c: &Buf,
+        ldc: usize,
+        stride_c: usize,
+    ) -> Result<()> {
+        let lda = if lda == 0 {
+            if op_a { m } else { k }
+        } else {
+            lda
+        };
+        let ldb = if ldb == 0 {
+            if op_b { k } else { n }
+        } else {
+            ldb
+        };
+        let ldc = if ldc == 0 { n } else { ldc };
+        self.inner.bgemm_ld(
+            batch, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc,
+            stride_c,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bgemm_nn(
+        &self,
+        batch: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &Buf,
+        stride_a: usize,
+        b: &Buf,
+        stride_b: usize,
+        beta: f32,
+        c: &Buf,
+        stride_c: usize,
+    ) -> Result<()> {
+        self.bgemm(
+            batch, false, false, m, n, k, alpha, a, stride_a, b, stride_b, beta, c, stride_c,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bgemm_nt(
+        &self,
+        batch: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &Buf,
+        stride_a: usize,
+        b: &Buf,
+        stride_b: usize,
+        beta: f32,
+        c: &Buf,
+        stride_c: usize,
+    ) -> Result<()> {
+        self.bgemm(
+            batch, false, true, m, n, k, alpha, a, stride_a, b, stride_b, beta, c, stride_c,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bgemm_tn(
+        &self,
+        batch: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &Buf,
+        stride_a: usize,
+        b: &Buf,
+        stride_b: usize,
+        beta: f32,
+        c: &Buf,
+        stride_c: usize,
+    ) -> Result<()> {
+        self.bgemm(
+            batch, true, false, m, n, k, alpha, a, stride_a, b, stride_b, beta, c, stride_c,
+        )
+    }
+}
+
+/// Launch a kernel by name. Arguments are converted via [`IntoArg`].
+#[macro_export]
+macro_rules! klaunch {
+    ($dev:expr, $name:expr, $grid:expr, $block:expr $(, $arg:expr)* $(,)?) => {{
+        use $crate::backend::IntoArg;
+        let args = [$(($arg).into_arg()),*];
+        $dev.launch($name, $grid, $block, &args)
+            .unwrap_or_else(|e| panic!("kernel {} launch failed: {e}", $name));
+    }};
+}

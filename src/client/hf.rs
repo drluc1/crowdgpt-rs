@@ -1,6 +1,6 @@
 //! Hugging Face weight resolution, content-addressed cache and cache pruning.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -10,11 +10,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::client::net::Heartbeat;
 use crate::client::{
-    ensure_dir, log_info, Client, HF_MODEL_REPO_ID, MAX_CACHED_REVISIONS,
-    MAX_HF_CACHE_GB, STALE_BAK_AGE_SEC, STALE_PART_AGE_SEC,
+    Client, HF_MODEL_REPO_ID, MAX_CACHED_REVISIONS, MAX_HF_CACHE_GB, STALE_BAK_AGE_SEC,
+    STALE_PART_AGE_SEC, ensure_dir, log_info,
 };
 use crate::http::HttpClient;
-use crate::params::{FlatSafetensors, EXPECTED_ENGRAM_NUMEL, EXPECTED_MODEL_NUMEL};
+use crate::params::{EXPECTED_ENGRAM_NUMEL, EXPECTED_MODEL_NUMEL, FlatSafetensors};
 
 fn require_hf_url(url: &str, label: &str) -> Result<()> {
     let mut ok = false;
@@ -59,14 +59,24 @@ fn hf_head_identity(http: &HttpClient, url: &str) -> (Option<String>, Option<u64
     } else {
         Some(cleaned.chars().take(64).collect())
     };
-    let sz = r
-        .header("X-Linked-Size")
-        .or_else(|| if r.status == 200 { r.header("content-length") } else { None });
+    let sz = r.header("X-Linked-Size").or_else(|| {
+        if r.status == 200 {
+            r.header("content-length")
+        } else {
+            None
+        }
+    });
     let size = sz.and_then(|s| s.trim().parse::<u64>().ok());
     (cid, size)
 }
 
-fn weight_blob_path(state_dir: &Path, role: &str, cid: Option<&str>, size: Option<u64>, revision: &str) -> PathBuf {
+fn weight_blob_path(
+    state_dir: &Path,
+    role: &str,
+    cid: Option<&str>,
+    size: Option<u64>,
+    revision: &str,
+) -> PathBuf {
     let key = match cid {
         Some(c) => c.to_string(),
         None => {
@@ -227,7 +237,11 @@ fn try_download(
     let mut file = if append {
         OpenOptions::new().append(true).open(part)?
     } else {
-        OpenOptions::new().write(true).create(true).truncate(true).open(part)?
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(part)?
     };
     let mut reader = resp.into_reader();
     let mut buf = vec![0u8; 1024 * 1024];
@@ -236,7 +250,9 @@ fn try_download(
             let _ = file.flush();
             bail!("Stop requested");
         }
-        let n = reader.read(&mut buf).map_err(|e| anyhow!("stream read: {e}"))?;
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| anyhow!("stream read: {e}"))?;
         if n == 0 {
             break;
         }
@@ -276,7 +292,10 @@ pub fn fetch_weights_from_hf(
     md: &Value,
     hb: Option<&Heartbeat>,
 ) -> Result<(FlatSafetensors, Option<FlatSafetensors>)> {
-    let wcfg = md.get("weights").cloned().unwrap_or_else(|| serde_json::json!({}));
+    let wcfg = md
+        .get("weights")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
     if wcfg.get("source").and_then(|v| v.as_str()) != Some("huggingface") {
         bail!("Task metadata does not advertise Hugging Face weights.");
     }
@@ -285,9 +304,18 @@ pub fn fetch_weights_from_hf(
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("main");
-    let files = wcfg.get("files").cloned().unwrap_or_else(|| serde_json::json!({}));
-    let model_info = files.get("model").cloned().unwrap_or_else(|| serde_json::json!({}));
-    let engram_info = files.get("engram").cloned().unwrap_or_else(|| serde_json::json!({}));
+    let files = wcfg
+        .get("files")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let model_info = files
+        .get("model")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let engram_info = files
+        .get("engram")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
     let model_url = model_info
         .get("url")
         .and_then(|v| v.as_str())
@@ -316,7 +344,13 @@ pub fn fetch_weights_from_hf(
     };
     let mut jobs: Vec<Job> = Vec::new();
     let specs: [(&'static str, &str, &Value, &'static str, bool); 2] = [
-        ("model", &model_url, &model_info, "model_bf16.safetensors", true),
+        (
+            "model",
+            &model_url,
+            &model_info,
+            "model_bf16.safetensors",
+            true,
+        ),
         (
             "engram",
             &engram_url,
@@ -508,7 +542,10 @@ pub fn prune_hf_cache(state_dir: &Path) {
                 })
                 .unwrap_or_default();
             files.sort_by_key(|p| mtime(p));
-            let mut total: u64 = files.iter().filter_map(|p| fs::metadata(p).ok().map(|m| m.len())).sum();
+            let mut total: u64 = files
+                .iter()
+                .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
+                .sum();
             let cap = (MAX_HF_CACHE_GB * 1024.0 * 1024.0 * 1024.0) as u64;
             while total > cap && files.len() > 1 {
                 let victim = files.remove(0);
@@ -523,7 +560,10 @@ pub fn prune_hf_cache(state_dir: &Path) {
                 }
             }
         }
-        if fs::read_dir(&hf_root).map(|mut it| it.next().is_none()).unwrap_or(false) {
+        if fs::read_dir(&hf_root)
+            .map(|mut it| it.next().is_none())
+            .unwrap_or(false)
+        {
             let _ = fs::remove_dir(&hf_root);
         }
     }
@@ -567,7 +607,8 @@ pub fn prune_hf_cache(state_dir: &Path) {
         for e in rd.flatten() {
             let p = e.path();
             let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with("delta-") && name.ends_with(".gz") && older(&p, STALE_PART_AGE_SEC) {
+            if name.starts_with("delta-") && name.ends_with(".gz") && older(&p, STALE_PART_AGE_SEC)
+            {
                 let _ = fs::remove_file(&p);
             }
             if (name.ends_with(".bak") || name.ends_with(".new")) && older(&p, STALE_BAK_AGE_SEC) {

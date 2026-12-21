@@ -1,20 +1,18 @@
 //! Delta upload: direct POST (<= 80 MiB) and the chunked resumable protocol,
 //! with finalize pending-wait / async polling and result logging.
 
-use anyhow::{anyhow, bail, Result};
-use serde_json::{json, Value};
+use anyhow::{Result, anyhow, bail};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::client::net::{
-    auth_really_rejected, merge_headers, post_json_with_retry,
-};
+use crate::client::net::{auth_really_rejected, merge_headers, post_json_with_retry};
 use crate::client::{
-    err_upload_unconfirmed, log_info, log_warn, Client, ClientError, FINALIZE_PENDING_POLL_S,
-    FINALIZE_PENDING_WAIT_S, MAX_DIRECT_UPLOAD_BYTES, SUBMIT_TRANSIENT_BUDGET_S, UPLOAD_CHUNK_BYTES,
+    Client, ClientError, FINALIZE_PENDING_POLL_S, FINALIZE_PENDING_WAIT_S, MAX_DIRECT_UPLOAD_BYTES,
+    SUBMIT_TRANSIENT_BUDGET_S, UPLOAD_CHUNK_BYTES, err_upload_unconfirmed, log_info, log_warn,
 };
 use crate::http::HttpResponse;
 
@@ -60,7 +58,10 @@ fn await_async_finalize(
             "{}/fl/submit/status?uploadId={upload_id}&taskId={task_id}",
             client.cfg.server.trim_end_matches('/')
         );
-        match client.http.get(&url, headers, Some(Duration::from_secs(30))) {
+        match client
+            .http
+            .get(&url, headers, Some(Duration::from_secs(30)))
+        {
             Ok(r) => {
                 if r.status == 202 {
                     if Instant::now() >= deadline {
@@ -70,7 +71,9 @@ fn await_async_finalize(
                         );
                     }
                     if !told {
-                        log_info("⏳ Server is finishing the upload in the background; waiting for its result...");
+                        log_info(
+                            "⏳ Server is finishing the upload in the background; waiting for its result...",
+                        );
                         told = true;
                     }
                     std::thread::sleep(Duration::from_secs(5));
@@ -126,8 +129,9 @@ fn finalize_chunked_upload(
                     return Err(e);
                 }
                 unanswered += 1;
-                let dl = *deadline
-                    .get_or_insert_with(|| Instant::now() + Duration::from_secs_f64(FINALIZE_PENDING_WAIT_S));
+                let dl = *deadline.get_or_insert_with(|| {
+                    Instant::now() + Duration::from_secs_f64(FINALIZE_PENDING_WAIT_S)
+                });
                 if Instant::now() >= dl {
                     return Err(err_upload_unconfirmed(format!(
                         "no answer to finalize for {} min (last: {e})",
@@ -145,8 +149,9 @@ fn finalize_chunked_upload(
             return await_async_finalize(client, headers, upload_id, tid);
         }
         if unanswered > 0 && r.status == 409 {
-            let dl = *deadline
-                .get_or_insert_with(|| Instant::now() + Duration::from_secs_f64(FINALIZE_PENDING_WAIT_S));
+            let dl = *deadline.get_or_insert_with(|| {
+                Instant::now() + Duration::from_secs_f64(FINALIZE_PENDING_WAIT_S)
+            });
             if Instant::now() >= dl {
                 return Err(err_upload_unconfirmed(format!(
                     "the server was still finalizing it after {} min",
@@ -188,10 +193,7 @@ fn chunked_submit_once(
     init_payload.insert("chunkSize".into(), json!(chunk_size));
     init_payload.insert("chunks".into(), json!(chunks));
     init_payload.insert("checksum".into(), json!(checksum));
-    let init_url = format!(
-        "{}/fl/submit/init",
-        client.cfg.server.trim_end_matches('/')
-    );
+    let init_url = format!("{}/fl/submit/init", client.cfg.server.trim_end_matches('/'));
     log_info(&format!(
         "Initializing chunked upload: {chunks} chunks, {:.1} MB total",
         total as f64 / 1024.0 / 1024.0
@@ -238,7 +240,10 @@ fn chunked_submit_once(
             let mut ch = headers.to_vec();
             ch.push(("Content-Type".into(), "application/octet-stream".into()));
             ch.push(("X-Chunk-Sha256".into(), part_sha.clone()));
-            match client.http.post(&url, &ch, &part, Some(Duration::from_secs(300))) {
+            match client
+                .http
+                .post(&url, &ch, &part, Some(Duration::from_secs(300)))
+            {
                 Ok(rr) => {
                     if rr.status == 413 {
                         bail!("CHUNK_TOO_LARGE");
@@ -347,18 +352,17 @@ pub fn upload_delta_file(
         delta_size as f64 / 1024.0 / 1024.0
     ));
     let headers = client.base_headers(token);
-    let tid = meta
-        .get("taskId")
-        .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()));
+    let tid = meta.get("taskId").map(|v| {
+        v.as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| v.to_string())
+    });
     let mut accepted = false;
     let mut outcome: Option<(String, String)> = None;
     let result: Result<HttpResponse> = (|| {
         let mut r: Option<HttpResponse> = None;
         if delta_size <= MAX_DIRECT_UPLOAD_BYTES {
-            let direct_url = format!(
-                "{}/fl/submit",
-                client.cfg.server.trim_end_matches('/')
-            );
+            let direct_url = format!("{}/fl/submit", client.cfg.server.trim_end_matches('/'));
             for attempt in 0..3 {
                 let body = std::fs::read(delta_path)?;
                 let mut h = headers.clone();
@@ -370,7 +374,10 @@ pub fn upload_delta_file(
                 if codec != "ngd1" {
                     h.push(("Content-Encoding".into(), "gzip".into()));
                 }
-                match client.http.post(&direct_url, &h, &body, Some(Duration::from_secs(600))) {
+                match client
+                    .http
+                    .post(&direct_url, &h, &body, Some(Duration::from_secs(600)))
+                {
                     Ok(resp) => {
                         if matches!(resp.status, 413 | 429 | 500 | 502 | 503 | 504 | 524) {
                             r = Some(chunked_submit_delta(client, &headers, delta_path, meta)?);
@@ -381,9 +388,7 @@ pub fn upload_delta_file(
                     }
                     Err(e) => {
                         if attempt == 2 {
-                            log_info(&format!(
-                                "Direct submit failed: {e}; trying chunked upload"
-                            ));
+                            log_info(&format!("Direct submit failed: {e}; trying chunked upload"));
                             r = Some(chunked_submit_delta(client, &headers, delta_path, meta)?);
                         } else {
                             std::thread::sleep(Duration::from_secs(1u64 << attempt));
@@ -403,12 +408,20 @@ pub fn upload_delta_file(
     match result {
         Ok(r) if r.status == 200 => {
             let j = r.json().unwrap_or_else(|| json!({}));
-            if j.get("duplicate").and_then(|v| v.as_bool()).unwrap_or(false)
+            if j.get("duplicate")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
                 && j.get("reason").and_then(|v| v.as_str()) == Some("already_submitted")
             {
-                log_info("✅ Submitted successfully! (server already had this delta; an earlier attempt landed)");
+                log_info(
+                    "✅ Submitted successfully! (server already had this delta; an earlier attempt landed)",
+                );
                 accepted = true;
-            } else if j.get("duplicate").and_then(|v| v.as_bool()).unwrap_or(false) {
+            } else if j
+                .get("duplicate")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
                 let reason = j
                     .get("reason")
                     .and_then(|v| v.as_str())
@@ -439,12 +452,20 @@ pub fn upload_delta_file(
             } else if code == 403 {
                 log_warn(&format!(
                     "❌ Round lost — coordinator rejected the upload (HTTP 403): {}",
-                    if detail.is_empty() { "forbidden".into() } else { detail.clone() }
+                    if detail.is_empty() {
+                        "forbidden".into()
+                    } else {
+                        detail.clone()
+                    }
                 ));
             } else if code == 426 {
                 log_warn(&format!(
                     "❌ Round lost — client update required (HTTP 426): {}",
-                    if detail.is_empty() { "update the client".into() } else { detail.clone() }
+                    if detail.is_empty() {
+                        "update the client".into()
+                    } else {
+                        detail.clone()
+                    }
                 ));
             } else {
                 log_warn(&format!(
@@ -461,7 +482,10 @@ pub fn upload_delta_file(
                 log_warn(&format!(
                     "⚠️ Upload not confirmed: {e}. It may still have counted."
                 ));
-                outcome = Some(("not_counted".into(), format!("{e}").chars().take(160).collect()));
+                outcome = Some((
+                    "not_counted".into(),
+                    format!("{e}").chars().take(160).collect(),
+                ));
             } else {
                 log_warn(&format!("Upload failed: {e}"));
                 outcome = Some(("lost".into(), format!("{e}").chars().take(160).collect()));

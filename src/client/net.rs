@@ -1,20 +1,25 @@
 //! Coordinator HTTP: orchestrator failover, JSON retries, auth, round/task
 //! polling and the heartbeat watcher.
 
-use anyhow::{anyhow, Result};
-use serde_json::{json, Value};
+use anyhow::{Result, anyhow};
+use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::client::{
-    err_coordinator, log_info, log_warn, Client, DEFAULT_SERVER, EXPECTED_WEIGHT_BYTES,
-    ROUND_UPLOAD_RESERVE_MIN, STREAM_CONNECT_TIMEOUT, STREAM_READ_TIMEOUT,
+    Client, DEFAULT_SERVER, EXPECTED_WEIGHT_BYTES, ROUND_UPLOAD_RESERVE_MIN,
+    STREAM_CONNECT_TIMEOUT, STREAM_READ_TIMEOUT, err_coordinator, log_info, log_warn,
 };
-use crate::http::{header_value, HttpClient, HttpResponse};
+use crate::http::{HttpClient, HttpResponse, header_value};
 
 pub fn orchestrator_urls(default: Option<&str>) -> Vec<String> {
-    let mut urls = vec![default.unwrap_or(DEFAULT_SERVER).trim_end_matches('/').to_string()];
+    let mut urls = vec![
+        default
+            .unwrap_or(DEFAULT_SERVER)
+            .trim_end_matches('/')
+            .to_string(),
+    ];
     if let Ok(raw) = std::env::var("CROWDGPT_ORCHESTRATORS") {
         for item in raw.split(',') {
             let item = item.trim().trim_end_matches('/');
@@ -36,7 +41,10 @@ pub fn failover_url(url: &str, urls: &[String]) -> String {
     url.to_string()
 }
 
-pub fn merge_headers(base: &[(String, String)], extra: &[(String, String)]) -> Vec<(String, String)> {
+pub fn merge_headers(
+    base: &[(String, String)],
+    extra: &[(String, String)],
+) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = base.to_vec();
     for (k, v) in extra {
         if let Some(e) = out.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
@@ -101,11 +109,7 @@ pub fn get_with_failover(
                 last = e.to_string();
                 let nxt = failover_url(&current, &urls);
                 if nxt != current {
-                    log_warn(&format!(
-                        "GET retry {}/{} on {nxt}: {last}",
-                        attempt + 1,
-                        n
-                    ));
+                    log_warn(&format!("GET retry {}/{} on {nxt}: {last}", attempt + 1, n));
                     current = nxt;
                 } else {
                     log_warn(&format!("GET retry {}/{}: {last}", attempt + 1, n));
@@ -143,7 +147,12 @@ pub fn post_json_with_retry(
     };
     let mut last_err: String;
     loop {
-        match http.post_json(&current, headers, payload, Some(Duration::from_secs(timeout))) {
+        match http.post_json(
+            &current,
+            headers,
+            payload,
+            Some(Duration::from_secs(timeout)),
+        ) {
             Ok(r) => {
                 if transient_codes.contains(&r.status) {
                     let mut wait_s: Option<f64> = None;
@@ -152,7 +161,8 @@ pub fn post_json_with_retry(
                             wait_s = Some((v.max(1)) as f64);
                         }
                     }
-                    let wait = wait_s.unwrap_or_else(|| (5.0 * 2f64.powi(transient_waits as i32)).min(60.0));
+                    let wait = wait_s
+                        .unwrap_or_else(|| (5.0 * 2f64.powi(transient_waits as i32)).min(60.0));
                     if total_waited + wait > limit_s {
                         return Ok(r);
                     }
@@ -209,9 +219,7 @@ pub fn post_json_with_retry(
             ));
             current = nxt;
         } else {
-            log_warn(&format!(
-                "POST retry {real_attempts}/{retries}: {last_err}"
-            ));
+            log_warn(&format!("POST retry {real_attempts}/{retries}: {last_err}"));
         }
         sleep_secs(wait_s.min(3600.0));
         total_waited += wait_s;
@@ -293,7 +301,10 @@ pub fn do_register(
     let url = format!("{}/auth/register", srv.trim_end_matches('/'));
     let payload = json!({"username": username, "password": password, "email": email});
     match http.post_json(&url, &[], &payload, Some(Duration::from_secs(30))) {
-        Ok(r) if r.status == 200 => match r.json().and_then(|v| v.get("token").and_then(|t| t.as_str()).map(str::to_string)) {
+        Ok(r) if r.status == 200 => match r
+            .json()
+            .and_then(|v| v.get("token").and_then(|t| t.as_str()).map(str::to_string))
+        {
             Some(tok) if !tok.is_empty() => Ok(tok),
             _ => Err("register_failed".into()),
         },
@@ -302,11 +313,7 @@ pub fn do_register(
     }
 }
 
-pub fn auth_really_rejected(
-    http: &HttpClient,
-    srv: &str,
-    headers: &[(String, String)],
-) -> bool {
+pub fn auth_really_rejected(http: &HttpClient, srv: &str, headers: &[(String, String)]) -> bool {
     let token = match header_value(headers, "Authorization") {
         Some(t) if t.starts_with("Bearer ") => t.to_string(),
         _ => return true,
@@ -399,8 +406,14 @@ pub fn wait_for_round(client: &Client, token: Option<&str>) -> Result<Option<Val
                     continue;
                 }
             };
-            let aggregating = st.get("is_aggregating").and_then(|v| v.as_bool()).unwrap_or(false);
-            let cooldown = st.get("in_cooldown").and_then(|v| v.as_bool()).unwrap_or(false);
+            let aggregating = st
+                .get("is_aggregating")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let cooldown = st
+                .get("in_cooldown")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             if !aggregating && !cooldown {
                 if !round_at_upload_cutoff(&st) {
                     return Ok(Some(st));
@@ -419,7 +432,11 @@ pub fn wait_for_round(client: &Client, token: Option<&str>) -> Result<Option<Val
             let detail = r.detail();
             log_warn(&format!(
                 "⛔ coordinator refused the round status request (403): {}",
-                if detail.is_empty() { "forbidden".to_string() } else { detail.clone() }
+                if detail.is_empty() {
+                    "forbidden".to_string()
+                } else {
+                    detail.clone()
+                }
             ));
             let msg = if detail.is_empty() {
                 "coordinator rejected: HTTP 403".to_string()
@@ -485,7 +502,9 @@ pub fn fetch_task_metadata(
         };
         if r.status == 401 {
             if !auth_really_rejected(&client.http, &client.cfg.server, &base) {
-                log_warn("⚠️ HTTP 401 on the task request, but your session is still valid on the server (proxy hiccup?). Retrying...");
+                log_warn(
+                    "⚠️ HTTP 401 on the task request, but your session is still valid on the server (proxy hiccup?). Retrying...",
+                );
                 sleep_secs(10.0);
                 continue;
             }
@@ -496,7 +515,11 @@ pub fn fetch_task_metadata(
             let detail = r.detail();
             log_warn(&format!(
                 "⛔ coordinator rejected the task request (403): {}",
-                if detail.is_empty() { "forbidden".to_string() } else { detail.clone() }
+                if detail.is_empty() {
+                    "forbidden".to_string()
+                } else {
+                    detail.clone()
+                }
             ));
             let msg = if detail.is_empty() {
                 "coordinator rejected: HTTP 403".to_string()
@@ -509,7 +532,11 @@ pub fn fetch_task_metadata(
             let detail = r.detail();
             log_warn(&format!(
                 "⬆️ update required by the coordinator: {}",
-                if detail.is_empty() { "install a newer client".to_string() } else { detail.clone() }
+                if detail.is_empty() {
+                    "install a newer client".to_string()
+                } else {
+                    detail.clone()
+                }
             ));
             let msg = if detail.is_empty() {
                 "update required: HTTP 426".to_string()
@@ -518,7 +545,10 @@ pub fn fetch_task_metadata(
             };
             return Err(err_coordinator(426, msg));
         }
-        if r.header("X-Status").map(|v| v.eq_ignore_ascii_case("wait")).unwrap_or(false) {
+        if r.header("X-Status")
+            .map(|v| v.eq_ignore_ascii_case("wait"))
+            .unwrap_or(false)
+        {
             let fill = r.header("X-Pool-Fill").map(str::to_string);
             let size = r.header("X-Pool-Size").map(str::to_string);
             if let Some(f) = fill {
@@ -531,7 +561,11 @@ pub fn fetch_task_metadata(
                 let d = r.detail();
                 log_info(&format!(
                     "⏳ {}",
-                    if d.is_empty() { "waiting for available work".to_string() } else { d }
+                    if d.is_empty() {
+                        "waiting for available work".to_string()
+                    } else {
+                        d
+                    }
                 ));
             }
             if !interruptible_sleep(10.0, hb) {
@@ -543,14 +577,14 @@ pub fn fetch_task_metadata(
             bad_4xx = 0;
             let ct = r.header("content-type").unwrap_or("").to_ascii_lowercase();
             if ct.contains("json") {
-                let md = r.json().ok_or_else(|| anyhow!("Invalid task metadata response"))?;
+                let md = r
+                    .json()
+                    .ok_or_else(|| anyhow!("Invalid task metadata response"))?;
                 if md.get("status").and_then(|v| v.as_str()) == Some("wait") {
                     let fill = md.get("poolFill").and_then(|v| v.as_u64());
                     let total = md.get("poolSize").and_then(|v| v.as_u64());
                     if let (Some(f), Some(t)) = (fill, total) {
-                        log_info(&format!(
-                            "⏳ Pool matchmaking {f}/{t} (waiting for peers)"
-                        ));
+                        log_info(&format!("⏳ Pool matchmaking {f}/{t} (waiting for peers)"));
                     } else if let Some(msg) = md.get("message").and_then(|v| v.as_str()) {
                         log_info(&format!("⏳ {msg}"));
                     }
@@ -579,7 +613,11 @@ pub fn fetch_task_metadata(
             log_warn(&format!(
                 "[wait] /fl/task HTTP {}{} — retrying in 10s",
                 r.status,
-                if d.is_empty() { String::new() } else { format!(": {d}") }
+                if d.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {d}")
+                }
             ));
             sleep_secs(10.0);
             continue;
@@ -590,7 +628,11 @@ pub fn fetch_task_metadata(
             log_warn(&format!(
                 "[wait] /fl/task HTTP {}{} (attempt {bad_4xx}/3)",
                 r.status,
-                if d.is_empty() { String::new() } else { format!(": {d}") }
+                if d.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {d}")
+                }
             ));
             if bad_4xx >= 3 {
                 return Ok(None);
@@ -602,7 +644,11 @@ pub fn fetch_task_metadata(
         log_warn(&format!(
             "[wait] /fl/task HTTP {}{} — retrying in 10s",
             r.status,
-            if d.is_empty() { String::new() } else { format!(": {d}") }
+            if d.is_empty() {
+                String::new()
+            } else {
+                format!(": {d}")
+            }
         ));
         sleep_secs(10.0);
     }
@@ -664,7 +710,11 @@ fn stream_get_once(
                     ));
                     current = nxt;
                 } else {
-                    log_warn(&format!("GET retry {}/4: {}", attempt + 1, last_err.as_ref().unwrap()));
+                    log_warn(&format!(
+                        "GET retry {}/4: {}",
+                        attempt + 1,
+                        last_err.as_ref().unwrap()
+                    ));
                 }
                 if attempt < 3 {
                     std::thread::sleep(Duration::from_secs((1u64 << attempt).min(2)));
@@ -688,7 +738,12 @@ pub fn fetch_task(
         let base = client.base_headers(token);
         let hw = client.hardware_headers();
         let headers = merge_headers(&base, &hw);
-        let res = stream_get_once(&client.http, &client.cfg.server, "/fl/task?format=bf16", &headers);
+        let res = stream_get_once(
+            &client.http,
+            &client.cfg.server,
+            "/fl/task?format=bf16",
+            &headers,
+        );
         let (status, resp_headers, body) = match res {
             Ok(x) => x,
             Err(e) => {
@@ -702,7 +757,9 @@ pub fn fetch_task(
         };
         if status == 401 {
             if !auth_really_rejected(&client.http, &client.cfg.server, &base) {
-                log_warn("⚠️ HTTP 401 on the weights download, but your session is still valid on the server (proxy hiccup?). Retrying...");
+                log_warn(
+                    "⚠️ HTTP 401 on the weights download, but your session is still valid on the server (proxy hiccup?). Retrying...",
+                );
                 sleep_secs(10.0);
                 continue;
             }
@@ -713,7 +770,11 @@ pub fn fetch_task(
             let detail = extract_detail(&resp_headers, &body);
             log_warn(&format!(
                 "⛔ coordinator rejected the task request (403): {}",
-                if detail.is_empty() { "forbidden".to_string() } else { detail.clone() }
+                if detail.is_empty() {
+                    "forbidden".to_string()
+                } else {
+                    detail.clone()
+                }
             ));
             let msg = if detail.is_empty() {
                 "coordinator rejected: HTTP 403".to_string()
@@ -726,7 +787,11 @@ pub fn fetch_task(
             let detail = extract_detail(&resp_headers, &body);
             log_warn(&format!(
                 "⬆️ update required by the coordinator: {}",
-                if detail.is_empty() { "update the client".to_string() } else { detail.clone() }
+                if detail.is_empty() {
+                    "update the client".to_string()
+                } else {
+                    detail.clone()
+                }
             ));
             let msg = if detail.is_empty() {
                 "update required: HTTP 426".to_string()
@@ -740,7 +805,11 @@ pub fn fetch_task(
             log_warn(&format!(
                 "[wait] /fl/task HTTP {}{} — retrying in 10s",
                 status,
-                if detail.is_empty() { String::new() } else { format!(": {detail}") }
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                }
             ));
             sleep_secs(10.0);
             continue;
@@ -791,10 +860,7 @@ pub fn fetch_task(
             wb.len()
         ));
         if wb.len() < EXPECTED_WEIGHT_BYTES {
-            log_warn(&format!(
-                "⚠️ inline truncated at {}; retrying",
-                wb.len()
-            ));
+            log_warn(&format!("⚠️ inline truncated at {}; retrying", wb.len()));
             sleep_secs(10.0);
             continue;
         }
@@ -968,10 +1034,15 @@ impl Heartbeat {
                 let mut detail = "client blocked by the coordinator".to_string();
                 let recorded = self.reject(&format!("coordinator rejected: {detail}"));
                 let url = format!("{}/fl/round_status", self.srv);
-                if let Ok(rr) = self.http.get(&url, &self.headers, Some(Duration::from_secs(30))) {
+                if let Ok(rr) = self
+                    .http
+                    .get(&url, &self.headers, Some(Duration::from_secs(30)))
+                {
                     if rr.status == 403 {
                         let d = rr.detail();
-                        if !d.is_empty() && self.reject(&format!("coordinator rejected: HTTP 403 — {d}")) {
+                        if !d.is_empty()
+                            && self.reject(&format!("coordinator rejected: HTTP 403 — {d}"))
+                        {
                             detail = d;
                         }
                     }
@@ -982,10 +1053,17 @@ impl Heartbeat {
                 return;
             }
             let url = format!("{}/fl/round_status", self.srv);
-            if let Ok(rr) = self.http.get(&url, &self.headers, Some(Duration::from_secs(30))) {
+            if let Ok(rr) = self
+                .http
+                .get(&url, &self.headers, Some(Duration::from_secs(30)))
+            {
                 if rr.status == 403 {
                     let detail = rr.detail();
-                    let detail = if detail.is_empty() { "forbidden".into() } else { detail };
+                    let detail = if detail.is_empty() {
+                        "forbidden".into()
+                    } else {
+                        detail
+                    };
                     if self.reject(&format!("coordinator rejected: HTTP 403 — {detail}")) {
                         self.log_refusal(&detail);
                     }

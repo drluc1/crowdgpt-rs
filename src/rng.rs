@@ -47,9 +47,7 @@ impl Mt19937 {
         for _ in 0..k {
             let prev = self.mt[i - 1];
             let x = (prev ^ (prev >> 30)).wrapping_mul(1_664_525);
-            self.mt[i] = (self.mt[i] ^ x)
-                .wrapping_add(key[j])
-                .wrapping_add(j as u32);
+            self.mt[i] = (self.mt[i] ^ x).wrapping_add(key[j]).wrapping_add(j as u32);
             i += 1;
             j += 1;
             if i >= 624 {
@@ -150,6 +148,11 @@ mod tests {
         // First ten values from numpy 2.5.5.
         assert_eq!(&a[..10], &[28, 42, 67, 3, 70, 98, 124, 11, 71, 21]);
         let b = cohort_permutation(4_000_000_000, 3, 20);
-        assert_eq!(b, vec![9, 15, 19, 10, 3, 5, 2, 17, 7, 1, 6, 11, 4, 16, 0, 14, 13, 18, 8, 12]);
+        assert_eq!(
+            b,
+            vec![
+                9, 15, 19, 10, 3, 5, 2, 17, 7, 1, 6, 11, 4, 16, 0, 14, 13, 18, 8, 12
+            ]
+        );
     }
 }

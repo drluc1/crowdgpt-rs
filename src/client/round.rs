@@ -2,29 +2,27 @@
 //! the dataset, train a task (cohort cross-check or solo), encode the delta and
 //! upload it, with the heartbeat refusal conversion.
 
-use anyhow::{anyhow, bail, Result};
-use serde_json::{json, Map, Value};
+use anyhow::{Result, anyhow, bail};
+use serde_json::{Map, Value, json};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::client::hf::fetch_weights_from_hf;
-use crate::client::net::{
-    fetch_task, fetch_task_metadata, wait_for_round, Heartbeat,
-};
+use crate::client::net::{Heartbeat, fetch_task, fetch_task_metadata, wait_for_round};
 use crate::client::upload::upload_delta_file;
 use crate::client::{
-    err_cohort_abort, err_coordinator, hash_seed, log_info, log_warn, record_throughput,
-    round_to, Client, ClientError, ServerCodec, CAL_MAX_MICRO_HARD, CAL_MIN_MICRO,
-    CAL_TIME_BUDGET, DATASET_REPO_ID, DEFAULT_CLIENT_LR, EXPECTED_ENGRAM_BYTES,
-    EXPECTED_MODEL_BYTES, EXPECTED_WEIGHT_BYTES, MAX_TARGET_LR, MAX_TARGET_WARMUP_STEPS,
-    NONFINITE_STEP_LIMIT, THROUGHPUT_MIN_TRAIN_S, UPLOAD_BUFFER_MIN,
+    CAL_MAX_MICRO_HARD, CAL_MIN_MICRO, CAL_TIME_BUDGET, Client, ClientError, DATASET_REPO_ID,
+    DEFAULT_CLIENT_LR, EXPECTED_ENGRAM_BYTES, EXPECTED_MODEL_BYTES, EXPECTED_WEIGHT_BYTES,
+    MAX_TARGET_LR, MAX_TARGET_WARMUP_STEPS, NONFINITE_STEP_LIMIT, ServerCodec,
+    THROUGHPUT_MIN_TRAIN_S, UPLOAD_BUFFER_MIN, err_cohort_abort, err_coordinator, hash_seed,
+    log_info, log_warn, record_throughput, round_to,
 };
 use crate::data::StreamingShardDataset;
 use crate::delta::{
-    build_spk1_block, build_spk2_block, engram_q4_encode_rows, f32_to_bf16, round_ties_even,
-    select_rows_by_mass, write_dense_delta_file, write_delta_file, write_ngd1, SparseConfig,
+    SparseConfig, build_spk1_block, build_spk2_block, engram_q4_encode_rows, f32_to_bf16,
+    round_ties_even, select_rows_by_mass, write_delta_file, write_dense_delta_file, write_ngd1,
 };
 use crate::engine::Engine;
-use crate::params::{FlatSafetensors, EXPECTED_ENGRAM_NUMEL, EXPECTED_MODEL_NUMEL, DIM};
+use crate::params::{DIM, EXPECTED_ENGRAM_NUMEL, EXPECTED_MODEL_NUMEL, FlatSafetensors};
 
 struct TaskMeta {
     tid: String,
@@ -62,7 +60,11 @@ fn value_as_i64(v: &Value) -> Option<i64> {
         Value::Number(n) => n
             .as_i64()
             .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
-            .or_else(|| n.as_f64().filter(|f| f.is_finite() && f.fract() == 0.0).map(|f| f as i64)),
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.is_finite() && f.fract() == 0.0)
+                    .map(|f| f as i64)
+            }),
         Value::String(s) => s.trim().parse::<i64>().ok(),
         _ => None,
     }
@@ -152,9 +154,10 @@ fn parse_task_meta(client: &mut Client, md: &Value) -> TaskMeta {
     let cross = md.get("crossCheck").and_then(|v| v.as_object());
     let srv_codec = value_string_lower(cross.and_then(|o| o.get("targetDeltaCodec")));
     let srv_engram = value_string_lower(cross.and_then(|o| o.get("targetEngramCodec")));
-    let srv_frac = cross
-        .and_then(|o| o.get("targetSparseFrac"))
-        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())));
+    let srv_frac = cross.and_then(|o| o.get("targetSparseFrac")).and_then(|v| {
+        v.as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+    });
     let old = client.server_codec.clone();
     if old.codec != srv_codec || old.frac != srv_frac || old.engram_codec != srv_engram {
         client.server_codec = ServerCodec {
@@ -181,7 +184,9 @@ fn parse_task_meta(client: &mut Client, md: &Value) -> TaskMeta {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let mut cc_seed = if cohort_mode {
-        cross.and_then(|o| o.get("targetSeed")).and_then(value_as_i64)
+        cross
+            .and_then(|o| o.get("targetSeed"))
+            .and_then(value_as_i64)
     } else {
         None
     };
@@ -271,7 +276,11 @@ fn parse_task_meta(client: &mut Client, md: &Value) -> TaskMeta {
     TaskMeta {
         tid: md
             .get("taskId")
-            .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| v.to_string())
+            })
             .unwrap_or_default(),
         gs: md.get("globalStep").cloned(),
         sl: 2048,
@@ -293,7 +302,7 @@ fn cohort_optimizer(target: &str) -> Result<Option<String>> {
     match target {
         "adamw_fp32" | "adamw32" => Ok(Some("adamw32".into())),
         "adamw8bit" | "adamw8" => Err(err_cohort_abort(
-            "This task requires AdamW8bit. The selected CUDA backend cannot run it.",
+            "This task requires AdamW8bit. The selected backend cannot run it.",
         )),
         "" | "any" => Ok(None),
         other => {
@@ -306,8 +315,8 @@ fn cohort_optimizer(target: &str) -> Result<Option<String>> {
 }
 
 fn parse_emb_shared_at_ms() -> Option<f64> {
-    let raw = std::env::var("CROWDGPT_EMB_SHARED_AT")
-        .unwrap_or_else(|_| "2026-12-05T18:00:00Z".into());
+    let raw =
+        std::env::var("CROWDGPT_EMB_SHARED_AT").unwrap_or_else(|_| "2026-12-05T18:00:00Z".into());
     let s = raw.trim();
     // Minimal ISO-8601 UTC parser: YYYY-MM-DDTHH:MM:SSZ
     let b = s.as_bytes();
@@ -422,7 +431,11 @@ fn sparse_fraction(client: &Client) -> f64 {
     } else {
         parse_sparse_env_float("CROWDGPT_SPARSE_FRAC", 0.02)
     };
-    if frac > 0.0 && frac <= 1.0 { frac } else { 0.02 }
+    if frac > 0.0 && frac <= 1.0 {
+        frac
+    } else {
+        0.02
+    }
 }
 
 fn sparse_min_entries() -> usize {
@@ -540,7 +553,12 @@ fn run_round_with_heartbeat(
             return Ok(());
         }
         optim_mode = cohort_optimizer(&meta.cc_optim)?;
-        let needed = EXPECTED_MODEL_BYTES + if engram_active { EXPECTED_ENGRAM_BYTES } else { 0 };
+        let needed = EXPECTED_MODEL_BYTES
+            + if engram_active {
+                EXPECTED_ENGRAM_BYTES
+            } else {
+                0
+            };
         if wb.len() < needed {
             bail!(
                 "Incomplete coordinator payload: got {}, expected {needed}",
@@ -551,7 +569,10 @@ fn run_round_with_heartbeat(
         let eng = if engram_active {
             let mut rest = wb.split_off(EXPECTED_MODEL_BYTES);
             rest.truncate(EXPECTED_ENGRAM_BYTES);
-            Some(FlatSafetensors::from_bf16_le_bytes(rest, EXPECTED_ENGRAM_NUMEL)?)
+            Some(FlatSafetensors::from_bf16_le_bytes(
+                rest,
+                EXPECTED_ENGRAM_NUMEL,
+            )?)
         } else {
             None
         };
@@ -562,11 +583,24 @@ fn run_round_with_heartbeat(
     }
     let model_base = model_base.unwrap();
 
+    let mut precision = client.precision;
     if meta.cohort_mode {
         match meta.cc_autocast.as_deref() {
             Some("bf16") => {
-                log_info("[COHORT] cannot reach bf16 on CUDA — aborting round");
-                return Ok(());
+                if !client.gpu.supports_bf16() {
+                    log_info(&format!(
+                        "[COHORT] cannot reach bf16 on {} — aborting round",
+                        client.backend_kind.label()
+                    ));
+                    return Ok(());
+                }
+                precision = crate::backend::Precision::Bf16;
+            }
+            Some("fp32") => {
+                if precision == crate::backend::Precision::Bf16 {
+                    log_info("[COHORT] server requires fp32 — disabling autocast");
+                }
+                precision = crate::backend::Precision::Fp32;
             }
             _ => {}
         }
@@ -574,7 +608,10 @@ fn run_round_with_heartbeat(
 
     let sl = meta.sl;
     let beta = emb_shared_beta(meta.created_at);
-    let dc = md.get("datasetConfig").cloned().unwrap_or_else(|| json!({}));
+    let dc = md
+        .get("datasetConfig")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     let sc = md.get("shardConfig").cloned().unwrap_or_else(|| json!({}));
     let repo_id = dc
         .get("repoId")
@@ -609,7 +646,9 @@ fn run_round_with_heartbeat(
             "[COHORT] chunk {}: reading bytes {}-{} of {} ({} windows for {} steps x bs {}, none repeated until all are read; same slice and order for all members)",
             ds.ci,
             ds.off,
-            (ds.off + ds.sub_size as u64).min(ds.chunk_size).saturating_sub(1),
+            (ds.off + ds.sub_size as u64)
+                .min(ds.chunk_size)
+                .saturating_sub(1),
             ds.chunk_size,
             ds.n,
             meta.cc_steps.unwrap_or(0),
@@ -633,10 +672,23 @@ fn run_round_with_heartbeat(
     }
 
     log_info("Preparing model...");
-    let base_lr = if meta.cohort_mode && meta.lr_from_server {
-        meta.lr
+    let force_lr = meta.cohort_mode && meta.lr_from_server;
+    if force_lr
+        && (std::env::var("CROWDGPT_CLIENT_LR").is_ok()
+            || std::env::var("CROWDGPT_CLIENT_ENGRAM_LR").is_ok())
+    {
+        log_info(&format!(
+            "[COHORT] honoring server targetLr={} (ignoring local CROWDGPT_CLIENT_*LR override)",
+            meta.lr
+        ));
+    }
+    let (base_lr, eng_lr) = if force_lr {
+        (meta.lr, meta.lr)
     } else {
-        env_float_positive("CROWDGPT_CLIENT_LR", meta.lr)
+        (
+            env_float_positive("CROWDGPT_CLIENT_LR", meta.lr),
+            env_float_positive("CROWDGPT_CLIENT_ENGRAM_LR", meta.lr),
+        )
     };
     let gpu = client.gpu.clone();
     let engram_arg = if engram_active {
@@ -651,6 +703,7 @@ fn run_round_with_heartbeat(
         bs,
         sl,
         meta.cc_seed.unwrap_or(1).max(1) as u64,
+        precision,
     ) {
         Ok(e) => e,
         Err(e) => {
@@ -662,7 +715,7 @@ fn run_round_with_heartbeat(
             bail!("Insufficient memory to build the model at batch size {bs}: {e}");
         }
     };
-    engine.configure(base_lr as f32, meta.warmup, beta);
+    engine.configure_lr(base_lr as f32, eng_lr as f32, meta.warmup, beta);
     let mbt = bs * sl;
     let accum = if meta.cohort_mode && meta.cc_accum.is_some() {
         meta.cc_accum.unwrap().max(1)
@@ -672,8 +725,11 @@ fn run_round_with_heartbeat(
     let ls = 1.0f32 / accum as f32;
     let cohort_steps = meta.cc_steps.unwrap_or(0) as usize;
     log_info(&format!(
-        "Backend: CUDA | autocast: false | bs={bs} | accum={accum} | lr={base_lr} | warmup={} | dtype=fp32 | engram={} | optim=adamw32",
+        "Backend: {} | autocast: {} | bs={bs} | accum={accum} | lr={base_lr} | warmup={} | dtype={} | engram={} | optim=adamw32",
+        client.backend_kind.header_name(),
+        precision == crate::backend::Precision::Bf16,
         meta.warmup,
+        precision.label(),
         if engram_active { "on" } else { "off" }
     ));
 
@@ -694,11 +750,11 @@ fn run_round_with_heartbeat(
     let server = client.cfg.server.clone();
 
     let step_window_end = |engine: &mut Engine,
-                               accum_count: usize,
-                               accum_target: usize,
-                               applied: &mut usize,
-                               skipped: &mut usize,
-                               micro_step: usize|
+                           accum_count: usize,
+                           accum_target: usize,
+                           applied: &mut usize,
+                           skipped: &mut usize,
+                           micro_step: usize|
      -> Result<bool> {
         let (_t, _norm, finite) = engine.window_end_scaled(accum_count, accum_target)?;
         if finite {
@@ -743,7 +799,7 @@ fn run_round_with_heartbeat(
                 round_loss_sq_sum += lval * lval;
                 round_loss_count += 1;
             }
-            if last_stats.elapsed().as_secs_f64() >= 5.0 {
+            if last_stats.elapsed().as_secs_f64() >= 1.0 {
                 last_stats = Instant::now();
                 log_info(&format!(
                     "[CAL] step {micro_step} loss {:.4} tps {:.0}",
@@ -842,7 +898,7 @@ fn run_round_with_heartbeat(
                 round_loss_count += 1;
                 last_step_loss = Some(lval);
             }
-            if last_stats.elapsed().as_secs_f64() >= 5.0 {
+            if last_stats.elapsed().as_secs_f64() >= 1.0 {
                 last_stats = Instant::now();
                 log_info(&format!(
                     "[train] step {micro_step} loss {:.4} tps {:.0}",
@@ -872,11 +928,14 @@ fn run_round_with_heartbeat(
     let train_s = cs.elapsed().as_secs_f64();
     if tt > 0 && train_s >= THROUGHPUT_MIN_TRAIN_S {
         let key = client.throughput_key();
-        if let Some(tps) = record_throughput(&client.state_dir, &key, "fp32", tt, train_s) {
+        if let Some(tps) =
+            record_throughput(&client.state_dir, &key, precision.label(), tt, train_s)
+        {
             let reported = client.reported_tokens_per_sec().unwrap_or(tps);
             log_info(&format!(
-                "[THROUGHPUT] {:.0} tok/s this task (fp32); reporting {:.0} tok/s to the coordinator",
+                "[THROUGHPUT] {:.0} tok/s this task ({}); reporting {:.0} tok/s to the coordinator",
                 tt as f64 / train_s,
+                precision.label(),
                 reported
             ));
         }
@@ -913,7 +972,9 @@ fn run_round_with_heartbeat(
     let weights_finite = engine.w_host.iter().all(|v| v.is_finite())
         && (!engine.use_engram || engine.engram_table.iter().all(|v| v.is_finite()));
     if !weights_finite {
-        log_warn("The trained weights contain NaN/Inf; discarding this task without uploading (the coordinator bans the whole subnet for 24 h on a non-finite delta).");
+        log_warn(
+            "The trained weights contain NaN/Inf; discarding this task without uploading (the coordinator bans the whole subnet for 24 h on a non-finite delta).",
+        );
         return Ok(());
     }
 
@@ -960,7 +1021,11 @@ fn run_round_with_heartbeat(
                     n as f64 * row_bytes as f64 / 1024.0 / 1024.0,
                     covered * 100.0,
                     if omitted > 1e-4 {
-                        format!(" [cap {:.0}% cut {:.2}%]", max_frac * 100.0, omitted * 100.0)
+                        format!(
+                            " [cap {:.0}% cut {:.2}%]",
+                            max_frac * 100.0,
+                            omitted * 100.0
+                        )
                     } else {
                         String::new()
                     }
@@ -1006,12 +1071,7 @@ fn run_round_with_heartbeat(
         let cfg = SparseConfig::new(sparse_frac_used, sparse_min_entries(), true)
             .unwrap_or_else(|_| SparseConfig::default());
         if client.sparse_container == "sk1" {
-            let (b, st) = build_spk1_block(
-                &engine.w_host,
-                &model_base,
-                &engine.params.offs,
-                &cfg,
-            )?;
+            let (b, st) = build_spk1_block(&engine.w_host, &model_base, &engine.params.offs, &cfg)?;
             block = b;
             sparse_stats = Some(st);
         } else {
@@ -1084,37 +1144,37 @@ fn run_round_with_heartbeat(
     header_bytes.extend_from_slice(pl.as_bytes());
 
     // ---- Write delta file ----
-    let tmp_path = client
-        .state_dir
-        .join(format!("delta-{}-{}.gz", std::process::id(), now_unix_nanos()));
-    let write_res: Result<u64> = (|| {
-        match codec {
-            "sparse" => write_delta_file(
-                &tmp_path,
-                &header_bytes,
-                &block,
-                &engram_idx,
-                &engram_vals,
-                6,
-            ),
-            "ngd1" => {
-                use std::io::Write;
-                let mut f = std::fs::File::create(&tmp_path)?;
-                f.write_all(&header_bytes)?;
-                write_ngd1(&mut f, &engine.w_host, &model_base)?;
-                f.flush()?;
-                Ok(std::fs::metadata(&tmp_path)?.len())
-            }
-            _ => write_dense_delta_file(
-                &tmp_path,
-                &header_bytes,
-                &engine.w_host,
-                &model_base,
-                &engram_idx,
-                &engram_vals,
-                6,
-            ),
+    let tmp_path = client.state_dir.join(format!(
+        "delta-{}-{}.gz",
+        std::process::id(),
+        now_unix_nanos()
+    ));
+    let write_res: Result<u64> = (|| match codec {
+        "sparse" => write_delta_file(
+            &tmp_path,
+            &header_bytes,
+            &block,
+            &engram_idx,
+            &engram_vals,
+            6,
+        ),
+        "ngd1" => {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp_path)?;
+            f.write_all(&header_bytes)?;
+            write_ngd1(&mut f, &engine.w_host, &model_base)?;
+            f.flush()?;
+            Ok(std::fs::metadata(&tmp_path)?.len())
         }
+        _ => write_dense_delta_file(
+            &tmp_path,
+            &header_bytes,
+            &engine.w_host,
+            &model_base,
+            &engram_idx,
+            &engram_vals,
+            6,
+        ),
     })();
     let delta_size = match write_res {
         Ok(sz) => sz,

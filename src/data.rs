@@ -4,7 +4,7 @@
 //! Hugging Face, range-sliced sub-chunks of uint32 tokens, background prefetching,
 //! and the seed-ordered window reading used by cross-checked cohorts.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use serde_json::Value;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -59,7 +59,8 @@ impl StreamingShardDataset {
         let chunk_size = Self::discover(&http, repo_id, ci, &mut fmt)?;
         let mut sub_size = ss.max(1);
         if cohort_mode {
-            sub_size = Self::cohort_slice_bytes(ss as u64, chunk_size, tps as u64, steps, bs) as usize;
+            sub_size =
+                Self::cohort_slice_bytes(ss as u64, chunk_size, tps as u64, steps, bs) as usize;
         }
         let n_slices = (chunk_size / sub_size as u64).max(1);
         let off = (slot as u64 % n_slices) * sub_size as u64;
@@ -105,8 +106,7 @@ impl StreamingShardDataset {
         format!(
             "https://huggingface.co/datasets/{}/resolve/main/chunks/{}",
             self.repo_id,
-            fmt
-                .replace("{:04d}", &format!("{:04}", self.ci))
+            fmt.replace("{:04d}", &format!("{:04}", self.ci))
                 .replace("{:d}", &self.ci.to_string())
         )
     }
@@ -115,9 +115,7 @@ impl StreamingShardDataset {
         let name = fmt
             .replace("{:04d}", &format!("{:04}", idx))
             .replace("{:d}", &idx.to_string());
-        format!(
-            "https://huggingface.co/datasets/{repo_id}/resolve/main/chunks/{name}"
-        )
+        format!("https://huggingface.co/datasets/{repo_id}/resolve/main/chunks/{name}")
     }
 
     fn discover(http: &HttpClient, repo_id: &str, idx: u64, fmt: &mut String) -> Result<u64> {
@@ -148,12 +146,17 @@ impl StreamingShardDataset {
     }
 
     fn slice(&self, off: u64) -> Result<Vec<u8>> {
-        let end = (off + self.sub_size as u64).min(self.chunk_size).saturating_sub(1);
+        let end = (off + self.sub_size as u64)
+            .min(self.chunk_size)
+            .saturating_sub(1);
         let url = self.url_for(&self.fmt);
         let headers = vec![("Range".to_string(), format!("bytes={off}-{end}"))];
         let mut last_err: Option<anyhow::Error> = None;
         for attempt in 0..5 {
-            match self.http.get(&url, &headers, Some(Duration::from_secs(120))) {
+            match self
+                .http
+                .get(&url, &headers, Some(Duration::from_secs(120)))
+            {
                 Ok(r) if (200..300).contains(&r.status) => return Ok(r.body),
                 Ok(r) => {
                     return Err(anyhow!(
@@ -161,7 +164,7 @@ impl StreamingShardDataset {
                         r.status,
                         url,
                         r.detail()
-                    ))
+                    ));
                 }
                 Err(e) => {
                     last_err = Some(e);
@@ -201,7 +204,9 @@ impl StreamingShardDataset {
             return;
         }
         let url = self.url_for(&self.fmt);
-        let end = (off + self.sub_size as u64).min(self.chunk_size).saturating_sub(1);
+        let end = (off + self.sub_size as u64)
+            .min(self.chunk_size)
+            .saturating_sub(1);
         let (tx, rx) = mpsc::channel();
         self.prefetch_rx = Some(rx);
         std::thread::spawn(move || {
@@ -292,10 +297,7 @@ impl StreamingShardDataset {
         if r.status != 200 {
             return false;
         }
-        let ct = r
-            .header("content-type")
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let ct = r.header("content-type").unwrap_or("").to_ascii_lowercase();
         let md: Value = if ct.contains("json") {
             match r.json() {
                 Some(v) => v,
@@ -341,8 +343,7 @@ impl StreamingShardDataset {
                 None => true,
             };
             if need_new {
-                let perm =
-                    crate::rng::cohort_permutation(self.slot, ep, self.n);
+                let perm = crate::rng::cohort_permutation(self.slot, ep, self.n);
                 self.perm = Some((ep as u64, perm));
             }
             out.push(self.perm.as_ref().unwrap().1[j] as usize);
@@ -356,7 +357,12 @@ impl StreamingShardDataset {
     /// cohort `seed` is unused: micro-step `step` reads entries
     /// `step*bs .. step*bs+bs` of the cohort's seeded reading order, so members
     /// read identical batches.
-    pub fn get_batch(&mut self, bs: usize, seed: Option<u64>, step: Option<usize>) -> Result<(Vec<i32>, Vec<i32>)> {
+    pub fn get_batch(
+        &mut self,
+        bs: usize,
+        seed: Option<u64>,
+        step: Option<usize>,
+    ) -> Result<(Vec<i32>, Vec<i32>)> {
         if self.data.is_empty() || self.n == 0 {
             let _ = self.advance(None, "bf16", &[])?;
         }

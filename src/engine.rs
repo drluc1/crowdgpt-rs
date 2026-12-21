@@ -1,295 +1,310 @@
-use anyhow::{anyhow, bail, Result};
-use cudarc::driver::{CudaSlice, CudaView};
+//! CrowdGPT training engine (Crowd-v1.6), backend-agnostic.
+//!
+//! Two numerical modes share one implementation:
+//!
+//! * [`Precision::Fp32`] — plain IEEE fp32 math, matching the official fp32 path.
+//! * [`Precision::Bf16`] — bit-compatible with PyTorch bf16 autocast: linear
+//!   projections round inputs, weights and outputs to bf16 (round-to-nearest-
+//!   even) while accumulating in fp32; LayerNorm, softmax and cross-entropy stay
+//!   fp32; SwiGLU rounds its intermediate and output; attention uses fp32 math
+//!   on bf16-rounded operands; every micro-batch gradient contribution is
+//!   rounded to bf16 before being added to the fp32 master gradient.
+//!
+//! All buffers stay fp32, so both modes work identically on NVIDIA (CUDA), AMD
+//! (ROCm) and Apple (Metal) GPUs, including cards without native bf16 tensor
+//! cores.
+
+use anyhow::{Result, bail};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::cuda::Gpu;
-use crate::gemm;
+use crate::backend::{Arg, Buf, Device, Precision};
 use crate::params::*;
 
 pub const EMB_SHARED: f32 = 0.1;
+/// Rows of the vocabulary weight rounded per slice in bf16 mode. 8192 x 1536
+/// f32 = 48 MiB of scratch, independent of the sequence length.
+pub const HEAD_VOCAB_CHUNK: usize = 8192;
 
 fn grid_for(n: usize) -> u32 {
     let blocks = n.div_ceil(256).max(1);
     blocks.min(4096) as u32
 }
 
-fn k_zero(gpu: &Gpu, x: &mut CudaSlice<f32>, n: usize) {
-    let n64 = n as i64;
-    crate::klaunch!(
-        gpu,
-        "k_zero",
+fn elemwise(dev: &Device, name: &str, x: &Buf, n: usize) -> Result<()> {
+    dev.launch(
+        name,
         (grid_for(n), 1, 1),
         (256, 1, 1),
-        &mut *x,
-        &n64
-    );
+        &[Arg::buf(x), Arg::I64(n as i64)],
+    )
 }
 
-fn k_copy(gpu: &Gpu, dst: &mut CudaSlice<f32>, src: &CudaSlice<f32>, n: usize) {
-    let n64 = n as i64;
-    crate::klaunch!(
-        gpu,
+fn k_zero(dev: &Device, x: &Buf, n: usize) -> Result<()> {
+    elemwise(dev, "k_zero", x, n)
+}
+
+fn k_round(dev: &Device, x: &Buf, n: usize) -> Result<()> {
+    elemwise(dev, "k_bf16_round", x, n)
+}
+
+fn k_copy(dev: &Device, dst: &Buf, src: &Buf, n: usize) -> Result<()> {
+    dev.launch(
         "k_copy",
         (grid_for(n), 1, 1),
         (256, 1, 1),
-        &mut *dst,
-        &*src,
-        &n64
-    );
+        &[Arg::buf(dst), Arg::buf(src), Arg::I64(n as i64)],
+    )
 }
 
-fn k_scale(gpu: &Gpu, x: &mut CudaSlice<f32>, n: usize, s: f32) {
-    let n64 = n as i64;
-    crate::klaunch!(
-        gpu,
+fn k_copy_round(dev: &Device, dst: &Buf, src: &Buf, n: usize) -> Result<()> {
+    dev.launch(
+        "k_copy_round_bf16",
+        (grid_for(n), 1, 1),
+        (256, 1, 1),
+        &[Arg::buf(dst), Arg::buf(src), Arg::I64(n as i64)],
+    )
+}
+
+fn k_scale(dev: &Device, x: &Buf, n: usize, s: f32) -> Result<()> {
+    dev.launch(
         "k_scale",
         (grid_for(n), 1, 1),
         (256, 1, 1),
-        &mut *x,
-        &n64,
-        &s
-    );
+        &[Arg::buf(x), Arg::I64(n as i64), Arg::F32(s)],
+    )
 }
 
-fn k_add_inplace(gpu: &Gpu, a: &mut CudaSlice<f32>, b: &CudaSlice<f32>, n: usize) {
-    let n64 = n as i64;
-    crate::klaunch!(
-        gpu,
+fn k_add_inplace(dev: &Device, a: &Buf, b: &Buf, n: usize) -> Result<()> {
+    dev.launch(
         "k_add_inplace",
         (grid_for(n), 1, 1),
         (256, 1, 1),
-        &mut *a,
-        &*b,
-        &n64
-    );
+        &[Arg::buf(a), Arg::buf(b), Arg::I64(n as i64)],
+    )
 }
 
-fn op_swiglu_fwd(gpu: &Gpu, out: &mut CudaSlice<f32>, w1: &CudaSlice<f32>, w2: &CudaSlice<f32>, n: usize) {
-    let n64 = n as i64;
-    crate::klaunch!(
-        gpu,
+fn op_swiglu_fwd(dev: &Device, out: &Buf, w1: &Buf, w2: &Buf, n: usize, bf16: bool) -> Result<()> {
+    dev.launch(
         "k_swiglu_fwd",
         (grid_for(n), 1, 1),
         (256, 1, 1),
-        &mut *out,
-        &*w1,
-        &*w2,
-        &n64
-    );
+        &[
+            Arg::buf(out),
+            Arg::buf(w1),
+            Arg::buf(w2),
+            Arg::I64(n as i64),
+            Arg::I32(bf16 as i32),
+        ],
+    )
 }
 
-fn op_swiglu_bwd(gpu: &Gpu, w1: &mut CudaSlice<f32>, w2: &mut CudaSlice<f32>, da: &CudaSlice<f32>, n: usize) {
-    let n64 = n as i64;
-    crate::klaunch!(
-        gpu,
+fn op_swiglu_bwd(dev: &Device, w1: &Buf, w2: &Buf, da: &Buf, n: usize, bf16: bool) -> Result<()> {
+    dev.launch(
         "k_swiglu_bwd",
         (grid_for(n), 1, 1),
         (256, 1, 1),
-        &mut *w1,
-        &mut *w2,
-        &*da,
-        &n64
-    );
+        &[
+            Arg::buf(w1),
+            Arg::buf(w2),
+            Arg::buf(da),
+            Arg::I64(n as i64),
+            Arg::I32(bf16 as i32),
+        ],
+    )
 }
 
 fn op_ln_fwd(
-    gpu: &Gpu,
-    out: &mut CudaSlice<f32>,
-    mean: &mut CudaSlice<f32>,
-    rstd: &mut CudaSlice<f32>,
-    x: &CudaSlice<f32>,
-    gamma: &CudaView<f32>,
-    beta: &CudaView<f32>,
+    dev: &Device,
+    out: &Buf,
+    mean: &Buf,
+    rstd: &Buf,
+    x: &Buf,
+    gamma: &Buf,
+    beta: &Buf,
     rows: usize,
-) {
-    let eps = LN_EPS;
-    crate::klaunch!(
-        gpu,
+) -> Result<()> {
+    dev.launch(
         "k_ln_fwd",
         (rows as u32, 1, 1),
         (256, 1, 1),
-        &mut *out,
-        &mut *mean,
-        &mut *rstd,
-        &*x,
-        gamma,
-        beta,
-        &(rows as i32),
-        &(DIM as i32),
-        &eps
-    );
+        &[
+            Arg::buf(out),
+            Arg::buf(mean),
+            Arg::buf(rstd),
+            Arg::buf(x),
+            Arg::buf(gamma),
+            Arg::buf(beta),
+            Arg::I32(rows as i32),
+            Arg::I32(DIM as i32),
+            Arg::F32(LN_EPS),
+        ],
+    )
 }
 
 fn op_ln_bwd_dx(
-    gpu: &Gpu,
-    dx: &mut CudaSlice<f32>,
-    dout: &CudaSlice<f32>,
-    x: &CudaSlice<f32>,
-    mean: &CudaSlice<f32>,
-    rstd: &CudaSlice<f32>,
-    gamma: &CudaView<f32>,
+    dev: &Device,
+    dx: &Buf,
+    dout: &Buf,
+    x: &Buf,
+    mean: &Buf,
+    rstd: &Buf,
+    gamma: &Buf,
     rows: usize,
     accum: i32,
-) {
-    crate::klaunch!(
-        gpu,
+) -> Result<()> {
+    dev.launch(
         "k_ln_bwd_dx",
         (rows as u32, 1, 1),
         (256, 1, 1),
-        &mut *dx,
-        &*dout,
-        &*x,
-        &*mean,
-        &*rstd,
-        gamma,
-        &(rows as i32),
-        &(DIM as i32),
-        &accum
-    );
+        &[
+            Arg::buf(dx),
+            Arg::buf(dout),
+            Arg::buf(x),
+            Arg::buf(mean),
+            Arg::buf(rstd),
+            Arg::buf(gamma),
+            Arg::I32(rows as i32),
+            Arg::I32(DIM as i32),
+            Arg::I32(accum),
+        ],
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn op_ln_bwd_params(
-    gpu: &Gpu,
-    g: &mut CudaSlice<f32>,
+    dev: &Device,
+    g: &Buf,
     p_gamma: P,
     p_beta: P,
-    dout: &CudaSlice<f32>,
-    x: &CudaSlice<f32>,
-    mean: &CudaSlice<f32>,
-    rstd: &CudaSlice<f32>,
+    dout: &Buf,
+    x: &Buf,
+    mean: &Buf,
+    rstd: &Buf,
     rows: usize,
-) {
-    let grid = (DIM.div_ceil(32)) as u32;
-    let beta_off = (p_beta.off - p_gamma.off) as i32;
-    let mut gv = g.slice_mut(p_gamma.off..p_beta.off + p_beta.len);
-    crate::klaunch!(
-        gpu,
+) -> Result<()> {
+    let gv = g.slice(p_gamma.off..p_beta.off + p_beta.len);
+    dev.launch(
         "k_ln_bwd_params",
-        (grid, 1, 1),
+        (DIM.div_ceil(32) as u32, 1, 1),
         (256, 1, 1),
-        &mut gv,
-        &beta_off,
-        &*dout,
-        &*x,
-        &*mean,
-        &*rstd,
-        &(rows as i32),
-        &(DIM as i32)
-    );
+        &[
+            Arg::buf(&gv),
+            Arg::I32((p_beta.off - p_gamma.off) as i32),
+            Arg::buf(dout),
+            Arg::buf(x),
+            Arg::buf(mean),
+            Arg::buf(rstd),
+            Arg::I32(rows as i32),
+            Arg::I32(DIM as i32),
+        ],
+    )
 }
 
 pub struct Scratch {
-    pub ckpt: Vec<CudaSlice<f32>>, // NL+1 x [NT, DIM]
-    pub ln_a: CudaSlice<f32>,
-    pub mean1: CudaSlice<f32>,
-    pub rstd1: CudaSlice<f32>,
-    pub q_rot: CudaSlice<f32>,
-    pub k_rot: CudaSlice<f32>, // NT * KV_DIM
-    pub k_exp: CudaSlice<f32>,
-    pub v_exp: CudaSlice<f32>,
-    pub o: CudaSlice<f32>,
-    pub o_flat: CudaSlice<f32>,
-    pub x1: CudaSlice<f32>,
-    pub ln_b: CudaSlice<f32>,
-    pub mean2: CudaSlice<f32>,
-    pub rstd2: CudaSlice<f32>,
-    pub u1: CudaSlice<f32>,
-    pub u2: CudaSlice<f32>,
-    pub z: CudaSlice<f32>,
-    pub scores: CudaSlice<f32>,
-    pub dp: CudaSlice<f32>,
-    pub dq_rot: CudaSlice<f32>,
-    pub dk_exp: CudaSlice<f32>,
-    pub dv_exp: CudaSlice<f32>,
-    pub dq_flat: CudaSlice<f32>,
-    pub dk_flat: CudaSlice<f32>, // NT * KV_DIM
-    pub dv_flat: CudaSlice<f32>, // NT * KV_DIM
-    pub t1: CudaSlice<f32>,
-    pub t2: CudaSlice<f32>,
-    pub t3: CudaSlice<f32>,
-    pub mean_f: CudaSlice<f32>,
-    pub rstd_f: CudaSlice<f32>,
-    pub x_ids: CudaSlice<i32>,
-    pub logits: CudaSlice<f32>,
-    pub x_chunk: CudaSlice<f32>,
-    pub dx_chunk: CudaSlice<f32>,
-    pub y_chunk: CudaSlice<i32>,
-    pub loss_val: CudaSlice<f32>,
-    pub norm_val: CudaSlice<f32>,
-    pub cos: CudaSlice<f32>,
-    pub sin: CudaSlice<f32>,
-}
-
-fn alloc0(gpu: &Gpu, n: usize) -> Result<CudaSlice<f32>> {
-    gpu.stream
-        .alloc_zeros::<f32>(n)
-        .map_err(|e| anyhow!("alloc_zeros f32[{n}]: {e}"))
+    pub ckpt: Vec<Buf>,
+    pub ln_a: Buf,
+    pub mean1: Buf,
+    pub rstd1: Buf,
+    pub q_rot: Buf,
+    pub k_rot: Buf,
+    pub k_exp: Buf,
+    pub v_exp: Buf,
+    pub o: Buf,
+    pub o_flat: Buf,
+    pub x1: Buf,
+    pub ln_b: Buf,
+    pub mean2: Buf,
+    pub rstd2: Buf,
+    pub u1: Buf,
+    pub u2: Buf,
+    pub z: Buf,
+    pub scores: Buf,
+    pub dp: Buf,
+    pub dq_rot: Buf,
+    pub dk_exp: Buf,
+    pub dv_exp: Buf,
+    pub dq_flat: Buf,
+    pub dk_flat: Buf,
+    pub dv_flat: Buf,
+    pub t1: Buf,
+    pub t2: Buf,
+    pub t3: Buf,
+    pub mean_f: Buf,
+    pub rstd_f: Buf,
+    pub x_ids: Buf,
+    pub logits: Buf,
+    pub x_chunk: Buf,
+    pub dx_chunk: Buf,
+    pub y_chunk: Buf,
+    pub loss_val: Buf,
+    pub norm_val: Buf,
+    pub cos: Buf,
+    pub sin: Buf,
+    /// Reusable bf16-rounded gradient / activation scratch (nt*MLP_HIDDEN).
+    pub tmp_g: Buf,
+    /// Reusable rounded-input / dx scratch (nt*MLP_HIDDEN).
+    pub tmp_x: Buf,
+    /// Reusable bf16-rounded weight / weight-gradient scratch.
+    pub tmp_w: Buf,
 }
 
 impl Scratch {
-    fn new(gpu: &Gpu, b: usize, t: usize) -> Result<Self> {
+    fn new(dev: &Device, b: usize, t: usize) -> Result<Self> {
         let nt = b * t;
         let bh = b * N_HEADS;
         let mut ckpt = Vec::with_capacity(N_LAYERS + 1);
         for _ in 0..=N_LAYERS {
-            ckpt.push(alloc0(gpu, nt * DIM)?);
+            ckpt.push(dev.alloc(nt * DIM)?);
         }
         let max_head_rows = b * LOSS_CHUNK.min(t);
-        let cos_host = precompute_cos();
-        let sin_host = precompute_sin();
-        let cos = gpu.stream.clone_htod(&cos_host)?;
-        let sin = gpu.stream.clone_htod(&sin_host)?;
-        let x_ids = gpu
-            .stream
-            .alloc_zeros::<i32>(nt)
-            .map_err(|e| anyhow!("alloc_zeros i32 ids: {e}"))?;
-        let y_chunk = gpu
-            .stream
-            .alloc_zeros::<i32>(max_head_rows)
-            .map_err(|e| anyhow!("alloc_zeros i32 y_chunk: {e}"))?;
+        let cos = dev.clone_htod(&precompute_cos())?;
+        let sin = dev.clone_htod(&precompute_sin())?;
+        let tmp_w_len = (HEAD_VOCAB_CHUNK * DIM).max(MLP_HIDDEN * DIM);
         Ok(Self {
             ckpt,
-            ln_a: alloc0(gpu, nt * DIM)?,
-            mean1: alloc0(gpu, nt)?,
-            rstd1: alloc0(gpu, nt)?,
-            q_rot: alloc0(gpu, nt * DIM)?,
-            k_rot: alloc0(gpu, nt * KV_DIM)?,
-            k_exp: alloc0(gpu, nt * DIM)?,
-            v_exp: alloc0(gpu, nt * DIM)?,
-            o: alloc0(gpu, nt * DIM)?,
-            o_flat: alloc0(gpu, nt * DIM)?,
-            x1: alloc0(gpu, nt * DIM)?,
-            ln_b: alloc0(gpu, nt * DIM)?,
-            mean2: alloc0(gpu, nt)?,
-            rstd2: alloc0(gpu, nt)?,
-            u1: alloc0(gpu, nt * MLP_HIDDEN)?,
-            u2: alloc0(gpu, nt * MLP_HIDDEN)?,
-            z: alloc0(gpu, nt * MLP_HIDDEN)?,
-            scores: alloc0(gpu, bh * ATTN_QS * t)?,
-            dp: alloc0(gpu, bh * ATTN_QS * t)?,
-            dq_rot: alloc0(gpu, nt * DIM)?,
-            dk_exp: alloc0(gpu, nt * DIM)?,
-            dv_exp: alloc0(gpu, nt * DIM)?,
-            dq_flat: alloc0(gpu, nt * DIM)?,
-            dk_flat: alloc0(gpu, nt * KV_DIM)?,
-            dv_flat: alloc0(gpu, nt * KV_DIM)?,
-            t1: alloc0(gpu, nt * DIM)?,
-            t2: alloc0(gpu, nt * DIM)?,
-            t3: alloc0(gpu, nt * DIM)?,
-            mean_f: alloc0(gpu, nt)?,
-            rstd_f: alloc0(gpu, nt)?,
-            x_ids,
-            logits: alloc0(gpu, max_head_rows * VOCAB)?,
-            x_chunk: alloc0(gpu, max_head_rows * DIM)?,
-            dx_chunk: alloc0(gpu, max_head_rows * DIM)?,
-            y_chunk,
-            loss_val: alloc0(gpu, 1)?,
-            norm_val: alloc0(gpu, 1)?,
+            ln_a: dev.alloc(nt * DIM)?,
+            mean1: dev.alloc(nt)?,
+            rstd1: dev.alloc(nt)?,
+            q_rot: dev.alloc(nt * DIM)?,
+            k_rot: dev.alloc(nt * KV_DIM)?,
+            k_exp: dev.alloc(nt * DIM)?,
+            v_exp: dev.alloc(nt * DIM)?,
+            o: dev.alloc(nt * DIM)?,
+            o_flat: dev.alloc(nt * DIM)?,
+            x1: dev.alloc(nt * DIM)?,
+            ln_b: dev.alloc(nt * DIM)?,
+            mean2: dev.alloc(nt)?,
+            rstd2: dev.alloc(nt)?,
+            u1: dev.alloc(nt * MLP_HIDDEN)?,
+            u2: dev.alloc(nt * MLP_HIDDEN)?,
+            z: dev.alloc(nt * MLP_HIDDEN)?,
+            scores: dev.alloc(bh * ATTN_QS * t)?,
+            dp: dev.alloc(bh * ATTN_QS * t)?,
+            dq_rot: dev.alloc(nt * DIM)?,
+            dk_exp: dev.alloc(nt * DIM)?,
+            dv_exp: dev.alloc(nt * DIM)?,
+            dq_flat: dev.alloc(nt * DIM)?,
+            dk_flat: dev.alloc(nt * KV_DIM)?,
+            dv_flat: dev.alloc(nt * KV_DIM)?,
+            t1: dev.alloc(nt * DIM)?,
+            t2: dev.alloc(nt * DIM)?,
+            t3: dev.alloc(nt * DIM)?,
+            mean_f: dev.alloc(nt)?,
+            rstd_f: dev.alloc(nt)?,
+            x_ids: dev.alloc(nt)?,
+            logits: dev.alloc(max_head_rows * VOCAB)?,
+            x_chunk: dev.alloc(max_head_rows * DIM)?,
+            dx_chunk: dev.alloc(max_head_rows * DIM)?,
+            y_chunk: dev.alloc(max_head_rows)?,
+            loss_val: dev.alloc(1)?,
+            norm_val: dev.alloc(1)?,
             cos,
             sin,
+            tmp_g: dev.alloc(nt * MLP_HIDDEN)?,
+            tmp_x: dev.alloc(nt * MLP_HIDDEN)?,
+            tmp_w: dev.alloc(tmp_w_len)?,
         })
     }
 }
@@ -323,17 +338,17 @@ fn precompute_sin() -> Vec<f32> {
 }
 
 pub struct Params {
-    pub w: CudaSlice<f32>,
-    pub g: CudaSlice<f32>,
+    pub w: Buf,
+    pub g: Buf,
     pub offs: ModelOffsets,
 }
 
 pub struct Engine {
-    pub gpu: Gpu,
+    pub gpu: Device,
     pub params: Params,
     pub scratch: Scratch,
-    pub grad_a: CudaSlice<f32>,
-    pub grad_b: CudaSlice<f32>,
+    pub grad_a: Buf,
+    pub grad_b: Buf,
     pub engram_table: Vec<f32>,
     pub engram_grads: HashMap<u32, Vec<f32>>,
     pub engram_slot: Vec<i32>,
@@ -354,46 +369,69 @@ pub struct Engine {
     pub nt: usize,
     pub rng: u64,
     pub use_engram: bool,
-}
-
-fn upload_model(gpu: &Gpu, w_host: &[f32]) -> Result<CudaSlice<f32>> {
-    let n = w_host.len();
-    let mut w_gpu = gpu.stream.alloc_zeros::<f32>(n)?;
-    let chunk_elems = 8 * 1024 * 1024usize;
-    let mut start = 0usize;
-    while start < n {
-        let count = chunk_elems.min(n - start);
-        let mut dst = w_gpu.slice_mut(start..start + count);
-        gpu.stream
-            .memcpy_htod(&w_host[start..start + count], &mut dst)?;
-        start += count;
-    }
-    Ok(w_gpu)
+    pub precision: Precision,
 }
 
 impl Engine {
-    pub fn new(gpu: Gpu, model_path: &Path, engram_path: &Path, batch: usize, seq: usize, seed: u64) -> Result<Self> {
+    pub fn new(
+        dev: Device,
+        model_path: &Path,
+        engram_path: &Path,
+        batch: usize,
+        seq: usize,
+        seed: u64,
+        precision: Precision,
+    ) -> Result<Self> {
         Self::check_dims(batch, seq)?;
-        let (w, w_host) = load_model_safetensors(&gpu, model_path)?;
+        let (w, w_host) = load_model_safetensors(&dev, model_path)?;
         let engram_table = load_engram_safetensors(engram_path)?;
-        Self::from_loaded(gpu, w, w_host, engram_table, true, batch, seq, seed)
+        Self::from_loaded(
+            dev,
+            w,
+            w_host,
+            engram_table,
+            true,
+            batch,
+            seq,
+            seed,
+            precision,
+        )
     }
 
-    pub fn new_no_engram(gpu: Gpu, model_path: &Path, batch: usize, seq: usize, seed: u64) -> Result<Self> {
+    pub fn new_no_engram(
+        dev: Device,
+        model_path: &Path,
+        batch: usize,
+        seq: usize,
+        seed: u64,
+        precision: Precision,
+    ) -> Result<Self> {
         Self::check_dims(batch, seq)?;
-        let (w, w_host) = load_model_safetensors(&gpu, model_path)?;
-        Self::from_loaded(gpu, w, w_host, Vec::new(), false, batch, seq, seed)
+        let (w, w_host) = load_model_safetensors(&dev, model_path)?;
+        Self::from_loaded(
+            dev,
+            w,
+            w_host,
+            Vec::new(),
+            false,
+            batch,
+            seq,
+            seed,
+            precision,
+        )
     }
 
-    /// Build the engine from in-memory base tensors (the coordinator's inline
-    /// bf16 weight stream, used when Hugging Face downloads are unavailable).
+    /// Build the engine from in-memory base tensors (Hugging Face blobs or the
+    /// coordinator's inline bf16 stream).
+    #[allow(clippy::too_many_arguments)]
     pub fn from_flat(
-        gpu: Gpu,
+        dev: Device,
         model_base: &FlatSafetensors,
         engram_base: Option<&FlatSafetensors>,
         batch: usize,
         seq: usize,
         seed: u64,
+        precision: Precision,
     ) -> Result<Self> {
         Self::check_dims(batch, seq)?;
         let n = model_base.numel();
@@ -408,7 +446,7 @@ impl Engine {
             model_base.read_f32(off, &mut w_host[off..off + c])?;
             off += c;
         }
-        let w = upload_model(&gpu, &w_host)?;
+        let w = upload_model(&dev, &w_host)?;
         let (engram_table, use_engram) = match engram_base {
             Some(b) => {
                 if b.numel() != EXPECTED_ENGRAM_NUMEL {
@@ -428,7 +466,17 @@ impl Engine {
             }
             None => (Vec::new(), false),
         };
-        Self::from_loaded(gpu, w, w_host, engram_table, use_engram, batch, seq, seed)
+        Self::from_loaded(
+            dev,
+            w,
+            w_host,
+            engram_table,
+            use_engram,
+            batch,
+            seq,
+            seed,
+            precision,
+        )
     }
 
     fn check_dims(batch: usize, seq: usize) -> Result<()> {
@@ -441,30 +489,28 @@ impl Engine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_loaded(
-        gpu: Gpu,
-        w: CudaSlice<f32>,
+        dev: Device,
+        w: Buf,
         w_host: Vec<f32>,
         engram_table: Vec<f32>,
         use_engram: bool,
         batch: usize,
         seq: usize,
         seed: u64,
+        precision: Precision,
     ) -> Result<Self> {
         let offs = ModelOffsets::new();
-        let mut g = gpu
-            .stream
-            .alloc_zeros::<f32>(offs.total)
-            .map_err(|e| anyhow!("alloc grads: {e}"))?;
-        let _ = &mut g;
-        let scratch = Scratch::new(&gpu, batch, seq)?;
+        let g = dev.alloc(offs.total)?;
+        let scratch = Scratch::new(&dev, batch, seq)?;
         let nt = batch * seq;
-        let grad_a = alloc0(&gpu, nt * DIM)?;
-        let grad_b = alloc0(&gpu, nt * DIM)?;
+        let grad_a = dev.alloc(nt * DIM)?;
+        let grad_b = dev.alloc(nt * DIM)?;
         let eng_buf = vec![0f32; nt * DIM];
-        gpu.sync()?;
+        dev.sync()?;
         Ok(Self {
-            gpu,
+            gpu: dev,
             params: Params { w, g, offs },
             scratch,
             grad_a,
@@ -489,13 +535,14 @@ impl Engine {
             nt,
             rng: seed.max(1),
             use_engram,
+            precision,
         })
     }
 
-    /// Configure the optimizer for a CrowdGPT training task.
-    pub fn configure(&mut self, lr: f32, warmup_steps: u64, emb_beta: f32) {
+    /// Configure separate base and engram learning rates.
+    pub fn configure_lr(&mut self, lr: f32, eng_lr: f32, warmup_steps: u64, emb_beta: f32) {
         self.lr = lr;
-        self.eng_lr = lr;
+        self.eng_lr = eng_lr;
         self.warmup_steps = warmup_steps;
         self.emb_beta = emb_beta;
     }
@@ -516,9 +563,8 @@ impl Engine {
         }
     }
 
-    #[allow(dead_code)]
     pub fn zero_grads(&mut self) {
-        k_zero(&self.gpu, &mut self.params.g, self.params.offs.total);
+        let _ = k_zero(&self.gpu, &self.params.g, self.params.offs.total);
         self.engram_grads.clear();
     }
 
@@ -529,6 +575,8 @@ impl Engine {
         }
         let b = self.batch;
         let t = self.seq;
+        let dev = self.gpu.clone();
+        let bf16 = self.precision == Precision::Bf16;
 
         // ---- Engram forward on host + build hash rows ----
         let mut hi_rows = vec![0u32; nt];
@@ -538,8 +586,7 @@ impl Engine {
                     let idx = bi * t + ti;
                     let prev = if ti == 0 { 0u64 } else { x[idx - 1] as u64 };
                     let tok = x[idx] as u64;
-                    hi_rows[idx] =
-                        ((prev * 1_000_003u64 + tok) % ENGRAM_BUCKETS as u64) as u32;
+                    hi_rows[idx] = ((prev * 1_000_003u64 + tok) % ENGRAM_BUCKETS as u64) as u32;
                 }
             }
             let table = &self.engram_table;
@@ -551,12 +598,12 @@ impl Engine {
                     dst.copy_from_slice(&table[r * DIM..(r + 1) * DIM]);
                 });
         } else {
-            self.eng_buf.par_chunks_mut(DIM).for_each(|dst| dst.fill(0.0));
+            self.eng_buf
+                .par_chunks_mut(DIM)
+                .for_each(|dst| dst.fill(0.0));
         }
 
-        // Destructure to satisfy the borrow checker across the whole step.
         let Engine {
-            gpu,
             params,
             scratch,
             grad_a,
@@ -565,50 +612,48 @@ impl Engine {
             eng_buf,
             ..
         } = self;
-        let Params { w, g, offs } = params;
-        let w: &CudaSlice<f32> = &*w;
-        let g: &mut CudaSlice<f32> = &mut *g;
+        let w = &params.w;
+        let g = &params.g;
+        let offs = &params.offs;
 
         // Upload token ids and engram contribution into ckpt[0].
-        gpu.stream.memcpy_htod(x, &mut scratch.x_ids)?;
-        gpu.stream.memcpy_htod(&eng_buf[..], &mut scratch.ckpt[0])?;
-        {
-            let ntok_i = nt as i32;
-            let d_i = DIM as i32;
-            crate::klaunch!(
-                gpu,
-                "k_embed_add",
-                (nt as u32, 1, 1),
-                (256, 1, 1),
-                &mut scratch.ckpt[0],
-                w,
-                &scratch.x_ids,
-                &ntok_i,
-                &d_i
-            );
-        }
+        let x_ids_v = scratch.x_ids.slice(0..nt);
+        dev.memcpy_htod_i32(x, &x_ids_v)?;
+        dev.memcpy_htod(&eng_buf[..], &scratch.ckpt[0].slice(0..nt * DIM))?;
+        dev.launch(
+            "k_embed_add",
+            (nt as u32, 1, 1),
+            (256, 1, 1),
+            &[
+                Arg::buf(&scratch.ckpt[0]),
+                Arg::buf(&w.slice(0..VOCAB * DIM)),
+                Arg::buf(&scratch.x_ids),
+                Arg::I32(nt as i32),
+                Arg::I32(DIM as i32),
+            ],
+        )?;
 
         // ---- Forward blocks ----
         for l in 0..N_LAYERS {
-            block_forward(gpu, w, &offs, scratch, l, b, t)?;
+            block_forward(&dev, w, offs, scratch, l, b, t, bf16)?;
         }
 
         // ---- Final LayerNorm + fused head (computes dxe and dWte) ----
         op_ln_fwd(
-            gpu,
-            &mut scratch.ln_b,
-            &mut scratch.mean_f,
-            &mut scratch.rstd_f,
+            &dev,
+            &scratch.ln_b,
+            &scratch.mean_f,
+            &scratch.rstd_f,
             &scratch.ckpt[N_LAYERS],
-            &offs.lnf_w.view(w),
-            &offs.lnf_b.view(w),
+            &offs.lnf_w.slice(w),
+            &offs.lnf_b.slice(w),
             nt,
-        );
-        head_forward(gpu, w, g, &offs, scratch, y, b, t, ls, grad_a)?;
+        )?;
+        head_forward(&dev, w, g, offs, scratch, y, b, t, ls, grad_a, bf16)?;
 
-        // ---- Final LayerNorm backward: dout = grad_a (dxe), dx -> grad_b ----
+        // ---- Final LayerNorm backward ----
         op_ln_bwd_params(
-            gpu,
+            &dev,
             g,
             offs.lnf_w,
             offs.lnf_b,
@@ -617,66 +662,62 @@ impl Engine {
             &scratch.mean_f,
             &scratch.rstd_f,
             nt,
-        );
+        )?;
         op_ln_bwd_dx(
-            gpu,
+            &dev,
             grad_b,
             grad_a,
             &scratch.ckpt[N_LAYERS],
             &scratch.mean_f,
             &scratch.rstd_f,
-            &offs.lnf_w.view(w),
+            &offs.lnf_w.slice(w),
             nt,
             0,
-        );
+        )?;
 
         // ---- Backward blocks ----
-        let mut cur_b = true; // incoming gradient currently in grad_b
+        let mut cur_b = true;
         for l in (0..N_LAYERS).rev() {
             if cur_b {
-                block_backward(gpu, w, g, &offs, scratch, l, grad_b, grad_a, b, t)?;
+                block_backward(&dev, w, g, offs, scratch, l, grad_b, grad_a, b, t, bf16)?;
             } else {
-                block_backward(gpu, w, g, &offs, scratch, l, grad_a, grad_b, b, t)?;
+                block_backward(&dev, w, g, offs, scratch, l, grad_a, grad_b, b, t, bf16)?;
             }
             cur_b = !cur_b;
         }
-        let embed_grad: &CudaSlice<f32> = if cur_b { grad_b } else { grad_a };
+        let embed_grad: &Buf = if cur_b { grad_b } else { grad_a };
 
         // ---- Embedding backward (scatter into global wte grad) ----
         {
-            let mut gwte = g.slice_mut(0..VOCAB * DIM);
-            let ntok_i = nt as i32;
-            let d_i = DIM as i32;
-            crate::klaunch!(
-                gpu,
+            let gwte = g.slice(0..VOCAB * DIM);
+            dev.launch(
                 "k_embed_bwd",
                 (nt as u32, 1, 1),
                 (256, 1, 1),
-                embed_grad,
-                &mut gwte,
-                &scratch.x_ids,
-                &ntok_i,
-                &d_i
-            );
+                &[
+                    Arg::buf(embed_grad),
+                    Arg::buf(&gwte),
+                    Arg::buf(&scratch.x_ids),
+                    Arg::I32(nt as i32),
+                    Arg::I32(DIM as i32),
+                ],
+            )?;
         }
 
         // ---- Engram backward on host ----
         if self.use_engram {
-            let dx_host = gpu.stream.clone_dtoh(embed_grad)?;
+            let dx_host = dev.clone_dtoh(embed_grad)?;
             for i in 0..nt {
                 let row = hi_rows[i];
                 let src = &dx_host[i * DIM..(i + 1) * DIM];
-                let dst = engram_grads
-                    .entry(row)
-                    .or_insert_with(|| vec![0f32; DIM]);
+                let dst = engram_grads.entry(row).or_insert_with(|| vec![0f32; DIM]);
                 for d in 0..DIM {
                     dst[d] += src[d];
                 }
             }
         }
 
-        // Read loss scalar (the D2H above already synchronized this stream).
-        let loss_vec = gpu.stream.clone_dtoh(&scratch.loss_val)?;
+        let loss_vec = dev.clone_dtoh(&scratch.loss_val.slice(0..1))?;
         let loss_ls = loss_vec[0];
         Ok(loss_ls / ls)
     }
@@ -690,11 +731,11 @@ impl Engine {
         let max_head_rows = b * LOSS_CHUNK.min(t);
         let f = 4usize;
         let mut n = 0usize;
-        n += 2 * self.params.offs.total * f; // weights + grads
-        n += 2 * nt * DIM * f; // grad_a, grad_b
-        n += (N_LAYERS + 1) * nt * DIM * f; // checkpoints
-        n += 2 * MAX_SEQ * HEAD_DIM * f; // cos/sin
-        n += nt * 4 + max_head_rows * 4; // x_ids, y_chunk
+        n += 2 * self.params.offs.total * f;
+        n += 2 * nt * DIM * f;
+        n += (N_LAYERS + 1) * nt * DIM * f;
+        n += 2 * MAX_SEQ * HEAD_DIM * f;
+        n += nt * 4 + max_head_rows * 4;
         n += 15 * nt * DIM * f;
         n += 3 * nt * KV_DIM * f;
         n += 6 * nt * f;
@@ -703,17 +744,23 @@ impl Engine {
         n += max_head_rows * VOCAB * f;
         n += 2 * max_head_rows * DIM * f;
         n += 2 * f;
+        let tmp_w_len = (HEAD_VOCAB_CHUNK * DIM).max(MLP_HIDDEN * DIM);
+        n += (tmp_w_len + 2 * nt * MLP_HIDDEN) * f;
         n
     }
 
     /// Per-parameter L2 norms of the dense gradient buffer (debug/verification only).
     pub fn grad_norms(&self) -> Result<Vec<(String, f64)>> {
-        let g = self.gpu.stream.clone_dtoh(&self.params.g)?;
+        let g = self.gpu.clone_dtoh(&self.params.g)?;
         let offs = &self.params.offs;
         let mut out: Vec<(String, f64)> = Vec::new();
         let mut add = |name: String, p: P| {
             let s = &g[p.off..p.off + p.len];
-            let acc: f64 = s.par_iter().with_min_len(4096).map(|&v| (v as f64) * (v as f64)).sum();
+            let acc: f64 = s
+                .par_iter()
+                .with_min_len(4096)
+                .map(|&v| (v as f64) * (v as f64))
+                .sum();
             out.push((name, acc.sqrt()));
         };
         add("wte.weight".into(), offs.wte);
@@ -743,17 +790,13 @@ impl Engine {
         self.window_end_scaled(0, 0)
     }
 
-    /// Optimizer step after a window of micro-steps. When `accum_count < accum_target`,
-    /// gradients are rescaled to the mean of the micro-steps actually run (the same
-    /// `_rescale_partial_grads` rule as client.py). Pass `accum_count == 0` for no rescale.
     pub fn window_end_scaled(
         &mut self,
         accum_count: usize,
         accum_target: usize,
     ) -> Result<(f64, f32, bool)> {
         let start = std::time::Instant::now();
-        let nt = self.nt;
-        let _ = nt;
+        let dev = self.gpu.clone();
         let total = self.params.offs.total;
         let factor = if accum_count > 0 && accum_count < accum_target {
             accum_target as f32 / accum_count as f32
@@ -761,29 +804,25 @@ impl Engine {
             1.0
         };
         if factor != 1.0 {
-            k_scale(&self.gpu, &mut self.params.g, total, factor);
+            k_scale(&dev, &self.params.g, total, factor)?;
             for gv in self.engram_grads.values_mut() {
                 for v in gv.iter_mut() {
                     *v *= factor;
                 }
             }
         }
-        k_zero(&self.gpu, &mut self.scratch.norm_val, 1);
-        {
-            let n64 = total as i64;
-            let g = &self.params.g;
-            let nv = &mut self.scratch.norm_val;
-            crate::klaunch!(
-                &self.gpu,
-                "k_sumsq",
-                (grid_for(total), 1, 1),
-                (256, 1, 1),
-                g,
-                &n64,
-                nv
-            );
-        }
-        let norm_vec = self.gpu.stream.clone_dtoh(&self.scratch.norm_val)?;
+        k_zero(&dev, &self.scratch.norm_val, 1)?;
+        dev.launch(
+            "k_sumsq",
+            (grid_for(total), 1, 1),
+            (256, 1, 1),
+            &[
+                Arg::buf(&self.params.g),
+                Arg::I64(total as i64),
+                Arg::buf(&self.scratch.norm_val),
+            ],
+        )?;
+        let norm_vec = dev.clone_dtoh(&self.scratch.norm_val.slice(0..1))?;
         let norm = norm_vec[0].max(0.0).sqrt();
         let mut finite = norm.is_finite();
         if finite {
@@ -799,9 +838,9 @@ impl Engine {
         if finite {
             let coef = (1.0f32 / (norm + 1e-6)).min(1.0);
             if coef < 1.0 {
-                k_scale(&self.gpu, &mut self.params.g, total, coef);
+                k_scale(&dev, &self.params.g, total, coef)?;
             }
-            let g_host = self.gpu.stream.clone_dtoh(&self.params.g)?;
+            let g_host = dev.clone_dtoh(&self.params.g)?;
             let t = self.opt_t + 1;
             if self.m_host.is_none() {
                 self.m_host = Some(vec![0f32; total]);
@@ -819,8 +858,6 @@ impl Engine {
                 let w_host = &mut self.w_host;
                 let m_host = self.m_host.as_mut().unwrap();
                 let v_host = self.v_host.as_mut().unwrap();
-                // _NonFiniteGuard.step: row mean of wte before the dense step, then
-                // _wte_project_step removes (1 - beta) of the step's shared component.
                 let wte_len = VOCAB * DIM;
                 let m0 = if emb_beta < 1.0 {
                     Some(wte_row_mean(&w_host[..wte_len]))
@@ -832,9 +869,10 @@ impl Engine {
                     wte_project_step(&mut w_host[..wte_len], &m0, emb_beta);
                 }
             }
-            self.gpu
-                .stream
-                .memcpy_htod(&self.w_host[..], &mut self.params.w)?;
+            {
+                let wv = self.params.w.slice(0..total);
+                dev.memcpy_htod(&self.w_host[..], &wv)?;
+            }
             let et = self.engram_t + 1;
             engram_step(
                 &mut self.engram_table,
@@ -849,10 +887,24 @@ impl Engine {
             self.opt_t = t;
         }
         self.engram_grads.clear();
-        k_zero(&self.gpu, &mut self.params.g, total);
-        self.gpu.sync()?;
+        k_zero(&dev, &self.params.g, total)?;
+        dev.sync()?;
         Ok((start.elapsed().as_secs_f64(), norm, finite))
     }
+}
+
+fn upload_model(dev: &Device, w_host: &[f32]) -> Result<Buf> {
+    let n = w_host.len();
+    let w_gpu = dev.alloc(n)?;
+    let chunk_elems = 8 * 1024 * 1024usize;
+    let mut start = 0usize;
+    while start < n {
+        let count = chunk_elems.min(n - start);
+        let dst = w_gpu.slice(start..start + count);
+        dev.memcpy_htod(&w_host[start..start + count], &dst)?;
+        start += count;
+    }
+    Ok(w_gpu)
 }
 
 fn wte_row_mean(wte: &[f32]) -> Vec<f64> {
@@ -981,15 +1033,107 @@ fn engram_step(
     }
 }
 
+/// Row-major linear forward: `y = x @ w^T` (m x k by n x k). `x` is rounded to
+/// bf16 into `tmp_g` first when needed; `w` is rounded into `tmp_w`. The output
+/// `y` has row stride `ldy`; it is rounded to bf16 in bf16 mode.
+#[allow(clippy::too_many_arguments)]
+fn linear_fwd(
+    dev: &Device,
+    x: &Buf,
+    m: usize,
+    k: usize,
+    w: &Buf,
+    n: usize,
+    y: &Buf,
+    ldy: usize,
+    tmp_g: &Buf,
+    tmp_w: &Buf,
+    bf16: bool,
+) -> Result<()> {
+    if bf16 {
+        let xr = tmp_g.slice(0..m * k);
+        k_copy_round(dev, &xr, x, m * k)?;
+        let wr = tmp_w.slice(0..n * k);
+        k_copy_round(dev, &wr, w, n * k)?;
+        dev.gemm_ld(false, true, m, n, k, 1.0, &xr, k, &wr, k, 0.0, y, ldy)?;
+        if ldy == n {
+            k_round(dev, y, m * n)?;
+        } else {
+            for r in 0..m {
+                let seg = y.slice(r * ldy..r * ldy + n);
+                k_round(dev, &seg, n)?;
+            }
+        }
+        Ok(())
+    } else {
+        dev.gemm_ld(false, true, m, n, k, 1.0, x, 0, w, 0, 0.0, y, ldy)
+    }
+}
+
+/// Linear backward: given `grad_y` (m x n) computes `dx` (m x k, written to
+/// `dx_buf`, rounded to bf16 in bf16 mode) and accumulates `dw` into `grad_w`
+/// (n x k). `x` is the forward input. In bf16 mode inputs, weights and
+/// gradients are rounded exactly like PyTorch autocast.
+#[allow(clippy::too_many_arguments)]
+fn linear_bwd(
+    dev: &Device,
+    grad_y: &Buf,
+    m: usize,
+    x: &Buf,
+    k: usize,
+    w: &Buf,
+    n: usize,
+    grad_w: &Buf,
+    dx_buf: &Buf,
+    dx_accumulate: bool,
+    tmp_g: &Buf,
+    tmp_x: &Buf,
+    tmp_w: &Buf,
+    bf16: bool,
+) -> Result<()> {
+    if bf16 {
+        let gy = tmp_g.slice(0..m * n);
+        k_copy_round(dev, &gy, grad_y, m * n)?;
+        let xr = tmp_x.slice(0..m * k);
+        k_copy_round(dev, &xr, x, m * k)?;
+        let wr = tmp_w.slice(0..n * k);
+        k_copy_round(dev, &wr, w, n * k)?;
+        let dw = tmp_w.slice(n * k..2 * n * k);
+        dev.gemm_ld(true, false, n, k, m, 1.0, &gy, 0, &xr, 0, 0.0, &dw, k)?;
+        k_round(dev, &dw, n * k)?;
+        k_add_inplace(dev, grad_w, &dw, n * k)?;
+        // dX contribution is rounded to bf16 before being added to any
+        // accumulated dx, matching autocast's per-op gradient rounding.
+        let dxc = tmp_x.slice(0..m * k);
+        dev.gemm_ld(false, false, m, k, n, 1.0, &gy, 0, &wr, 0, 0.0, &dxc, k)?;
+        k_round(dev, &dxc, m * k)?;
+        if dx_accumulate {
+            k_add_inplace(dev, dx_buf, &dxc, m * k)?;
+        } else {
+            k_copy(dev, dx_buf, &dxc, m * k)?;
+        }
+    } else {
+        dev.gemm_ld(true, false, n, k, m, 1.0, grad_y, 0, x, 0, 1.0, grad_w, k)?;
+        let beta = if dx_accumulate { 1.0 } else { 0.0 };
+        dev.gemm_ld(false, false, m, k, n, 1.0, grad_y, 0, w, 0, beta, dx_buf, k)?;
+    }
+    Ok(())
+}
+
+fn shader_arg_i32(v: i32) -> Arg {
+    Arg::I32(v)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn block_forward(
-    gpu: &Gpu,
-    w: &CudaSlice<f32>,
+    dev: &Device,
+    w: &Buf,
     offs: &ModelOffsets,
     scratch: &mut Scratch,
     l: usize,
     b: usize,
     t: usize,
+    bf16: bool,
 ) -> Result<()> {
     let nt = b * t;
     let bo = &offs.blocks[l];
@@ -1015,228 +1159,281 @@ fn block_forward(
         t1,
         cos,
         sin,
+        tmp_g,
+        tmp_w,
         ..
     } = scratch;
-    let (left, right) = ckpt.split_at_mut(l + 1);
-    let h_in: &CudaSlice<f32> = &left[l];
-    let h_out: &mut CudaSlice<f32> = &mut right[0];
+    let (left, right) = ckpt.split_at(l + 1);
+    let h_in = left[l].slice(0..nt * DIM);
+    let h_out = right[0].slice(0..nt * DIM);
 
     op_ln_fwd(
-        gpu,
+        dev,
         ln_a,
         mean1,
         rstd1,
-        h_in,
-        &bo.ln1_w.view(w),
-        &bo.ln1_b.view(w),
+        &h_in,
+        &bo.ln1_w.slice(w),
+        &bo.ln1_b.slice(w),
         nt,
-    );
-
-    // q = rope(ln_a @ wq^T)
-    gemm::gemm_nt(
-        &gpu.blas,
-        nt,
-        DIM,
-        DIM,
-        1.0,
-        &*ln_a,
-        &bo.wq.view(w),
-        0.0,
-        &mut *t1,
     )?;
-    {
-        let grid = (nt * N_HEADS) as u32;
-        crate::klaunch!(
-            gpu,
-            "k_rope_fwd",
-            (grid, 1, 1),
-            (128, 1, 1),
-            &mut *q_rot,
-            &*t1,
-            &*cos,
-            &*sin,
-            &(b as i32),
-            &(t as i32),
-            &(N_HEADS as i32),
-            &(HEAD_DIM as i32)
-        );
-    }
 
-    // k = expand(rope(ln_a @ wk^T))
-    {
-        let mut kproj = t1.slice_mut(0..nt * KV_DIM);
-        gemm::gemm_nt(
-            &gpu.blas,
-            nt,
-            KV_DIM,
-            DIM,
-            1.0,
-            &*ln_a,
-            &bo.wk.view(w),
-            0.0,
-            &mut kproj,
-        )?;
-    }
-    {
-        let kproj = t1.slice(0..nt * KV_DIM);
-        let grid = (nt * N_KV_HEADS) as u32;
-        crate::klaunch!(
-            gpu,
-            "k_rope_fwd",
-            (grid, 1, 1),
-            (128, 1, 1),
-            &mut *k_rot,
-            &kproj,
-            &*cos,
-            &*sin,
-            &(b as i32),
-            &(t as i32),
-            &(N_KV_HEADS as i32),
-            &(HEAD_DIM as i32)
-        );
-    }
-    {
-        let grid = (nt * N_HEADS) as u32;
-        crate::klaunch!(
-            gpu,
-            "k_kv_expand",
-            (grid, 1, 1),
-            (128, 1, 1),
-            &mut *k_exp,
-            &*k_rot,
-            &(b as i32),
-            &(t as i32),
-            &(N_KV_HEADS as i32),
-            &(N_HEADS as i32),
-            &(HEAD_DIM as i32),
-            &(N_REP as i32)
-        );
-    }
-
-    // v = expand(ln_a @ wv^T)
-    {
-        let mut vproj = t1.slice_mut(0..nt * KV_DIM);
-        gemm::gemm_nt(
-            &gpu.blas,
-            nt,
-            KV_DIM,
-            DIM,
-            1.0,
-            &*ln_a,
-            &bo.wv.view(w),
-            0.0,
-            &mut vproj,
-        )?;
-    }
-    {
-        let vproj = t1.slice(0..nt * KV_DIM);
-        let grid = (nt * N_HEADS) as u32;
-        crate::klaunch!(
-            gpu,
-            "k_expand_flat",
-            (grid, 1, 1),
-            (128, 1, 1),
-            &mut *v_exp,
-            &vproj,
-            &(b as i32),
-            &(t as i32),
-            &(N_KV_HEADS as i32),
-            &(N_HEADS as i32),
-            &(HEAD_DIM as i32),
-            &(N_REP as i32)
-        );
-    }
-
-    attention_forward(gpu, &*q_rot, &*k_exp, &*v_exp, o, scores, b, t)?;
-
-    {
-        let grid = nt as u32;
-        crate::klaunch!(
-            gpu,
-            "k_oh_to_flat",
-            (grid, 1, 1),
-            (256, 1, 1),
-            &mut *o_flat,
-            &*o,
-            &(b as i32),
-            &(t as i32),
-            &(N_HEADS as i32),
-            &(HEAD_DIM as i32)
-        );
-    }
-
-    // x1 = h_in + o_flat @ wo^T
-    gemm::gemm_nt(
-        &gpu.blas,
+    // q = rope(wq ln_a)
+    linear_fwd(
+        dev,
+        &ln_a.slice(0..nt * DIM),
         nt,
         DIM,
+        &bo.wq.slice(w),
         DIM,
-        1.0,
-        &*o_flat,
-        &bo.wo.view(w),
-        0.0,
-        &mut *x1,
+        &t1.slice(0..nt * DIM),
+        DIM,
+        tmp_g,
+        tmp_w,
+        bf16,
     )?;
-    k_add_inplace(gpu, x1, h_in, nt * DIM);
+    rope_fwd(
+        dev,
+        &q_rot.slice(0..nt * DIM),
+        &t1.slice(0..nt * DIM),
+        cos,
+        sin,
+        b,
+        t,
+        N_HEADS,
+    )?;
+    if bf16 {
+        k_round(dev, &q_rot.slice(0..nt * DIM), nt * DIM)?;
+    }
+
+    // k = expand(rope(wk ln_a))
+    linear_fwd(
+        dev,
+        &ln_a.slice(0..nt * DIM),
+        nt,
+        DIM,
+        &bo.wk.slice(w),
+        KV_DIM,
+        &t1.slice(0..nt * KV_DIM),
+        KV_DIM,
+        tmp_g,
+        tmp_w,
+        bf16,
+    )?;
+    rope_fwd(
+        dev,
+        &k_rot.slice(0..nt * KV_DIM),
+        &t1.slice(0..nt * KV_DIM),
+        cos,
+        sin,
+        b,
+        t,
+        N_KV_HEADS,
+    )?;
+    if bf16 {
+        k_round(dev, &k_rot.slice(0..nt * KV_DIM), nt * KV_DIM)?;
+    }
+    expand_heads(
+        dev,
+        &k_exp.slice(0..nt * DIM),
+        &k_rot.slice(0..nt * KV_DIM),
+        b,
+        t,
+        false,
+    )?;
+
+    // v = expand(wv ln_a)
+    linear_fwd(
+        dev,
+        &ln_a.slice(0..nt * DIM),
+        nt,
+        DIM,
+        &bo.wv.slice(w),
+        KV_DIM,
+        &t1.slice(0..nt * KV_DIM),
+        KV_DIM,
+        tmp_g,
+        tmp_w,
+        bf16,
+    )?;
+    expand_heads(
+        dev,
+        &v_exp.slice(0..nt * DIM),
+        &t1.slice(0..nt * KV_DIM),
+        b,
+        t,
+        true,
+    )?;
+
+    attention_forward(
+        dev,
+        &q_rot.slice(0..nt * DIM),
+        &k_exp.slice(0..nt * DIM),
+        &v_exp.slice(0..nt * DIM),
+        &o.slice(0..nt * DIM),
+        &scores.slice(0..b * N_HEADS * ATTN_QS * t),
+        b,
+        t,
+        bf16,
+    )?;
+    dev.launch(
+        "k_oh_to_flat",
+        (nt as u32, 1, 1),
+        (256, 1, 1),
+        &[
+            Arg::buf(&o_flat.slice(0..nt * DIM)),
+            Arg::buf(&o.slice(0..nt * DIM)),
+            shader_arg_i32(b as i32),
+            shader_arg_i32(t as i32),
+            shader_arg_i32(N_HEADS as i32),
+            shader_arg_i32(HEAD_DIM as i32),
+        ],
+    )?;
+
+    // x1 = h_in + wo o_flat
+    linear_fwd(
+        dev,
+        &o_flat.slice(0..nt * DIM),
+        nt,
+        DIM,
+        &bo.wo.slice(w),
+        DIM,
+        &x1.slice(0..nt * DIM),
+        DIM,
+        tmp_g,
+        tmp_w,
+        bf16,
+    )?;
+    k_add_inplace(dev, &x1.slice(0..nt * DIM), &h_in, nt * DIM)?;
 
     // MLP
     op_ln_fwd(
-        gpu,
+        dev,
         ln_b,
         mean2,
         rstd2,
-        x1,
-        &bo.ln2_w.view(w),
-        &bo.ln2_b.view(w),
+        &x1.slice(0..nt * DIM),
+        &bo.ln2_w.slice(w),
+        &bo.ln2_b.slice(w),
         nt,
-    );
-    gemm::gemm_nt(
-        &gpu.blas,
-        nt,
-        MLP_HIDDEN,
-        DIM,
-        1.0,
-        &*ln_b,
-        &bo.w1.view(w),
-        0.0,
-        &mut *u1,
     )?;
-    gemm::gemm_nt(
-        &gpu.blas,
-        nt,
-        MLP_HIDDEN,
-        DIM,
-        1.0,
-        &*ln_b,
-        &bo.w2.view(w),
-        0.0,
-        &mut *u2,
-    )?;
-    op_swiglu_fwd(gpu, z, u1, u2, nt * MLP_HIDDEN);
-    gemm::gemm_nt(
-        &gpu.blas,
+    linear_fwd(
+        dev,
+        &ln_b.slice(0..nt * DIM),
         nt,
         DIM,
+        &bo.w1.slice(w),
         MLP_HIDDEN,
-        1.0,
-        &*z,
-        &bo.w3.view(w),
-        0.0,
-        h_out,
+        &u1.slice(0..nt * MLP_HIDDEN),
+        MLP_HIDDEN,
+        tmp_g,
+        tmp_w,
+        bf16,
     )?;
-    k_add_inplace(gpu, h_out, x1, nt * DIM);
+    linear_fwd(
+        dev,
+        &ln_b.slice(0..nt * DIM),
+        nt,
+        DIM,
+        &bo.w2.slice(w),
+        MLP_HIDDEN,
+        &u2.slice(0..nt * MLP_HIDDEN),
+        MLP_HIDDEN,
+        tmp_g,
+        tmp_w,
+        bf16,
+    )?;
+    op_swiglu_fwd(
+        dev,
+        &z.slice(0..nt * MLP_HIDDEN),
+        &u1.slice(0..nt * MLP_HIDDEN),
+        &u2.slice(0..nt * MLP_HIDDEN),
+        nt * MLP_HIDDEN,
+        bf16,
+    )?;
+    linear_fwd(
+        dev,
+        &z.slice(0..nt * MLP_HIDDEN),
+        nt,
+        MLP_HIDDEN,
+        &bo.w3.slice(w),
+        DIM,
+        &h_out,
+        DIM,
+        tmp_g,
+        tmp_w,
+        bf16,
+    )?;
+    k_add_inplace(dev, &h_out, &x1.slice(0..nt * DIM), nt * DIM)?;
     Ok(())
 }
 
-fn attention_forward(
-    gpu: &Gpu,
-    q: &CudaSlice<f32>,
-    k: &CudaSlice<f32>,
-    v: &CudaSlice<f32>,
-    o: &mut CudaSlice<f32>,
-    s: &mut CudaSlice<f32>,
+#[allow(clippy::too_many_arguments)]
+fn rope_fwd(
+    dev: &Device,
+    out: &Buf,
+    inp: &Buf,
+    cos: &Buf,
+    sin: &Buf,
     b: usize,
     t: usize,
+    heads: usize,
+) -> Result<()> {
+    dev.launch(
+        "k_rope_fwd",
+        ((b * t * heads) as u32, 1, 1),
+        (128, 1, 1),
+        &[
+            Arg::buf(out),
+            Arg::buf(inp),
+            Arg::buf(cos),
+            Arg::buf(sin),
+            shader_arg_i32(b as i32),
+            shader_arg_i32(t as i32),
+            shader_arg_i32(heads as i32),
+            shader_arg_i32(HEAD_DIM as i32),
+        ],
+    )
+}
+
+fn expand_heads(
+    dev: &Device,
+    out: &Buf,
+    input: &Buf,
+    b: usize,
+    t: usize,
+    flat: bool,
+) -> Result<()> {
+    let nt = b * t;
+    let name = if flat { "k_expand_flat" } else { "k_kv_expand" };
+    dev.launch(
+        name,
+        ((nt * N_HEADS) as u32, 1, 1),
+        (128, 1, 1),
+        &[
+            Arg::buf(out),
+            Arg::buf(input),
+            shader_arg_i32(b as i32),
+            shader_arg_i32(t as i32),
+            shader_arg_i32(N_KV_HEADS as i32),
+            shader_arg_i32(N_HEADS as i32),
+            shader_arg_i32(HEAD_DIM as i32),
+            shader_arg_i32(N_REP as i32),
+        ],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attention_forward(
+    dev: &Device,
+    q: &Buf,
+    k: &Buf,
+    v: &Buf,
+    o: &Buf,
+    s: &Buf,
+    b: usize,
+    t: usize,
+    bf16: bool,
 ) -> Result<()> {
     let bh = b * N_HEADS;
     let scale = 1.0f32 / (HEAD_DIM as f32).sqrt();
@@ -1251,9 +1448,8 @@ fn attention_forward(
         let k_pref = k.slice(0..kv_len);
         let v_pref = v.slice(0..kv_len);
         {
-            let mut sv = s.slice_mut(0..sz);
-            gemm::bgemm_nt(
-                &gpu.blas,
+            let sv = s.slice(0..sz);
+            dev.bgemm_nt(
                 bh,
                 qs,
                 e,
@@ -1264,26 +1460,26 @@ fn attention_forward(
                 &k_pref,
                 t * HEAD_DIM,
                 0.0,
-                &mut sv,
+                &sv,
                 qs * e,
             )?;
-            crate::klaunch!(
-                gpu,
+            dev.launch(
                 "k_softmax_causal",
                 ((bh * qs) as u32, 1, 1),
                 (256, 1, 1),
-                &mut sv,
-                &(bh as i32),
-                &(qs as i32),
-                &(e as i32),
-                &(i0 as i32)
-            );
+                &[
+                    Arg::buf(&sv),
+                    shader_arg_i32(bh as i32),
+                    shader_arg_i32(qs as i32),
+                    shader_arg_i32(e as i32),
+                    shader_arg_i32(i0 as i32),
+                ],
+            )?;
         }
         {
             let p = s.slice(0..sz);
-            let mut ov = o.slice_mut(i0 * HEAD_DIM..i0 * HEAD_DIM + q_len);
-            gemm::bgemm_nn(
-                &gpu.blas,
+            let ov = o.slice(i0 * HEAD_DIM..i0 * HEAD_DIM + q_len);
+            dev.bgemm_nn(
                 bh,
                 qs,
                 HEAD_DIM,
@@ -1294,36 +1490,42 @@ fn attention_forward(
                 &v_pref,
                 t * HEAD_DIM,
                 0.0,
-                &mut ov,
+                &ov,
                 t * HEAD_DIM,
             )?;
         }
         i0 += ATTN_QS;
     }
+    if bf16 {
+        // SDPA outputs bf16 on autocast; round the full head-major tensor once.
+        k_round(dev, &o.slice(0..bh * t * HEAD_DIM), bh * t * HEAD_DIM)?;
+    }
+
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn attention_backward(
-    gpu: &Gpu,
-    q: &CudaSlice<f32>,
-    k: &CudaSlice<f32>,
-    v: &CudaSlice<f32>,
-    do_: &CudaSlice<f32>,
-    dq: &mut CudaSlice<f32>,
-    dk: &mut CudaSlice<f32>,
-    dv: &mut CudaSlice<f32>,
-    s: &mut CudaSlice<f32>,
-    dp: &mut CudaSlice<f32>,
+    dev: &Device,
+    q: &Buf,
+    k: &Buf,
+    v: &Buf,
+    do_: &Buf,
+    dq: &Buf,
+    dk: &Buf,
+    dv: &Buf,
+    s: &Buf,
+    dp: &Buf,
     b: usize,
     t: usize,
+    bf16: bool,
 ) -> Result<()> {
     let bh = b * N_HEADS;
     let scale = 1.0f32 / (HEAD_DIM as f32).sqrt();
     let nt = b * t;
-    k_zero(gpu, dq, nt * DIM);
-    k_zero(gpu, dk, nt * DIM);
-    k_zero(gpu, dv, nt * DIM);
+    k_zero(dev, &dq.slice(0..nt * DIM), nt * DIM)?;
+    k_zero(dev, &dk.slice(0..nt * DIM), nt * DIM)?;
+    k_zero(dev, &dv.slice(0..nt * DIM), nt * DIM)?;
     let mut i0 = 0usize;
     while i0 < t {
         let qs = ATTN_QS.min(t - i0);
@@ -1336,11 +1538,9 @@ fn attention_backward(
         let v_pref = v.slice(0..kv_len);
         let do_chunk = do_.slice(i0 * HEAD_DIM..i0 * HEAD_DIM + q_len);
 
-        // P = softmax(scale * Q K^T)
         {
-            let mut sv = s.slice_mut(0..sz);
-            gemm::bgemm_nt(
-                &gpu.blas,
+            let sv = s.slice(0..sz);
+            dev.bgemm_nt(
                 bh,
                 qs,
                 e,
@@ -1351,28 +1551,27 @@ fn attention_backward(
                 &k_pref,
                 t * HEAD_DIM,
                 0.0,
-                &mut sv,
+                &sv,
                 qs * e,
             )?;
-            crate::klaunch!(
-                gpu,
+            dev.launch(
                 "k_softmax_causal",
                 ((bh * qs) as u32, 1, 1),
                 (256, 1, 1),
-                &mut sv,
-                &(bh as i32),
-                &(qs as i32),
-                &(e as i32),
-                &(i0 as i32)
-            );
+                &[
+                    Arg::buf(&sv),
+                    shader_arg_i32(bh as i32),
+                    shader_arg_i32(qs as i32),
+                    shader_arg_i32(e as i32),
+                    shader_arg_i32(i0 as i32),
+                ],
+            )?;
         }
         let p = s.slice(0..sz);
 
-        // dP = dO V^T, then dS = softmax_bwd(dP, P) * scale
         {
-            let mut dpv = dp.slice_mut(0..sz);
-            gemm::bgemm_nt(
-                &gpu.blas,
+            let dpv = dp.slice(0..sz);
+            dev.bgemm_nt(
                 bh,
                 qs,
                 e,
@@ -1383,30 +1582,29 @@ fn attention_backward(
                 &v_pref,
                 t * HEAD_DIM,
                 0.0,
-                &mut dpv,
+                &dpv,
                 qs * e,
             )?;
-            crate::klaunch!(
-                gpu,
+            dev.launch(
                 "k_softmax_causal_bwd",
                 ((bh * qs) as u32, 1, 1),
                 (256, 1, 1),
-                &mut dpv,
-                &p,
-                &(bh as i32),
-                &(qs as i32),
-                &(e as i32),
-                &(i0 as i32),
-                &scale
-            );
+                &[
+                    Arg::buf(&dpv),
+                    Arg::buf(&p),
+                    shader_arg_i32(bh as i32),
+                    shader_arg_i32(qs as i32),
+                    shader_arg_i32(e as i32),
+                    shader_arg_i32(i0 as i32),
+                    Arg::F32(scale),
+                ],
+            )?;
         }
         let ds = dp.slice(0..sz);
 
-        // dQ_chunk = dS K_prefix
         {
-            let mut dqv = dq.slice_mut(i0 * HEAD_DIM..i0 * HEAD_DIM + q_len);
-            gemm::bgemm_nn(
-                &gpu.blas,
+            let dqv = dq.slice(i0 * HEAD_DIM..i0 * HEAD_DIM + q_len);
+            dev.bgemm_nn(
                 bh,
                 qs,
                 HEAD_DIM,
@@ -1417,15 +1615,13 @@ fn attention_backward(
                 &k_pref,
                 t * HEAD_DIM,
                 0.0,
-                &mut dqv,
+                &dqv,
                 t * HEAD_DIM,
             )?;
         }
-        // dK_prefix += dS^T Q_chunk
         {
-            let mut dkv = dk.slice_mut(0..kv_len);
-            gemm::bgemm_tn(
-                &gpu.blas,
+            let dkv = dk.slice(0..kv_len);
+            dev.bgemm_tn(
                 bh,
                 e,
                 HEAD_DIM,
@@ -1436,15 +1632,13 @@ fn attention_backward(
                 &q_chunk,
                 t * HEAD_DIM,
                 1.0,
-                &mut dkv,
+                &dkv,
                 t * HEAD_DIM,
             )?;
         }
-        // dV_prefix += P^T dO_chunk
         {
-            let mut dvv = dv.slice_mut(0..kv_len);
-            gemm::bgemm_tn(
-                &gpu.blas,
+            let dvv = dv.slice(0..kv_len);
+            dev.bgemm_tn(
                 bh,
                 e,
                 HEAD_DIM,
@@ -1455,27 +1649,37 @@ fn attention_backward(
                 &do_chunk,
                 t * HEAD_DIM,
                 1.0,
-                &mut dvv,
+                &dvv,
                 t * HEAD_DIM,
             )?;
         }
         i0 += ATTN_QS;
     }
+    // In [B,H,T,D] layout the strides above are head-major; the buffers are
+    // sized nt*DIM and store dq in that same head-major layout.
+    if bf16 {
+        k_round(dev, &dq.slice(0..nt * DIM), nt * DIM)?;
+        k_round(dev, &dk.slice(0..nt * DIM), nt * DIM)?;
+        k_round(dev, &dv.slice(0..nt * DIM), nt * DIM)?;
+    }
     Ok(())
 }
 
+/// Fused head: loss, dX and dWte with exact bf16 autocast rounding and vocab
+/// slicing to bound scratch memory.
 #[allow(clippy::too_many_arguments)]
 fn head_forward(
-    gpu: &Gpu,
-    w: &CudaSlice<f32>,
-    g: &mut CudaSlice<f32>,
+    dev: &Device,
+    w: &Buf,
+    g: &Buf,
     offs: &ModelOffsets,
     scratch: &mut Scratch,
     y_host: &[i32],
     b: usize,
     t: usize,
     ls: f32,
-    dxe: &mut CudaSlice<f32>,
+    dxe: &Buf,
+    bf16: bool,
 ) -> Result<()> {
     let Scratch {
         ln_b,
@@ -1484,12 +1688,13 @@ fn head_forward(
         dx_chunk,
         y_chunk,
         loss_val,
+        tmp_w,
         ..
     } = scratch;
-    let xe: &CudaSlice<f32> = &*ln_b;
-    k_zero(gpu, loss_val, 1);
-    let wte = offs.wte.view(w);
-    let mut gwte = g.slice_mut(0..VOCAB * DIM);
+    let xe = ln_b;
+    k_zero(dev, loss_val, 1)?;
+    let wte = offs.wte.slice(w);
+    let gwte = g.slice(0..VOCAB * DIM);
     let nc = t.div_ceil(LOSS_CHUNK);
     let max_rows = b * LOSS_CHUNK.min(t);
     let mut y_host_chunk = vec![0i32; max_rows];
@@ -1497,125 +1702,172 @@ fn head_forward(
     while t0 < t {
         let len = LOSS_CHUNK.min(t - t0);
         let rows = b * len;
-        // _fused_head_pass: each chunk's loss and grads are divided by its own
-        // row count n and by nc = ceil(T / loss_chunk).
         let scale = ls / ((rows * nc) as f32);
-        crate::klaunch!(
-            gpu,
+        dev.launch(
             "k_pack_rows",
             (rows as u32, 1, 1),
             (256, 1, 1),
-            &mut *x_chunk,
-            xe,
-            &(b as i32),
-            &(t as i32),
-            &(DIM as i32),
-            &(t0 as i32),
-            &(len as i32)
-        );
+            &[
+                Arg::buf(&x_chunk.slice(0..rows * DIM)),
+                Arg::buf(&xe.slice(0..b * t * DIM)),
+                shader_arg_i32(b as i32),
+                shader_arg_i32(t as i32),
+                shader_arg_i32(DIM as i32),
+                shader_arg_i32(t0 as i32),
+                shader_arg_i32(len as i32),
+            ],
+        )?;
+        if bf16 {
+            k_round(dev, &x_chunk.slice(0..rows * DIM), rows * DIM)?;
+        }
         for bi in 0..b {
             for i in 0..len {
                 y_host_chunk[bi * len + i] = y_host[bi * t + t0 + i];
             }
         }
         {
-            let mut yv = y_chunk.slice_mut(0..rows);
-            gpu.stream.memcpy_htod(&y_host_chunk[..rows], &mut yv)?;
+            let yv = y_chunk.slice(0..rows);
+            dev.memcpy_htod_i32(&y_host_chunk[..rows], &yv)?;
         }
-        {
-            let xv = x_chunk.slice(0..rows * DIM);
-            let mut logv = logits.slice_mut(0..rows * VOCAB);
-            gemm::gemm_nt(
-                &gpu.blas,
-                rows,
-                VOCAB,
-                DIM,
-                1.0,
-                &xv,
-                &wte,
-                0.0,
-                &mut logv,
-            )?;
-            {
-                let rows_i = rows as i32;
-                let v_i = VOCAB as i32;
-                crate::klaunch!(
-                    gpu,
-                    "k_ce_grad",
-                    (rows as u32, 1, 1),
-                    (256, 1, 1),
-                    &mut logv,
-                    &*y_chunk,
-                    &rows_i,
-                    &v_i,
-                    &scale,
-                    &mut *loss_val
-                );
-            }
-            {
-                let mut dxv = dx_chunk.slice_mut(0..rows * DIM);
-                gemm::gemm_nn(
-                    &gpu.blas,
-                    rows,
-                    DIM,
-                    VOCAB,
-                    1.0,
-                    &logv,
-                    &wte,
-                    0.0,
-                    &mut dxv,
+        let xv = x_chunk.slice(0..rows * DIM);
+        let logv_full = logits.slice(0..rows * VOCAB);
+        // logits = x @ wte^T, vocab-sliced with row stride VOCAB.
+        let mut v0 = 0usize;
+        while v0 < VOCAB {
+            let vlen = HEAD_VOCAB_CHUNK.min(VOCAB - v0);
+            let wr = tmp_w.slice(0..vlen * DIM);
+            if bf16 {
+                k_copy_round(
+                    dev,
+                    &wr,
+                    &wte.slice(v0 * DIM..(v0 + vlen) * DIM),
+                    vlen * DIM,
+                )?;
+            } else {
+                k_copy(
+                    dev,
+                    &wr,
+                    &wte.slice(v0 * DIM..(v0 + vlen) * DIM),
+                    vlen * DIM,
                 )?;
             }
-            gemm::gemm_tn(
-                &gpu.blas,
-                VOCAB,
-                DIM,
-                rows,
-                1.0,
-                &logv,
-                &xv,
-                1.0,
-                &mut gwte,
+            let c_slice = logits.slice(v0..(rows - 1) * VOCAB + v0 + vlen);
+            dev.gemm_ld(
+                false, true, rows, vlen, DIM, 1.0, &xv, DIM, &wr, DIM, 0.0, &c_slice, VOCAB,
             )?;
+            v0 += vlen;
         }
-        {
-            let dx_in = dx_chunk.slice(0..rows * DIM);
-            crate::klaunch!(
-                gpu,
-                "k_unpack_rows",
-                (rows as u32, 1, 1),
-                (256, 1, 1),
-                &mut *dxe,
-                &dx_in,
-                &(b as i32),
-                &(t as i32),
-                &(DIM as i32),
-                &(t0 as i32),
-                &(len as i32)
-            );
+        if bf16 {
+            // Round all logits once (elementwise, matches autocast's bf16
+            // F.linear output before the fp32 log_softmax).
+            k_round(dev, &logv_full, rows * VOCAB)?;
         }
+        dev.launch(
+            "k_ce_grad",
+            (rows as u32, 1, 1),
+            (256, 1, 1),
+            &[
+                Arg::buf(&logv_full),
+                Arg::buf(y_chunk),
+                shader_arg_i32(rows as i32),
+                shader_arg_i32(VOCAB as i32),
+                Arg::F32(scale),
+                Arg::buf(loss_val),
+            ],
+        )?;
+        if bf16 {
+            k_round(dev, &logv_full, rows * VOCAB)?;
+        }
+        // dX = grad @ wte (accumulate over vocab slices in fp32, round once).
+        let dxv = dx_chunk.slice(0..rows * DIM);
+        k_zero(dev, &dxv, rows * DIM)?;
+        let mut v0 = 0usize;
+        while v0 < VOCAB {
+            let vlen = HEAD_VOCAB_CHUNK.min(VOCAB - v0);
+            let wr = tmp_w.slice(0..vlen * DIM);
+            if bf16 {
+                k_copy_round(
+                    dev,
+                    &wr,
+                    &wte.slice(v0 * DIM..(v0 + vlen) * DIM),
+                    vlen * DIM,
+                )?;
+            } else {
+                k_copy(
+                    dev,
+                    &wr,
+                    &wte.slice(v0 * DIM..(v0 + vlen) * DIM),
+                    vlen * DIM,
+                )?;
+            }
+            let g_slice = logits.slice(v0..(rows - 1) * VOCAB + v0 + vlen);
+            dev.gemm_ld(
+                false, false, rows, DIM, vlen, 1.0, &g_slice, VOCAB, &wr, DIM, 1.0, &dxv, DIM,
+            )?;
+            v0 += vlen;
+        }
+        if bf16 {
+            k_round(dev, &dxv, rows * DIM)?;
+        }
+        // dWte slice = grad^T @ x, rounded to bf16 and added to fp32 grads.
+        let mut v0 = 0usize;
+        while v0 < VOCAB {
+            let vlen = HEAD_VOCAB_CHUNK.min(VOCAB - v0);
+            let g_slice = logits.slice(v0..(rows - 1) * VOCAB + v0 + vlen);
+            let dw = tmp_w.slice(0..vlen * DIM);
+            dev.gemm_ld(
+                true, false, vlen, DIM, rows, 1.0, &g_slice, VOCAB, &xv, DIM, 0.0, &dw, DIM,
+            )?;
+            if bf16 {
+                k_round(dev, &dw, vlen * DIM)?;
+            }
+            k_add_inplace(
+                dev,
+                &gwte.slice(v0 * DIM..(v0 + vlen) * DIM),
+                &dw,
+                vlen * DIM,
+            )?;
+            v0 += vlen;
+        }
+        dev.launch(
+            "k_unpack_rows",
+            (rows as u32, 1, 1),
+            (256, 1, 1),
+            &[
+                Arg::buf(&dxe.slice(0..b * t * DIM)),
+                Arg::buf(&dxv),
+                shader_arg_i32(b as i32),
+                shader_arg_i32(t as i32),
+                shader_arg_i32(DIM as i32),
+                shader_arg_i32(t0 as i32),
+                shader_arg_i32(len as i32),
+            ],
+        )?;
         t0 += LOSS_CHUNK;
     }
     Ok(())
 }
 
+/// Write `dx` into `dst` and (if `accum`) add to it, matching linear_bwd's
+/// contract. Convenience wrapper for the head of the backward pass.
 #[allow(clippy::too_many_arguments)]
 fn block_backward(
-    gpu: &Gpu,
-    w: &CudaSlice<f32>,
-    g: &mut CudaSlice<f32>,
+    dev: &Device,
+    w: &Buf,
+    g: &Buf,
     offs: &ModelOffsets,
     scratch: &mut Scratch,
     l: usize,
-    grad_in: &CudaSlice<f32>,
-    grad_out: &mut CudaSlice<f32>,
+    grad_in: &Buf,
+    grad_out: &Buf,
     b: usize,
     t: usize,
+    bf16: bool,
 ) -> Result<()> {
     let nt = b * t;
     let bo = &offs.blocks[l];
     // Recompute the block forward to repopulate all intermediates.
-    block_forward(gpu, w, offs, scratch, l, b, t)?;
+    block_forward(dev, w, offs, scratch, l, b, t, bf16)?;
 
     let Scratch {
         ckpt,
@@ -1647,289 +1899,280 @@ fn block_backward(
         t3,
         cos,
         sin,
+        tmp_g,
+        tmp_x,
+        tmp_w,
         ..
     } = scratch;
-    let h_in: &CudaSlice<f32> = &ckpt[l];
+    let h_in = ckpt[l].slice(0..nt * DIM);
 
     // ---- MLP backward ----
-    // dw3 = dm^T z ; dz = dm w3
-    {
-        let mut gw = bo.w3.view_mut(g);
-        gemm::gemm_tn(
-            &gpu.blas,
-            DIM,
-            MLP_HIDDEN,
-            nt,
-            1.0,
-            grad_in,
-            z,
-            1.0,
-            &mut gw,
-        )?;
-    }
-    gemm::gemm_nn(
-        &gpu.blas,
-        nt,
-        MLP_HIDDEN,
-        DIM,
-        1.0,
+    // dW3 and dZ from grad_in (rounded once in bf16 mode).
+    linear_bwd(
+        dev,
         grad_in,
-        &bo.w3.view(w),
-        0.0,
-        &mut *z,
-    )?;
-    op_swiglu_bwd(gpu, u1, u2, z, nt * MLP_HIDDEN);
-
-    // dw1 = du1^T ln_b ; db = du1 w1
-    {
-        let mut gw = bo.w1.view_mut(g);
-        gemm::gemm_tn(
-            &gpu.blas,
-            MLP_HIDDEN,
-            DIM,
-            nt,
-            1.0,
-            &*u1,
-            ln_b,
-            1.0,
-            &mut gw,
-        )?;
-    }
-    gemm::gemm_nn(
-        &gpu.blas,
         nt,
-        DIM,
+        &z.slice(0..nt * MLP_HIDDEN),
         MLP_HIDDEN,
-        1.0,
-        &*u1,
-        &bo.w1.view(w),
-        0.0,
-        &mut *t1,
+        &bo.w3.slice(w),
+        DIM,
+        &bo.w3.slice(g),
+        &z.slice(0..nt * MLP_HIDDEN),
+        false,
+        tmp_g,
+        tmp_x,
+        tmp_w,
+        bf16,
     )?;
-    {
-        let mut gw = bo.w2.view_mut(g);
-        gemm::gemm_tn(
-            &gpu.blas,
-            MLP_HIDDEN,
-            DIM,
-            nt,
-            1.0,
-            &*u2,
-            ln_b,
-            1.0,
-            &mut gw,
-        )?;
-    }
-    gemm::gemm_nn(
-        &gpu.blas,
-        nt,
-        DIM,
-        MLP_HIDDEN,
-        1.0,
-        &*u2,
-        &bo.w2.view(w),
-        1.0,
-        &mut *t1,
+    // NOTE: linear_bwd overwrote z with dZ (it is also the input x for dW3,
+    // which is read first inside linear_bwd). Because x is consumed before
+    // dx is written, the in-place z destination is safe.
+    op_swiglu_bwd(
+        dev,
+        &u1.slice(0..nt * MLP_HIDDEN),
+        &u2.slice(0..nt * MLP_HIDDEN),
+        &z.slice(0..nt * MLP_HIDDEN),
+        nt * MLP_HIDDEN,
+        bf16,
     )?;
 
-    // LN2 backward: dgamma/dbeta, dx2 = ln_bwd_dx(t1, x1)
-    op_ln_bwd_params(gpu, g, bo.ln2_w, bo.ln2_b, t1, x1, mean2, rstd2, nt);
-    op_ln_bwd_dx(gpu, t2, t1, x1, mean2, rstd2, &bo.ln2_w.view(w), nt, 0);
-    k_add_inplace(gpu, t2, grad_in, nt * DIM); // t2 = dx1 (total)
+    // w1 and w2 share the ln_b input; accumulate both dx into t1.
+    linear_bwd(
+        dev,
+        &u1.slice(0..nt * MLP_HIDDEN),
+        nt,
+        &ln_b.slice(0..nt * DIM),
+        DIM,
+        &bo.w1.slice(w),
+        MLP_HIDDEN,
+        &bo.w1.slice(g),
+        &t1.slice(0..nt * DIM),
+        false,
+        tmp_g,
+        tmp_x,
+        tmp_w,
+        bf16,
+    )?;
+    linear_bwd(
+        dev,
+        &u2.slice(0..nt * MLP_HIDDEN),
+        nt,
+        &ln_b.slice(0..nt * DIM),
+        DIM,
+        &bo.w2.slice(w),
+        MLP_HIDDEN,
+        &bo.w2.slice(g),
+        &t1.slice(0..nt * DIM),
+        true,
+        tmp_g,
+        tmp_x,
+        tmp_w,
+        bf16,
+    )?;
+
+    // LN2 backward: dgamma/dbeta, dx2 -> t2, then add residual grad_in.
+    op_ln_bwd_params(
+        dev,
+        g,
+        bo.ln2_w,
+        bo.ln2_b,
+        &t1.slice(0..nt * DIM),
+        &x1.slice(0..nt * DIM),
+        mean2,
+        rstd2,
+        nt,
+    )?;
+    op_ln_bwd_dx(
+        dev,
+        &t2.slice(0..nt * DIM),
+        &t1.slice(0..nt * DIM),
+        &x1.slice(0..nt * DIM),
+        mean2,
+        rstd2,
+        &bo.ln2_w.slice(w),
+        nt,
+        0,
+    )?;
+    k_add_inplace(dev, &t2.slice(0..nt * DIM), grad_in, nt * DIM)?;
 
     // ---- wo backward ----
-    // dwo = dx1^T o_flat ; do_flat = dx1 wo (into ln_b)
-    {
-        let mut gw = bo.wo.view_mut(g);
-        gemm::gemm_tn(
-            &gpu.blas,
-            DIM,
-            DIM,
-            nt,
-            1.0,
-            t2,
-            o_flat,
-            1.0,
-            &mut gw,
-        )?;
-    }
-    gemm::gemm_nn(
-        &gpu.blas,
+    linear_bwd(
+        dev,
+        &t2.slice(0..nt * DIM),
         nt,
+        &o_flat.slice(0..nt * DIM),
         DIM,
+        &bo.wo.slice(w),
         DIM,
-        1.0,
-        t2,
-        &bo.wo.view(w),
-        0.0,
-        ln_b,
+        &bo.wo.slice(g),
+        &ln_b.slice(0..nt * DIM),
+        false,
+        tmp_g,
+        tmp_x,
+        tmp_w,
+        bf16,
     )?;
-    // transpose do_flat (ln_b) -> o holding dO [B,H,T,Dh]
-    crate::klaunch!(
-        gpu,
+    // Attention backward: expects dO in [B,H,T,D] head-major layout.
+    dev.launch(
         "k_flat_to_oh",
         (nt as u32, 1, 1),
         (256, 1, 1),
-        &mut *o,
-        &*ln_b,
-        &(b as i32),
-        &(t as i32),
-        &(N_HEADS as i32),
-        &(HEAD_DIM as i32)
-    );
+        &[
+            Arg::buf(&o.slice(0..nt * DIM)),
+            Arg::buf(&ln_b.slice(0..nt * DIM)),
+            shader_arg_i32(b as i32),
+            shader_arg_i32(t as i32),
+            shader_arg_i32(N_HEADS as i32),
+            shader_arg_i32(HEAD_DIM as i32),
+        ],
+    )?;
 
-    // ---- Attention backward ----
     attention_backward(
-        gpu,
-        q_rot,
-        k_exp,
-        v_exp,
-        o,
-        dq_rot,
-        dk_exp,
-        dv_exp,
-        scores,
-        dp,
+        dev,
+        &q_rot.slice(0..nt * DIM),
+        &k_exp.slice(0..nt * DIM),
+        &v_exp.slice(0..nt * DIM),
+        &o.slice(0..nt * DIM),
+        &dq_rot.slice(0..nt * DIM),
+        &dk_exp.slice(0..nt * DIM),
+        &dv_exp.slice(0..nt * DIM),
+        &scores.slice(0..b * N_HEADS * ATTN_QS * t),
+        &dp.slice(0..b * N_HEADS * ATTN_QS * t),
         b,
         t,
+        bf16,
     )?;
 
-    // dq_flat = rope_bwd(dq_rot)
-    {
-        let grid = (nt * N_HEADS) as u32;
-        crate::klaunch!(
-            gpu,
-            "k_rope_bwd_flat",
-            (grid, 1, 1),
-            (128, 1, 1),
-            &mut *dq_flat,
-            &*dq_rot,
-            &*cos,
-            &*sin,
-            &(b as i32),
-            &(t as i32),
-            &(N_HEADS as i32),
-            &(HEAD_DIM as i32)
-        );
-    }
-    // dk_flat = reduce_rope_bwd(dk_exp), dv_flat = reduce(dv_exp)
-    {
-        let grid = (nt * N_KV_HEADS) as u32;
-        crate::klaunch!(
-            gpu,
-            "k_k_reduce_rope_bwd_flat",
-            (grid, 1, 1),
-            (128, 1, 1),
-            &mut *dk_flat,
-            &*dk_exp,
-            &*cos,
-            &*sin,
-            &(b as i32),
-            &(t as i32),
-            &(N_KV_HEADS as i32),
-            &(N_HEADS as i32),
-            &(HEAD_DIM as i32),
-            &(N_REP as i32)
-        );
-        crate::klaunch!(
-            gpu,
-            "k_v_reduce_flat",
-            (grid, 1, 1),
-            (128, 1, 1),
-            &mut *dv_flat,
-            &*dv_exp,
-            &(b as i32),
-            &(t as i32),
-            &(N_KV_HEADS as i32),
-            &(N_HEADS as i32),
-            &(HEAD_DIM as i32),
-            &(N_REP as i32)
-        );
-    }
-
-    // ---- q/k/v projection backward ----
-    // dwq = dq_flat^T ln_a ; da = dq_flat wq into t3
-    {
-        let mut gw = bo.wq.view_mut(g);
-        gemm::gemm_tn(
-            &gpu.blas,
-            DIM,
-            DIM,
-            nt,
-            1.0,
-            &*dq_flat,
-            ln_a,
-            1.0,
-            &mut gw,
-        )?;
-    }
-    gemm::gemm_nn(
-        &gpu.blas,
-        nt,
-        DIM,
-        DIM,
-        1.0,
-        &*dq_flat,
-        &bo.wq.view(w),
-        0.0,
-        &mut *t3,
+    // rope backward (dq) and GQA reductions (dk, dv) -> flat projection grads.
+    dev.launch(
+        "k_rope_bwd_flat",
+        ((nt * N_HEADS) as u32, 1, 1),
+        (128, 1, 1),
+        &[
+            Arg::buf(&dq_flat.slice(0..nt * DIM)),
+            Arg::buf(&dq_rot.slice(0..nt * DIM)),
+            Arg::buf(cos),
+            Arg::buf(sin),
+            shader_arg_i32(b as i32),
+            shader_arg_i32(t as i32),
+            shader_arg_i32(N_HEADS as i32),
+            shader_arg_i32(HEAD_DIM as i32),
+        ],
     )?;
-    // dwk = dk_flat^T ln_a ; da += dk_flat wk
-    {
-        let mut gw = bo.wk.view_mut(g);
-        gemm::gemm_tn(
-            &gpu.blas,
-            KV_DIM,
-            DIM,
-            nt,
-            1.0,
-            &*dk_flat,
-            ln_a,
-            1.0,
-            &mut gw,
-        )?;
-    }
-    gemm::gemm_nn(
-        &gpu.blas,
+    dev.launch(
+        "k_k_reduce_rope_bwd_flat",
+        ((nt * N_KV_HEADS) as u32, 1, 1),
+        (128, 1, 1),
+        &[
+            Arg::buf(&dk_flat.slice(0..nt * KV_DIM)),
+            Arg::buf(&dk_exp.slice(0..nt * DIM)),
+            Arg::buf(cos),
+            Arg::buf(sin),
+            shader_arg_i32(b as i32),
+            shader_arg_i32(t as i32),
+            shader_arg_i32(N_KV_HEADS as i32),
+            shader_arg_i32(N_HEADS as i32),
+            shader_arg_i32(HEAD_DIM as i32),
+            shader_arg_i32(N_REP as i32),
+        ],
+    )?;
+    dev.launch(
+        "k_v_reduce_flat",
+        ((nt * N_KV_HEADS) as u32, 1, 1),
+        (128, 1, 1),
+        &[
+            Arg::buf(&dv_flat.slice(0..nt * KV_DIM)),
+            Arg::buf(&dv_exp.slice(0..nt * DIM)),
+            shader_arg_i32(b as i32),
+            shader_arg_i32(t as i32),
+            shader_arg_i32(N_KV_HEADS as i32),
+            shader_arg_i32(N_HEADS as i32),
+            shader_arg_i32(HEAD_DIM as i32),
+            shader_arg_i32(N_REP as i32),
+        ],
+    )?;
+
+    // q/k/v projection backward; accumulate d(ln1) into t3.
+    k_zero(dev, &t3.slice(0..nt * DIM), nt * DIM)?;
+    linear_bwd(
+        dev,
+        &dq_flat.slice(0..nt * DIM),
         nt,
+        &ln_a.slice(0..nt * DIM),
         DIM,
+        &bo.wq.slice(w),
+        DIM,
+        &bo.wq.slice(g),
+        &t3.slice(0..nt * DIM),
+        true,
+        tmp_g,
+        tmp_x,
+        tmp_w,
+        bf16,
+    )?;
+    linear_bwd(
+        dev,
+        &dk_flat.slice(0..nt * KV_DIM),
+        nt,
+        &ln_a.slice(0..nt * DIM),
+        DIM,
+        &bo.wk.slice(w),
         KV_DIM,
-        1.0,
-        &*dk_flat,
-        &bo.wk.view(w),
-        1.0,
-        &mut *t3,
+        &bo.wk.slice(g),
+        &t3.slice(0..nt * DIM),
+        true,
+        tmp_g,
+        tmp_x,
+        tmp_w,
+        bf16,
     )?;
-    // dwv = dv_flat^T ln_a ; da += dv_flat wv
-    {
-        let mut gw = bo.wv.view_mut(g);
-        gemm::gemm_tn(
-            &gpu.blas,
-            KV_DIM,
-            DIM,
-            nt,
-            1.0,
-            &*dv_flat,
-            ln_a,
-            1.0,
-            &mut gw,
-        )?;
-    }
-    gemm::gemm_nn(
-        &gpu.blas,
+    linear_bwd(
+        dev,
+        &dv_flat.slice(0..nt * KV_DIM),
         nt,
+        &ln_a.slice(0..nt * DIM),
         DIM,
+        &bo.wv.slice(w),
         KV_DIM,
-        1.0,
-        &*dv_flat,
-        &bo.wv.view(w),
-        1.0,
-        &mut *t3,
+        &bo.wv.slice(g),
+        &t3.slice(0..nt * DIM),
+        true,
+        tmp_g,
+        tmp_x,
+        tmp_w,
+        bf16,
     )?;
 
-    // LN1 backward params and dx
-    op_ln_bwd_params(gpu, g, bo.ln1_w, bo.ln1_b, t3, h_in, mean1, rstd1, nt);
-    k_copy(gpu, grad_out, t2, nt * DIM);
-    op_ln_bwd_dx(gpu, grad_out, t3, h_in, mean1, rstd1, &bo.ln1_w.view(w), nt, 1);
+    // LN1 backward params and dx: grad_out = grad x1 + ln1 backward.
+    op_ln_bwd_params(
+        dev,
+        g,
+        bo.ln1_w,
+        bo.ln1_b,
+        &t3.slice(0..nt * DIM),
+        &h_in,
+        mean1,
+        rstd1,
+        nt,
+    )?;
+    k_copy(
+        dev,
+        &grad_out.slice(0..nt * DIM),
+        &t2.slice(0..nt * DIM),
+        nt * DIM,
+    )?;
+    op_ln_bwd_dx(
+        dev,
+        &grad_out.slice(0..nt * DIM),
+        &t3.slice(0..nt * DIM),
+        &h_in,
+        mean1,
+        rstd1,
+        &bo.ln1_w.slice(w),
+        nt,
+        1,
+    )?;
+    // tmp_g / tmp_w are reused scratch; silence unused warnings.
+    let _ = (tmp_g, tmp_w);
     Ok(())
 }
