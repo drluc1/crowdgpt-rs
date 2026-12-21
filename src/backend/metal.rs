@@ -11,7 +11,7 @@ use metal::foreign_types::ForeignType;
 use metal::objc::class;
 use metal::objc::rc::autoreleasepool;
 use metal::*;
-use objc::msg_send;
+use objc::{msg_send, sel, sel_impl};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -209,7 +209,7 @@ impl MetalBackend {
                 cb.commit();
                 let raw = cb as *const CommandBufferRef as *mut metal::objc::runtime::Object;
                 let _: *mut metal::objc::runtime::Object = msg_send![raw, retain];
-                let owned = unsafe { CommandBuffer::from_ptr(raw) };
+                let owned = unsafe { CommandBuffer::from_ptr(raw.cast()) };
                 self.enqueue(owned);
             }
             Ok(())
@@ -400,8 +400,8 @@ impl Backend for MetalBackend {
             enc.end_encoding();
             cb.commit();
             let raw = cb as *const CommandBufferRef as *mut metal::objc::runtime::Object;
-            let _: *mut metal::objc::runtime::Object = msg_send![raw, retain];
-            let owned = unsafe { CommandBuffer::from_ptr(raw) };
+            let _: *mut metal::objc::runtime::Object = unsafe { msg_send![raw, retain] };
+            let owned = unsafe { CommandBuffer::from_ptr(raw.cast()) };
             self.enqueue(owned);
             Ok(())
         })
