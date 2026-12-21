@@ -563,9 +563,10 @@ impl Engine {
         }
     }
 
-    pub fn zero_grads(&mut self) {
-        let _ = k_zero(&self.gpu, &self.params.g, self.params.offs.total);
+    pub fn zero_grads(&mut self) -> Result<()> {
+        k_zero(&self.gpu, &self.params.g, self.params.offs.total)?;
         self.engram_grads.clear();
+        Ok(())
     }
 
     pub fn micro_step(&mut self, x: &[i32], y: &[i32], ls: f32) -> Result<f32> {

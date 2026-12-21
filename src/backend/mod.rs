@@ -123,73 +123,6 @@ impl Arg {
     }
 }
 
-/// Anything that can be passed to the `launch!` macro.
-#[allow(dead_code)]
-pub trait IntoArg {
-    fn into_arg(self) -> Arg;
-}
-
-impl IntoArg for Arg {
-    fn into_arg(self) -> Arg {
-        self
-    }
-}
-impl IntoArg for &Buf {
-    fn into_arg(self) -> Arg {
-        Arg::Ptr(self.ptr())
-    }
-}
-impl IntoArg for &mut Buf {
-    fn into_arg(self) -> Arg {
-        Arg::Ptr(self.ptr())
-    }
-}
-impl IntoArg for Buf {
-    fn into_arg(self) -> Arg {
-        Arg::Ptr(self.ptr())
-    }
-}
-impl IntoArg for &i32 {
-    fn into_arg(self) -> Arg {
-        Arg::I32(*self)
-    }
-}
-impl IntoArg for &u32 {
-    fn into_arg(self) -> Arg {
-        Arg::U32(*self)
-    }
-}
-impl IntoArg for &i64 {
-    fn into_arg(self) -> Arg {
-        Arg::I64(*self)
-    }
-}
-impl IntoArg for &f32 {
-    fn into_arg(self) -> Arg {
-        Arg::F32(*self)
-    }
-}
-impl IntoArg for i32 {
-    fn into_arg(self) -> Arg {
-        Arg::I32(self)
-    }
-}
-impl IntoArg for u32 {
-    fn into_arg(self) -> Arg {
-        Arg::U32(self)
-    }
-}
-impl IntoArg for i64 {
-    fn into_arg(self) -> Arg {
-        Arg::I64(self)
-    }
-}
-impl IntoArg for f32 {
-    fn into_arg(self) -> Arg {
-        Arg::F32(self)
-    }
-}
-
 /// Backing storage shared by a buffer and all its views.
 pub(crate) struct Alloc {
     /// Backend-specific token base (CUDA/ROCm device pointer, Metal buffer token).
@@ -863,15 +796,4 @@ impl Device {
             batch, true, false, m, n, k, alpha, a, stride_a, b, stride_b, beta, c, stride_c,
         )
     }
-}
-
-/// Launch a kernel by name. Arguments are converted via [`IntoArg`].
-#[macro_export]
-macro_rules! klaunch {
-    ($dev:expr, $name:expr, $grid:expr, $block:expr $(, $arg:expr)* $(,)?) => {{
-        use $crate::backend::IntoArg;
-        let args = [$(($arg).into_arg()),*];
-        $dev.launch($name, $grid, $block, &args)
-            .unwrap_or_else(|e| panic!("kernel {} launch failed: {e}", $name));
-    }};
 }

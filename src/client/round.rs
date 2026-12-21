@@ -777,7 +777,7 @@ fn run_round_with_heartbeat(
     }
     let cal_max = CAL_MIN_MICRO.max(accum.min(CAL_MAX_MICRO_HARD));
     if !meta.cohort_mode {
-        engine.zero_grads();
+        engine.zero_grads()?;
         let mut cal_count = 0usize;
         while micro_step < cal_max && cs.elapsed().as_secs_f64() < CAL_TIME_BUDGET {
             if hb.should_stop() {
@@ -861,7 +861,7 @@ fn run_round_with_heartbeat(
                 break;
             }
         }
-        engine.zero_grads();
+        engine.zero_grads()?;
         accum_count = 0;
         als = 0.0f64;
         for mi in 0..accum {
