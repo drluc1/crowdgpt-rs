@@ -530,6 +530,26 @@ pub(crate) fn prompt_line(prompt: &str) -> Option<String> {
     Some(line)
 }
 
+/// Read a line from the terminal without echoing it (for passwords). Echo is
+/// restored before returning, even when the read fails.
+pub(crate) fn prompt_password(prompt: &str) -> Option<String> {
+    use std::os::fd::AsRawFd;
+    let fd = std::io::stdin().as_raw_fd();
+    let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+    let have_tty = unsafe { libc::tcgetattr(fd, &mut saved) } == 0;
+    if have_tty {
+        let mut quiet = saved;
+        quiet.c_lflag &= !libc::ECHO;
+        quiet.c_lflag |= libc::ECHONL;
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &quiet) };
+    }
+    let line = prompt_line(prompt);
+    if have_tty {
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
+    }
+    line
+}
+
 fn register_error_message(code: &str) -> &'static str {
     match code {
         "network" => "cannot reach the coordinator",
@@ -576,11 +596,11 @@ fn run_register(cfg: &ClientConfig, http: &HttpClient) -> i32 {
             );
             return 2;
         }
-        let Some(p) = prompt_line("Password: ") else {
+        let Some(p) = prompt_password("Password: ") else {
             log_warn("Registration cancelled.");
             return 130;
         };
-        let Some(c) = prompt_line("Confirm password: ") else {
+        let Some(c) = prompt_password("Confirm password: ") else {
             log_warn("Registration cancelled.");
             return 130;
         };
@@ -642,7 +662,7 @@ fn run_login(cfg: &ClientConfig, http: &HttpClient) -> i32 {
                 );
                 return 2;
             }
-            match prompt_line("Password: ") {
+            match prompt_password("Password: ") {
                 Some(p) => p,
                 None => {
                     log_warn("Login cancelled.");
