@@ -356,6 +356,9 @@ pub struct Engine {
     pub engram_v: Vec<Vec<f32>>,
     pub engram_t: u64,
     pub w_host: Vec<f32>,
+    /// Host copy of the dense gradients, reused every optimizer step so the
+    /// multi-GB buffer is not allocated and page-faulted in each window.
+    pub g_host: Vec<f32>,
     pub m_host: Option<Vec<f32>>,
     pub v_host: Option<Vec<f32>>,
     pub opt_t: u64,
@@ -522,6 +525,7 @@ impl Engine {
             engram_v: Vec::new(),
             engram_t: 0,
             w_host,
+            g_host: Vec::new(),
             m_host: None,
             v_host: None,
             opt_t: 0,
@@ -841,7 +845,10 @@ impl Engine {
             if coef < 1.0 {
                 k_scale(&dev, &self.params.g, total, coef)?;
             }
-            let g_host = dev.clone_dtoh(&self.params.g)?;
+            if self.g_host.len() != total {
+                self.g_host = vec![0f32; total];
+            }
+            dev.copy_dtoh(&self.params.g, &mut self.g_host)?;
             let t = self.opt_t + 1;
             if self.m_host.is_none() {
                 self.m_host = Some(vec![0f32; total]);
@@ -865,7 +872,15 @@ impl Engine {
                 } else {
                     None
                 };
-                dense_adamw_step(w_host, &g_host, m_host, v_host, &self.params.offs, t, lr);
+                dense_adamw_step(
+                    w_host,
+                    &self.g_host,
+                    m_host,
+                    v_host,
+                    &self.params.offs,
+                    t,
+                    lr,
+                );
                 if let Some(m0) = m0 {
                     wte_project_step(&mut w_host[..wte_len], &m0, emb_beta);
                 }
@@ -993,6 +1008,12 @@ fn dense_adamw_step(
     }
 }
 
+/// (row, slot, gradient then step, first moment, second moment)
+type EngramWork = (usize, usize, Vec<f32>, Vec<f32>, Vec<f32>);
+
+/// Sparse Adam over the engram rows that received gradients. Slots for new
+/// rows are assigned in order first; the per-row updates are independent, so
+/// they run in parallel with the same per-element arithmetic as a serial loop.
 fn engram_step(
     table: &mut [f32],
     grads: &mut HashMap<u32, Vec<f32>>,
@@ -1007,30 +1028,60 @@ fn engram_step(
     let lr = lr_in / bc1;
     let omb1 = 1.0 - ENG_BETA1;
     let omb2 = 1.0 - ENG_BETA2;
-    for (row_u, gvec) in grads.drain() {
-        let r = row_u as usize;
-        let slot = slot_of_row[r];
-        let slot = if slot < 0 {
-            let s = m_rows.len() as i32;
-            slot_of_row[r] = s;
-            m_rows.push(vec![0f32; DIM]);
-            v_rows.push(vec![0f32; DIM]);
-            s
-        } else {
-            slot
-        } as usize;
-        let m = &mut m_rows[slot];
-        let v = &mut v_rows[slot];
-        let p = &mut table[r * DIM..(r + 1) * DIM];
+
+    // Each work item owns its row's gradient and Adam moments while the
+    // update runs; the moments go back to their slots afterwards.
+    let mut work: Vec<EngramWork> = grads
+        .drain()
+        .map(|(row_u, g)| {
+            let r = row_u as usize;
+            let slot = if slot_of_row[r] < 0 {
+                let s = m_rows.len();
+                slot_of_row[r] = s as i32;
+                m_rows.push(vec![0f32; DIM]);
+                v_rows.push(vec![0f32; DIM]);
+                s
+            } else {
+                slot_of_row[r] as usize
+            };
+            let m = std::mem::take(&mut m_rows[slot]);
+            let v = std::mem::take(&mut v_rows[slot]);
+            (r, slot, g, m, v)
+        })
+        .collect();
+
+    // Update the moments and turn each gradient vector into the row's step.
+    work.par_iter_mut().for_each(|(_, _, g, m, v)| {
         for d in 0..DIM {
-            let gv = gvec[d];
+            let gv = g[d];
             let mv = ENG_BETA1 * m[d] + omb1 * gv;
             let vv = ENG_BETA2 * v[d] + omb2 * gv * gv;
             m[d] = mv;
             v[d] = vv;
             let denom = (vv / bc2).sqrt() + ENG_EPS;
-            p[d] -= (mv / denom) * lr;
+            g[d] = (mv / denom) * lr;
         }
+    });
+
+    // Apply the steps to the table rows in parallel (each row appears once).
+    let mut item_of_row = vec![u32::MAX; table.len() / DIM];
+    for (i, (r, ..)) in work.iter().enumerate() {
+        item_of_row[*r] = i as u32;
+    }
+    table
+        .par_chunks_mut(DIM)
+        .zip(item_of_row.par_iter())
+        .filter(|(_, i)| **i != u32::MAX)
+        .for_each(|(p, &i)| {
+            let step = &work[i as usize].2;
+            for d in 0..DIM {
+                p[d] -= step[d];
+            }
+        });
+
+    for (_, slot, _, m, v) in work {
+        m_rows[slot] = m;
+        v_rows[slot] = v;
     }
 }
 
@@ -2176,4 +2227,100 @@ fn block_backward(
     // tmp_g / tmp_w are reused scratch; silence unused warnings.
     let _ = (tmp_g, tmp_w);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The serial engram Adam this crate used before the parallel version.
+    fn engram_step_serial(
+        table: &mut [f32],
+        grads: &mut HashMap<u32, Vec<f32>>,
+        slot_of_row: &mut [i32],
+        m_rows: &mut Vec<Vec<f32>>,
+        v_rows: &mut Vec<Vec<f32>>,
+        t: u64,
+        lr_in: f32,
+    ) {
+        let bc1 = 1.0 - ENG_BETA1.powf(t as f32);
+        let bc2 = 1.0 - ENG_BETA2.powf(t as f32);
+        let lr = lr_in / bc1;
+        let omb1 = 1.0 - ENG_BETA1;
+        let omb2 = 1.0 - ENG_BETA2;
+        for (row_u, gvec) in grads.drain() {
+            let r = row_u as usize;
+            let slot = if slot_of_row[r] < 0 {
+                let s = m_rows.len() as i32;
+                slot_of_row[r] = s;
+                m_rows.push(vec![0f32; DIM]);
+                v_rows.push(vec![0f32; DIM]);
+                s
+            } else {
+                slot_of_row[r]
+            } as usize;
+            let m = &mut m_rows[slot];
+            let v = &mut v_rows[slot];
+            let p = &mut table[r * DIM..(r + 1) * DIM];
+            for d in 0..DIM {
+                let gv = gvec[d];
+                let mv = ENG_BETA1 * m[d] + omb1 * gv;
+                let vv = ENG_BETA2 * v[d] + omb2 * gv * gv;
+                m[d] = mv;
+                v[d] = vv;
+                let denom = (vv / bc2).sqrt() + ENG_EPS;
+                p[d] -= (mv / denom) * lr;
+            }
+        }
+    }
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn f(&mut self) -> f32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        }
+        fn row(&mut self, n: usize) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 33) % n as u64) as u32
+        }
+    }
+
+    #[test]
+    fn parallel_engram_step_is_bit_identical_to_serial() {
+        let rows = 512;
+        let mut rng = Lcg(7);
+        let table0: Vec<f32> = (0..rows * DIM).map(|_| rng.f() * 0.02).collect();
+        let (mut ta, mut tb) = (table0.clone(), table0);
+        let (mut sa, mut sb) = (vec![-1i32; rows], vec![-1i32; rows]);
+        let (mut ma, mut va, mut mb, mut vb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for t in 1..=3u64 {
+            let mut g = HashMap::new();
+            for _ in 0..200 {
+                let r = rng.row(rows);
+                let v: Vec<f32> = (0..DIM).map(|_| rng.f() * 1e-3).collect();
+                g.insert(r, v);
+            }
+            let mut g2 = g.clone();
+            engram_step_serial(&mut ta, &mut g, &mut sa, &mut ma, &mut va, t, 1e-3);
+            engram_step(&mut tb, &mut g2, &mut sb, &mut mb, &mut vb, t, 1e-3);
+            assert!(g.is_empty() && g2.is_empty());
+            let bits = |x: &[f32]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&ta), bits(&tb), "table differs at step {t}");
+            // Slot numbering may follow a different drain order; compare moments by row.
+            for r in 0..rows {
+                assert_eq!(sa[r] < 0, sb[r] < 0);
+                if sa[r] >= 0 {
+                    assert_eq!(bits(&ma[sa[r] as usize]), bits(&mb[sb[r] as usize]));
+                    assert_eq!(bits(&va[sa[r] as usize]), bits(&vb[sb[r] as usize]));
+                }
+            }
+        }
+    }
 }

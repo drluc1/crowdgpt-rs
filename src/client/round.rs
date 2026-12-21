@@ -3,6 +3,7 @@
 //! upload it, with the heartbeat refusal conversion.
 
 use anyhow::{Result, anyhow, bail};
+use rayon::prelude::*;
 use serde_json::{Map, Value, json};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -596,22 +597,24 @@ fn encode_engram_delta(
             let max_frac = parse_sparse_env_float("CROWDGPT_ENGRAM_DELTA_MAX_FRAC", 0.10);
             let mass_frac = parse_sparse_env_float("CROWDGPT_ENGRAM_DELTA_MASS", 0.995);
             let mut masses = vec![0.0f64; nrows];
-            let chunk_rows = 1024usize;
+            let chunk_rows = 8192usize;
             let mut base_buf = vec![0f32; chunk_rows * dim];
             let mut r0 = 0usize;
             while r0 < nrows {
                 let cnt = chunk_rows.min(nrows - r0);
                 eb.read_f32(r0 * dim, &mut base_buf[..cnt * dim])?;
-                for r in 0..cnt {
-                    let row = r0 + r;
-                    let trow = &engine.engram_table[row * dim..(row + 1) * dim];
-                    let brow = &base_buf[r * dim..(r + 1) * dim];
-                    let mut m = 0.0f64;
-                    for d in 0..dim {
-                        m += (trow[d] - brow[d]).abs() as f64;
-                    }
-                    masses[row] = m;
-                }
+                let trows = &engine.engram_table[r0 * dim..(r0 + cnt) * dim];
+                masses[r0..r0 + cnt]
+                    .par_iter_mut()
+                    .zip(trows.par_chunks(dim))
+                    .zip(base_buf[..cnt * dim].par_chunks(dim))
+                    .for_each(|((m, trow), brow)| {
+                        let mut acc = 0.0f64;
+                        for d in 0..dim {
+                            acc += (trow[d] - brow[d]).abs() as f64;
+                        }
+                        *m = acc;
+                    });
                 r0 += cnt;
             }
             let (selected, covered, omitted) = select_rows_by_mass(&masses, max_frac, mass_frac);
@@ -1216,8 +1219,8 @@ fn run_round_with_heartbeat(
             "   {skipped} optimizer step(s) skipped for non-finite gradients"
         ));
     }
-    let weights_finite = engine.w_host.iter().all(|v| v.is_finite())
-        && (!engine.use_engram || engine.engram_table.iter().all(|v| v.is_finite()));
+    let weights_finite = engine.w_host.par_iter().all(|v| v.is_finite())
+        && (!engine.use_engram || engine.engram_table.par_iter().all(|v| v.is_finite()));
     if !weights_finite {
         log_warn(
             "The trained weights contain NaN/Inf; discarding this task without uploading (the coordinator bans the whole subnet for 24 h on a non-finite delta).",
