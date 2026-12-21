@@ -1,0 +1,1161 @@
+//! One volunteer round: wait for the coordinator, fetch metadata/weights, stream
+//! the dataset, train a task (cohort cross-check or solo), encode the delta and
+//! upload it, with the heartbeat refusal conversion.
+
+use anyhow::{anyhow, bail, Result};
+use serde_json::{json, Map, Value};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::client::hf::fetch_weights_from_hf;
+use crate::client::net::{
+    fetch_task, fetch_task_metadata, wait_for_round, Heartbeat,
+};
+use crate::client::upload::upload_delta_file;
+use crate::client::{
+    err_cohort_abort, err_coordinator, hash_seed, log_info, log_warn, record_throughput,
+    round_to, Client, ClientError, ServerCodec, CAL_MAX_MICRO_HARD, CAL_MIN_MICRO,
+    CAL_TIME_BUDGET, DATASET_REPO_ID, DEFAULT_CLIENT_LR, EXPECTED_ENGRAM_BYTES,
+    EXPECTED_MODEL_BYTES, EXPECTED_WEIGHT_BYTES, MAX_TARGET_LR, MAX_TARGET_WARMUP_STEPS,
+    NONFINITE_STEP_LIMIT, THROUGHPUT_MIN_TRAIN_S, UPLOAD_BUFFER_MIN,
+};
+use crate::data::StreamingShardDataset;
+use crate::delta::{
+    build_spk1_block, build_spk2_block, engram_q4_encode_rows, f32_to_bf16, round_ties_even,
+    select_rows_by_mass, write_dense_delta_file, write_delta_file, write_ngd1, SparseConfig,
+};
+use crate::engine::Engine;
+use crate::params::{FlatSafetensors, EXPECTED_ENGRAM_NUMEL, EXPECTED_MODEL_NUMEL, DIM};
+
+struct TaskMeta {
+    tid: String,
+    gs: Option<Value>,
+    sl: usize,
+    cohort_mode: bool,
+    cc_seed: Option<i64>,
+    cc_steps: Option<u64>,
+    cc_bs: Option<usize>,
+    cc_accum: Option<usize>,
+    cc_autocast: Option<String>,
+    cc_optim: String,
+    lr: f64,
+    lr_from_server: bool,
+    warmup: u64,
+    created_at: Option<f64>,
+}
+
+fn value_string_lower(v: Option<&Value>) -> Option<String> {
+    v.and_then(|x| x.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+fn value_as_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn value_as_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .or_else(|| n.as_f64().filter(|f| f.is_finite() && f.fract() == 0.0).map(|f| f as i64)),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn parse_target_lr(md: &Value) -> (f64, bool) {
+    let cc = md.get("crossCheck").and_then(|v| v.as_object());
+    let raw = match cc.and_then(|o| o.get("targetLr")) {
+        Some(v) => v,
+        None => return (DEFAULT_CLIENT_LR, false),
+    };
+    if raw.is_boolean() {
+        log_warn(&format!(
+            "[COHORT] ignoring invalid targetLr={raw} — using {}",
+            DEFAULT_CLIENT_LR
+        ));
+        return (DEFAULT_CLIENT_LR, false);
+    }
+    match value_as_f64(raw) {
+        Some(val) if val.is_finite() && val > 0.0 && val <= MAX_TARGET_LR => (val, true),
+        Some(_) => {
+            log_warn(&format!(
+                "[COHORT] ignoring out-of-range targetLr={raw} — using {}",
+                DEFAULT_CLIENT_LR
+            ));
+            (DEFAULT_CLIENT_LR, false)
+        }
+        None => {
+            log_warn(&format!(
+                "[COHORT] ignoring invalid targetLr={raw} — using {}",
+                DEFAULT_CLIENT_LR
+            ));
+            (DEFAULT_CLIENT_LR, false)
+        }
+    }
+}
+
+fn parse_target_warmup(md: &Value) -> (u64, bool) {
+    let cc = md.get("crossCheck").and_then(|v| v.as_object());
+    let raw = match cc.and_then(|o| o.get("targetWarmupSteps")) {
+        Some(v) => v,
+        None => return (0, false),
+    };
+    if raw.is_boolean() {
+        log_warn(&format!(
+            "[COHORT] ignoring invalid targetWarmupSteps={raw} — using 0"
+        ));
+        return (0, false);
+    }
+    let val = match raw {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(i)
+            } else if let Some(u) = n.as_u64() {
+                i64::try_from(u).ok()
+            } else if let Some(f) = n.as_f64() {
+                if f.is_finite() && f.fract() == 0.0 {
+                    Some(f as i64)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    match val {
+        Some(v) if (0..=MAX_TARGET_WARMUP_STEPS).contains(&v) => (v as u64, true),
+        Some(_) => {
+            log_warn(&format!(
+                "[COHORT] ignoring out-of-range targetWarmupSteps={raw} — using 0"
+            ));
+            (0, false)
+        }
+        None => {
+            log_warn(&format!(
+                "[COHORT] ignoring invalid targetWarmupSteps={raw} — using 0"
+            ));
+            (0, false)
+        }
+    }
+}
+
+fn parse_task_meta(client: &mut Client, md: &Value) -> TaskMeta {
+    let cross = md.get("crossCheck").and_then(|v| v.as_object());
+    let srv_codec = value_string_lower(cross.and_then(|o| o.get("targetDeltaCodec")));
+    let srv_engram = value_string_lower(cross.and_then(|o| o.get("targetEngramCodec")));
+    let srv_frac = cross
+        .and_then(|o| o.get("targetSparseFrac"))
+        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())));
+    let old = client.server_codec.clone();
+    if old.codec != srv_codec || old.frac != srv_frac || old.engram_codec != srv_engram {
+        client.server_codec = ServerCodec {
+            codec: srv_codec.clone(),
+            frac: srv_frac,
+            engram_codec: srv_engram.clone(),
+        };
+        if srv_codec.is_some() || srv_engram.is_some() {
+            let mut msg = format!(
+                "[CODEC] server asks for {}",
+                srv_codec.as_deref().unwrap_or("default")
+            );
+            if let Some(f) = srv_frac {
+                msg.push_str(&format!(" at {:.1}%", f * 100.0));
+            }
+            if let Some(e) = &srv_engram {
+                msg.push_str(&format!(", engram {e}"));
+            }
+            log_info(&msg);
+        }
+    }
+    let mut cohort_mode = cross
+        .and_then(|o| o.get("enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut cc_seed = if cohort_mode {
+        cross.and_then(|o| o.get("targetSeed")).and_then(value_as_i64)
+    } else {
+        None
+    };
+    let mut cc_steps = if cohort_mode {
+        cross
+            .and_then(|o| o.get("targetLocalSteps"))
+            .and_then(value_as_i64)
+            .filter(|v| *v >= 0)
+            .map(|v| v as u64)
+    } else {
+        None
+    };
+    let mut cc_bs = if cohort_mode {
+        cross
+            .and_then(|o| o.get("targetBatchSize"))
+            .and_then(value_as_i64)
+            .filter(|v| *v > 0)
+            .map(|v| v as usize)
+    } else {
+        None
+    };
+    let mut cc_accum = if cohort_mode {
+        cross
+            .and_then(|o| o.get("targetAccumSteps"))
+            .and_then(value_as_i64)
+            .filter(|v| *v > 0)
+            .map(|v| v as usize)
+    } else {
+        None
+    };
+    let mut cc_autocast = if cohort_mode {
+        cross
+            .and_then(|o| o.get("targetAutocast"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let cc_optim = if cohort_mode {
+        cross
+            .and_then(|o| o.get("targetOptimizer"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "any".into())
+    } else {
+        "any".into()
+    };
+    if cohort_mode
+        && (cc_seed.is_none()
+            || cc_steps.is_none()
+            || cc_bs.is_none()
+            || cc_accum.is_none()
+            || cc_autocast.is_none())
+    {
+        log_warn("⚠️ Cross-check metadata incomplete; disabling cohort mode for this round");
+        cohort_mode = false;
+        cc_seed = None;
+        cc_steps = None;
+        cc_bs = None;
+        cc_accum = None;
+        cc_autocast = None;
+    }
+    let (lr, lr_from_server) = parse_target_lr(md);
+    let (warmup, _) = parse_target_warmup(md);
+    if cohort_mode {
+        log_info(&format!(
+            "[COHORT] ENABLED: seed={} steps={} bs_target={} accum={} autocast={} optim={} lr={} warmup={}",
+            cc_seed.map(|v| v.to_string()).unwrap_or_default(),
+            cc_steps.map(|v| v.to_string()).unwrap_or_default(),
+            cc_bs.map(|v| v.to_string()).unwrap_or_default(),
+            cc_accum.map(|v| v.to_string()).unwrap_or_default(),
+            cc_autocast.clone().unwrap_or_default(),
+            cc_optim,
+            lr,
+            warmup
+        ));
+    } else {
+        log_info("[COHORT] disabled (server will use Krum for this shard)");
+    }
+    let created_at = md.get("createdAt").and_then(|v| match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    });
+    TaskMeta {
+        tid: md
+            .get("taskId")
+            .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))
+            .unwrap_or_default(),
+        gs: md.get("globalStep").cloned(),
+        sl: 2048,
+        cohort_mode,
+        cc_seed,
+        cc_steps,
+        cc_bs,
+        cc_accum,
+        cc_autocast,
+        cc_optim,
+        lr,
+        lr_from_server,
+        warmup,
+        created_at,
+    }
+}
+
+fn cohort_optimizer(target: &str) -> Result<Option<String>> {
+    match target {
+        "adamw_fp32" | "adamw32" => Ok(Some("adamw32".into())),
+        "adamw8bit" | "adamw8" => Err(err_cohort_abort(
+            "This task requires AdamW8bit. The selected CUDA backend cannot run it.",
+        )),
+        "" | "any" => Ok(None),
+        other => {
+            log_warn(&format!(
+                "[COHORT] unknown targetOptimizer={other} — using native"
+            ));
+            Ok(None)
+        }
+    }
+}
+
+fn parse_emb_shared_at_ms() -> Option<f64> {
+    let raw = std::env::var("CROWDGPT_EMB_SHARED_AT")
+        .unwrap_or_else(|_| "2026-12-05T18:00:00Z".into());
+    let s = raw.trim();
+    // Minimal ISO-8601 UTC parser: YYYY-MM-DDTHH:MM:SSZ
+    let b = s.as_bytes();
+    if b.len() < 20 {
+        return None;
+    }
+    let num = |a: usize, z: usize| -> Option<i64> { s.get(a..z)?.parse::<i64>().ok() };
+    let y = num(0, 4)?;
+    let mo = num(5, 7)?;
+    let d = num(8, 10)?;
+    let hh = num(11, 13)?;
+    let mm = num(14, 16)?;
+    let ss = num(17, 19)?;
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    // days from civil (Howard Hinnant).
+    let y2 = if mo <= 2 { y - 1 } else { y };
+    let era = if y2 >= 0 { y2 } else { y2 - 399 } / 400;
+    let yoe = y2 - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = days * 86400 + hh * 3600 + mm * 60 + ss;
+    Some(secs as f64 * 1000.0)
+}
+
+fn emb_shared_beta(created_ms: Option<f64>) -> f32 {
+    let shared = match std::env::var("CROWDGPT_EMB_SHARED") {
+        Ok(v) => v
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|x| x.is_finite())
+            .map(|x| x.clamp(0.0, 1.0))
+            .unwrap_or(0.1),
+        Err(_) => 0.1,
+    };
+    if shared >= 1.0 {
+        return 1.0;
+    }
+    let t0 = match parse_emb_shared_at_ms() {
+        Some(t) => t,
+        None => return 1.0,
+    };
+    match created_ms {
+        Some(c) if c >= t0 => shared as f32,
+        _ => 1.0,
+    }
+}
+
+fn env_float_positive(name: &str, default: f64) -> f64 {
+    match std::env::var(name) {
+        Ok(v) if !v.trim().is_empty() => v
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|x| x.is_finite() && *x > 0.0)
+            .unwrap_or(default),
+        _ => default,
+    }
+}
+
+fn effective_codec(client: &Client) -> String {
+    if let Ok(v) = std::env::var("CROWDGPT_DELTA_CODEC") {
+        if !v.is_empty() {
+            return v.trim().to_ascii_lowercase();
+        }
+    }
+    match client.server_codec.codec.as_deref() {
+        Some(c) if matches!(c, "off" | "sparse" | "ngd1") => c.to_string(),
+        _ => "off".to_string(),
+    }
+}
+
+fn effective_engram_codec(client: &Client) -> String {
+    if let Ok(v) = std::env::var("CROWDGPT_ENGRAM_CODEC") {
+        let l = v.trim().to_ascii_lowercase();
+        if l == "bf16" || l == "q4" {
+            return l;
+        }
+    }
+    match client.server_codec.engram_codec.as_deref() {
+        Some(c) if c == "bf16" || c == "q4" => c.to_string(),
+        _ => "bf16".to_string(),
+    }
+}
+
+fn parse_sparse_env_float(name: &str, default: f64) -> f64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(default)
+}
+
+fn sparse_fraction(client: &Client) -> f64 {
+    let local_env = std::env::var("CROWDGPT_DELTA_CODEC")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let frac = if !local_env {
+        if let Some(f) = client.server_codec.frac {
+            if f.is_finite() && f > 0.0 && f <= 1.0 {
+                (round_to(f, 6)).clamp(1e-9, 1.0)
+            } else {
+                0.02
+            }
+        } else {
+            parse_sparse_env_float("CROWDGPT_SPARSE_FRAC", 0.02)
+        }
+    } else {
+        parse_sparse_env_float("CROWDGPT_SPARSE_FRAC", 0.02)
+    };
+    if frac > 0.0 && frac <= 1.0 { frac } else { 0.02 }
+}
+
+fn sparse_min_entries() -> usize {
+    std::env::var("CROWDGPT_SPARSE_MIN_ENTRIES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v >= 1)
+        .unwrap_or(1)
+}
+
+const _: () = {
+    // Keep the weight-byte constants referenced for validation below.
+    let _ = EXPECTED_WEIGHT_BYTES;
+    let _ = EXPECTED_ENGRAM_BYTES;
+    let _ = EXPECTED_MODEL_BYTES;
+};
+
+fn now_unix_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+pub fn run_single_round(client: &mut Client, token: Option<&str>) -> Result<()> {
+    let rs = wait_for_round(client, token)?.ok_or_else(|| anyhow!("no round status"))?;
+    let cr = rs.get("current_round").cloned().unwrap_or(json!(0));
+    let headers = client.base_headers(token);
+    let hb = Heartbeat::start(client.http.clone(), &client.cfg.server, &headers, cr);
+    let res = run_round_with_heartbeat(client, token, &rs, &hb);
+    let rejected = hb.close();
+    match res {
+        Ok(()) => {
+            if let Some(r) = rejected {
+                Err(err_coordinator(403, r))
+            } else {
+                Ok(())
+            }
+        }
+        Err(e) => {
+            let is_reject = matches!(
+                e.downcast_ref::<ClientError>(),
+                Some(ClientError::CoordinatorRejected { .. })
+            );
+            if is_reject {
+                return Err(e);
+            }
+            if let Some(r) = rejected {
+                Err(err_coordinator(
+                    403,
+                    format!("{r} (the round had also failed: {e})"),
+                ))
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+fn run_round_with_heartbeat(
+    client: &mut Client,
+    token: Option<&str>,
+    rs: &Value,
+    hb: &Heartbeat,
+) -> Result<()> {
+    log_info("Fetching task metadata...");
+    let mut md = match fetch_task_metadata(client, token, Some(hb))? {
+        Some(v) => v,
+        None => return Ok(()),
+    };
+    let mut meta = parse_task_meta(client, &md);
+    if meta.tid.is_empty() {
+        return Ok(());
+    }
+    hb.set_tid(Some(meta.tid.clone()));
+    let mut optim_mode = cohort_optimizer(&meta.cc_optim)?;
+    let mut model_base: Option<FlatSafetensors> = None;
+    let mut engram_base: Option<FlatSafetensors> = None;
+    let engram_active = client.engram_active;
+
+    if client.cfg.use_hf_weights {
+        let src = md
+            .get("weights")
+            .and_then(|w| w.get("source"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if src == "huggingface" {
+            log_info("Checking weights on Hugging Face...");
+            match fetch_weights_from_hf(client, &md, Some(hb)) {
+                Ok((m, e)) => {
+                    model_base = Some(m);
+                    engram_base = e;
+                }
+                Err(e) => {
+                    if hb.should_stop() {
+                        return Ok(());
+                    }
+                    log_warn(&format!("Hugging Face weight download failed: {e}"));
+                    log_warn("Falling back to coordinator weight stream...");
+                }
+            }
+        }
+    }
+    if model_base.is_none() || (engram_active && engram_base.is_none()) {
+        log_info("Downloading weights from coordinator...");
+        let fetched = fetch_task(client, token, Some(hb))?;
+        let Some((md2, wb)) = fetched else {
+            return Ok(());
+        };
+        md = md2;
+        meta = parse_task_meta(client, &md);
+        hb.set_tid(Some(meta.tid.clone()));
+        if meta.tid.is_empty() {
+            log_warn("Coordinator task metadata missing taskId.");
+            return Ok(());
+        }
+        optim_mode = cohort_optimizer(&meta.cc_optim)?;
+        let needed = EXPECTED_MODEL_BYTES + if engram_active { EXPECTED_ENGRAM_BYTES } else { 0 };
+        if wb.len() < needed {
+            bail!(
+                "Incomplete coordinator payload: got {}, expected {needed}",
+                wb.len()
+            );
+        }
+        let mut wb = wb;
+        let eng = if engram_active {
+            let mut rest = wb.split_off(EXPECTED_MODEL_BYTES);
+            rest.truncate(EXPECTED_ENGRAM_BYTES);
+            Some(FlatSafetensors::from_bf16_le_bytes(rest, EXPECTED_ENGRAM_NUMEL)?)
+        } else {
+            None
+        };
+        wb.truncate(EXPECTED_MODEL_BYTES);
+        let mb = FlatSafetensors::from_bf16_le_bytes(wb, EXPECTED_MODEL_NUMEL)?;
+        model_base = Some(mb);
+        engram_base = eng;
+    }
+    let model_base = model_base.unwrap();
+
+    if meta.cohort_mode {
+        match meta.cc_autocast.as_deref() {
+            Some("bf16") => {
+                log_info("[COHORT] cannot reach bf16 on CUDA — aborting round");
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+
+    let sl = meta.sl;
+    let beta = emb_shared_beta(meta.created_at);
+    let dc = md.get("datasetConfig").cloned().unwrap_or_else(|| json!({}));
+    let sc = md.get("shardConfig").cloned().unwrap_or_else(|| json!({}));
+    let repo_id = dc
+        .get("repoId")
+        .and_then(|v| v.as_str())
+        .unwrap_or(DATASET_REPO_ID);
+    let ci = dc.get("chunkIdx").and_then(|v| v.as_u64()).unwrap_or(0);
+    let ss = dc
+        .get("subChunkSize")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(10 * 1024 * 1024) as usize;
+    let tps = dc
+        .get("tokensPerSample")
+        .and_then(|v| v.as_u64())
+        .unwrap_or((sl + 1) as u64) as usize;
+    let mut slot = sc.get("slot").and_then(|v| v.as_i64()).unwrap_or(0);
+    if meta.cohort_mode {
+        slot = meta.cc_seed.unwrap_or(0);
+    }
+    let mut ds = StreamingShardDataset::new(
+        repo_id,
+        ci,
+        ss,
+        tps,
+        slot as u32,
+        token.map(str::to_string),
+        meta.cohort_mode,
+        meta.cc_steps.unwrap_or(0),
+        meta.cc_bs.unwrap_or(0) as u64,
+    )?;
+    if meta.cohort_mode {
+        log_info(&format!(
+            "[COHORT] chunk {}: reading bytes {}-{} of {} ({} windows for {} steps x bs {}, none repeated until all are read; same slice and order for all members)",
+            ds.ci,
+            ds.off,
+            (ds.off + ds.sub_size as u64).min(ds.chunk_size).saturating_sub(1),
+            ds.chunk_size,
+            ds.n,
+            meta.cc_steps.unwrap_or(0),
+            meta.cc_bs.unwrap_or(0)
+        ));
+    }
+
+    let bs_est = client.recommend_batch_size(sl, optim_mode.as_deref());
+    client.bs_declared = bs_est;
+    client.bs_downscales = 0;
+    let bs = if meta.cohort_mode {
+        meta.cc_bs.unwrap_or(bs_est)
+    } else {
+        bs_est
+    };
+    if meta.cohort_mode && bs > bs_est {
+        log_info(&format!(
+            "[COHORT] target bs={} exceeds local estimate (bs={bs_est}); using target bs",
+            bs
+        ));
+    }
+
+    log_info("Preparing model...");
+    let base_lr = if meta.cohort_mode && meta.lr_from_server {
+        meta.lr
+    } else {
+        env_float_positive("CROWDGPT_CLIENT_LR", meta.lr)
+    };
+    let gpu = client.gpu.clone();
+    let engram_arg = if engram_active {
+        engram_base.as_ref()
+    } else {
+        None
+    };
+    let mut engine = match Engine::from_flat(
+        gpu,
+        &model_base,
+        engram_arg,
+        bs,
+        sl,
+        meta.cc_seed.unwrap_or(1).max(1) as u64,
+    ) {
+        Ok(e) => e,
+        Err(e) => {
+            if meta.cohort_mode {
+                return Err(err_cohort_abort(format!(
+                    "Insufficient memory to build the model at cohort batch size {bs}: {e}"
+                )));
+            }
+            bail!("Insufficient memory to build the model at batch size {bs}: {e}");
+        }
+    };
+    engine.configure(base_lr as f32, meta.warmup, beta);
+    let mbt = bs * sl;
+    let accum = if meta.cohort_mode && meta.cc_accum.is_some() {
+        meta.cc_accum.unwrap().max(1)
+    } else {
+        (round_ties_even(131072.0 / mbt as f64) as usize).max(1)
+    };
+    let ls = 1.0f32 / accum as f32;
+    let cohort_steps = meta.cc_steps.unwrap_or(0) as usize;
+    log_info(&format!(
+        "Backend: CUDA | autocast: false | bs={bs} | accum={accum} | lr={base_lr} | warmup={} | dtype=fp32 | engram={} | optim=adamw32",
+        meta.warmup,
+        if engram_active { "on" } else { "off" }
+    ));
+
+    // ---- Calibration (solo) / training ----
+    let cs = Instant::now();
+    let mut micro_step = 0usize;
+    let mut tt = 0u64;
+    let mut accum_count;
+    let mut als;
+    let mut round_loss_sum = 0.0f64;
+    let mut round_loss_sq_sum = 0.0f64;
+    let mut round_loss_count = 0usize;
+    let mut last_step_loss: Option<f64> = None;
+    let mut applied = 0usize;
+    let mut skipped = 0usize;
+    let mut last_stats = Instant::now() - Duration::from_secs(10);
+    let hw_headers = client.hardware_headers();
+    let server = client.cfg.server.clone();
+
+    let step_window_end = |engine: &mut Engine,
+                               accum_count: usize,
+                               accum_target: usize,
+                               applied: &mut usize,
+                               skipped: &mut usize,
+                               micro_step: usize|
+     -> Result<bool> {
+        let (_t, _norm, finite) = engine.window_end_scaled(accum_count, accum_target)?;
+        if finite {
+            *applied += 1;
+            Ok(true)
+        } else {
+            *skipped += 1;
+            log_warn(&format!(
+                "⚠️ Non-finite gradients at micro-step {micro_step}: optimizer step skipped ({}/{})",
+                *skipped, NONFINITE_STEP_LIMIT
+            ));
+            Ok(*skipped < NONFINITE_STEP_LIMIT)
+        }
+    };
+
+    if meta.cohort_mode {
+        log_info("[COHORT] training");
+    } else {
+        log_info("[CAL] calibrating");
+    }
+    let cal_max = CAL_MIN_MICRO.max(accum.min(CAL_MAX_MICRO_HARD));
+    if !meta.cohort_mode {
+        engine.zero_grads();
+        let mut cal_count = 0usize;
+        while micro_step < cal_max && cs.elapsed().as_secs_f64() < CAL_TIME_BUDGET {
+            if hb.should_stop() {
+                return Ok(());
+            }
+            if ds.needs_new_subchunk(bs) {
+                ds.advance(Some(&server), "bf16", &hw_headers)?;
+            }
+            let seed = hash_seed("cal") + micro_step as u64;
+            let (x, y) = ds.get_batch(bs, Some(seed), Some(micro_step))?;
+            let raw = engine.micro_step(&x, &y, ls)?;
+            let lval = raw as f64;
+            micro_step += 1;
+            cal_count += 1;
+            tt += x.len() as u64;
+            if lval.is_finite() {
+                last_step_loss = Some(lval);
+                round_loss_sum += lval;
+                round_loss_sq_sum += lval * lval;
+                round_loss_count += 1;
+            }
+            if last_stats.elapsed().as_secs_f64() >= 5.0 {
+                last_stats = Instant::now();
+                log_info(&format!(
+                    "[CAL] step {micro_step} loss {:.4} tps {:.0}",
+                    lval,
+                    tt as f64 / cs.elapsed().as_secs_f64().max(0.001)
+                ));
+            }
+        }
+        if hb.should_stop() {
+            return Ok(());
+        }
+        if cal_count > 0 {
+            if !step_window_end(
+                &mut engine,
+                cal_count,
+                accum,
+                &mut applied,
+                &mut skipped,
+                micro_step,
+            )? {
+                log_warn(&format!(
+                    "Training produced non-finite gradients {skipped} times; abandoning this task without uploading (a NaN/Inf delta gets the whole subnet banned for 24 h)."
+                ));
+                return Ok(());
+            }
+        }
+    }
+
+    // Deadline for solo rounds (cohort rounds run exactly targetLocalSteps).
+    let deadline: Option<Instant> = if meta.cohort_mode {
+        log_info("[train] cohort training");
+        None
+    } else {
+        let max_h = rs
+            .get("max_round_hours")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(2.0);
+        let el_h = rs
+            .get("round_elapsed_hours")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let rh = (max_h - el_h).max(0.1);
+        let eta = cs.elapsed().as_secs_f64();
+        let remaining = (rh * 3600.0 - eta - UPLOAD_BUFFER_MIN * 60.0).max(60.0);
+        log_info("[train] training");
+        Some(Instant::now() + Duration::from_secs_f64(remaining))
+    };
+
+    loop {
+        if hb.should_stop() {
+            break;
+        }
+        if meta.cohort_mode {
+            if micro_step >= cohort_steps {
+                break;
+            }
+        } else if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                break;
+            }
+        }
+        engine.zero_grads();
+        accum_count = 0;
+        als = 0.0f64;
+        for mi in 0..accum {
+            if hb.should_stop() {
+                break;
+            }
+            if meta.cohort_mode {
+                if micro_step >= cohort_steps {
+                    break;
+                }
+            } else if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    break;
+                }
+            }
+            if ds.needs_new_subchunk(bs) {
+                ds.advance(Some(&server), "bf16", &hw_headers)?;
+            }
+            let seed = if meta.cohort_mode {
+                None
+            } else {
+                Some(hash_seed("t") + micro_step as u64 * 1000 + mi as u64)
+            };
+            let (x, y) = ds.get_batch(bs, seed, Some(micro_step))?;
+            let raw = engine.micro_step(&x, &y, ls)?;
+            let lval = raw as f64;
+            tt += x.len() as u64;
+            accum_count += 1;
+            micro_step += 1;
+            if lval.is_finite() {
+                als += lval;
+                round_loss_sum += lval;
+                round_loss_sq_sum += lval * lval;
+                round_loss_count += 1;
+                last_step_loss = Some(lval);
+            }
+            if last_stats.elapsed().as_secs_f64() >= 5.0 {
+                last_stats = Instant::now();
+                log_info(&format!(
+                    "[train] step {micro_step} loss {:.4} tps {:.0}",
+                    als / accum_count.max(1) as f64,
+                    tt as f64 / cs.elapsed().as_secs_f64().max(0.001)
+                ));
+            }
+        }
+        if hb.should_stop() || accum_count == 0 {
+            break;
+        }
+        if !step_window_end(
+            &mut engine,
+            accum_count,
+            accum,
+            &mut applied,
+            &mut skipped,
+            micro_step,
+        )? {
+            log_warn(&format!(
+                "Training produced non-finite gradients {skipped} times; abandoning this task without uploading (a NaN/Inf delta gets the whole subnet banned for 24 h)."
+            ));
+            return Ok(());
+        }
+    }
+
+    let train_s = cs.elapsed().as_secs_f64();
+    if tt > 0 && train_s >= THROUGHPUT_MIN_TRAIN_S {
+        let key = client.throughput_key();
+        if let Some(tps) = record_throughput(&client.state_dir, &key, "fp32", tt, train_s) {
+            let reported = client.reported_tokens_per_sec().unwrap_or(tps);
+            log_info(&format!(
+                "[THROUGHPUT] {:.0} tok/s this task (fp32); reporting {:.0} tok/s to the coordinator",
+                tt as f64 / train_s,
+                reported
+            ));
+        }
+    }
+    if hb.should_stop() {
+        log_info("Round ended before local training finished. Partial progress was not submitted.");
+        return Ok(());
+    }
+    hb.set_tid(None);
+    if meta.cohort_mode && micro_step != cohort_steps {
+        log_info(&format!(
+            "[COHORT] only completed {micro_step}/{cohort_steps} steps; aborting upload"
+        ));
+        return Ok(());
+    }
+    let (fl, fl_std) = if round_loss_count > 0 {
+        let mean = round_loss_sum / round_loss_count as f64;
+        let var = (round_loss_sq_sum / round_loss_count as f64 - mean * mean).max(0.0);
+        (mean, var.sqrt())
+    } else {
+        (last_step_loss.unwrap_or(10.0), 0.0)
+    };
+    log_info(&format!(
+        "Done: {micro_step} micro-steps, loss {fl:.4} ± {fl_std:.4} (mean of {round_loss_count}, last {})",
+        last_step_loss
+            .map(|v| format!("{v:.4}"))
+            .unwrap_or_else(|| "n/a".into())
+    ));
+    if skipped > 0 {
+        log_info(&format!(
+            "   {skipped} optimizer step(s) skipped for non-finite gradients"
+        ));
+    }
+    let weights_finite = engine.w_host.iter().all(|v| v.is_finite())
+        && (!engine.use_engram || engine.engram_table.iter().all(|v| v.is_finite()));
+    if !weights_finite {
+        log_warn("The trained weights contain NaN/Inf; discarding this task without uploading (the coordinator bans the whole subnet for 24 h on a non-finite delta).");
+        return Ok(());
+    }
+
+    // ---- Engram sparse delta ----
+    let engram_codec = effective_engram_codec(client);
+    let mut engram_idx: Vec<u32> = Vec::new();
+    let mut engram_vals: Vec<u8> = Vec::new();
+    if engram_active {
+        if let Some(eb) = engram_base.as_ref() {
+            let dim = DIM;
+            let nrows = EXPECTED_ENGRAM_NUMEL / dim;
+            let max_frac = parse_sparse_env_float("CROWDGPT_ENGRAM_DELTA_MAX_FRAC", 0.10);
+            let mass_frac = parse_sparse_env_float("CROWDGPT_ENGRAM_DELTA_MASS", 0.995);
+            let mut masses = vec![0.0f64; nrows];
+            let chunk_rows = 1024usize;
+            let mut base_buf = vec![0f32; chunk_rows * dim];
+            let mut r0 = 0usize;
+            while r0 < nrows {
+                let cnt = chunk_rows.min(nrows - r0);
+                eb.read_f32(r0 * dim, &mut base_buf[..cnt * dim])?;
+                for r in 0..cnt {
+                    let row = r0 + r;
+                    let trow = &engine.engram_table[row * dim..(row + 1) * dim];
+                    let brow = &base_buf[r * dim..(r + 1) * dim];
+                    let mut m = 0.0f64;
+                    for d in 0..dim {
+                        m += (trow[d] - brow[d]).abs() as f64;
+                    }
+                    masses[row] = m;
+                }
+                r0 += cnt;
+            }
+            let (selected, covered, omitted) = select_rows_by_mass(&masses, max_frac, mass_frac);
+            if !selected.is_empty() {
+                let n = selected.len();
+                let row_bytes = if engram_codec == "q4" {
+                    crate::delta::engram_q4_row_bytes(dim)
+                } else {
+                    dim * 2
+                };
+                log_info(&format!(
+                    "[ENGRAM] {n} rows ({:.2}% of table, {:.1} MB {engram_codec}) cover {:.2}% of update mass{}",
+                    n as f64 / nrows as f64 * 100.0,
+                    n as f64 * row_bytes as f64 / 1024.0 / 1024.0,
+                    covered * 100.0,
+                    if omitted > 1e-4 {
+                        format!(" [cap {:.0}% cut {:.2}%]", max_frac * 100.0, omitted * 100.0)
+                    } else {
+                        String::new()
+                    }
+                ));
+                let mut rows_f32 = vec![0f32; n * dim];
+                let mut b = vec![0f32; dim];
+                for (k, &row) in selected.iter().enumerate() {
+                    eb.read_f32(row * dim, &mut b)?;
+                    let trow = &engine.engram_table[row * dim..(row + 1) * dim];
+                    for d in 0..dim {
+                        rows_f32[k * dim + d] = trow[d] - b[d];
+                    }
+                    engram_idx.push(row as u32);
+                }
+                if engram_codec == "q4" {
+                    engram_vals = engram_q4_encode_rows(&rows_f32, n, dim)?;
+                } else {
+                    engram_vals = Vec::with_capacity(n * dim * 2);
+                    for &v in &rows_f32 {
+                        engram_vals.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+                    }
+                }
+                log_info(&format!(
+                    "[ENGRAM] uploading {} sparse row updates ({engram_codec})",
+                    engram_idx.len()
+                ));
+            }
+        }
+    }
+    let has_engram = !engram_idx.is_empty();
+    let engram_sparse_count = engram_idx.len();
+
+    // ---- Base delta codec ----
+    let codec_want = effective_codec(client);
+    let codec: &str;
+    let mut block: Vec<u8> = Vec::new();
+    let mut base_meta = Map::new();
+    let mut sparse_stats = None;
+    let mut sparse_frac_used = 0.0f64;
+    if codec_want == "sparse" {
+        codec = "sparse";
+        sparse_frac_used = sparse_fraction(client);
+        let cfg = SparseConfig::new(sparse_frac_used, sparse_min_entries(), true)
+            .unwrap_or_else(|_| SparseConfig::default());
+        if client.sparse_container == "sk1" {
+            let (b, st) = build_spk1_block(
+                &engine.w_host,
+                &model_base,
+                &engine.params.offs,
+                &cfg,
+            )?;
+            block = b;
+            sparse_stats = Some(st);
+        } else {
+            let (b, st) = build_spk2_block(&engine.w_host, &model_base, &cfg)?;
+            block = b;
+            sparse_stats = Some(st);
+        }
+        let st = sparse_stats.as_ref().unwrap();
+        base_meta.insert("baseCodec".into(), json!("sparse"));
+        base_meta.insert("baseBytes".into(), json!(block.len()));
+        base_meta.insert("baseCount".into(), json!(st.emitted));
+    } else if codec_want == "ngd1" && !has_engram {
+        codec = "ngd1";
+    } else {
+        codec = "off";
+    }
+
+    // ---- Submit metadata ----
+    let diloco_inner: i64 = std::env::var("CROWDGPT_DILOCO_INNER")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    let mut obj = Map::new();
+    obj.insert("taskId".into(), json!(meta.tid));
+    obj.insert("loss".into(), json!(fl));
+    obj.insert("localSteps".into(), json!(micro_step));
+    obj.insert("tokensProcessed".into(), json!(tt));
+    obj.insert("loraRank".into(), json!(0));
+    obj.insert("isDelta".into(), json!(true));
+    obj.insert("weightFormat".into(), json!("bf16"));
+    obj.insert("hasEngram".into(), json!(has_engram));
+    obj.insert("engramSparseCount".into(), json!(engram_sparse_count));
+    obj.insert("engramCodec".into(), json!(engram_codec));
+    obj.insert("deltaCodec".into(), json!(codec));
+    for (k, v) in base_meta {
+        obj.insert(k, v);
+    }
+    obj.insert("paradigm".into(), json!("backprop"));
+    obj.insert(
+        "deltaSchema".into(),
+        json!(if beta < 1.0 { "embproj1" } else { "plain" }),
+    );
+    obj.insert("dilocoInner".into(), json!(diloco_inner));
+    obj.insert("optimizerSteps".into(), json!(applied));
+    obj.insert("accum".into(), json!(accum));
+    obj.insert("crossCheckUsed".into(), json!(meta.cohort_mode));
+    obj.insert(
+        "actualSeed".into(),
+        if meta.cohort_mode {
+            json!(meta.cc_seed)
+        } else {
+            Value::Null
+        },
+    );
+    obj.insert("actualSteps".into(), json!(micro_step));
+    obj.insert("actualBatchSize".into(), json!(bs));
+    obj.insert("declaredBatchSize".into(), json!(client.bs_declared));
+    obj.insert("oomDownscales".into(), json!(client.bs_downscales));
+    obj.insert(
+        "lastLoss".into(),
+        last_step_loss.map(Value::from).unwrap_or(Value::Null),
+    );
+    obj.insert("lossStd".into(), json!(fl_std));
+    obj.insert("lossSamples".into(), json!(round_loss_count));
+    let _ = meta.gs;
+    let meta_val = Value::Object(obj);
+    let pl = serde_json::to_string(&meta_val)?;
+    let mut header_bytes = Vec::with_capacity(4 + pl.len());
+    header_bytes.extend_from_slice(&(pl.len() as u32).to_le_bytes());
+    header_bytes.extend_from_slice(pl.as_bytes());
+
+    // ---- Write delta file ----
+    let tmp_path = client
+        .state_dir
+        .join(format!("delta-{}-{}.gz", std::process::id(), now_unix_nanos()));
+    let write_res: Result<u64> = (|| {
+        match codec {
+            "sparse" => write_delta_file(
+                &tmp_path,
+                &header_bytes,
+                &block,
+                &engram_idx,
+                &engram_vals,
+                6,
+            ),
+            "ngd1" => {
+                use std::io::Write;
+                let mut f = std::fs::File::create(&tmp_path)?;
+                f.write_all(&header_bytes)?;
+                write_ngd1(&mut f, &engine.w_host, &model_base)?;
+                f.flush()?;
+                Ok(std::fs::metadata(&tmp_path)?.len())
+            }
+            _ => write_dense_delta_file(
+                &tmp_path,
+                &header_bytes,
+                &engine.w_host,
+                &model_base,
+                &engram_idx,
+                &engram_vals,
+                6,
+            ),
+        }
+    })();
+    let delta_size = match write_res {
+        Ok(sz) => sz,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
+    match codec {
+        "sparse" => {
+            if let Some(st) = sparse_stats.as_ref() {
+                let m = if st.mass > 0.0 {
+                    st.mass_sent / st.mass
+                } else {
+                    0.0
+                };
+                log_info(&format!(
+                    "[CODEC] {} {:.1}%: {}/{} entries ({:.1}% of |delta|), {:.1} MB, 2-bit error {:.1}% of sent values",
+                    client.sparse_container,
+                    sparse_frac_used * 100.0,
+                    st.emitted,
+                    st.coords,
+                    m * 100.0,
+                    delta_size as f64 / 1024.0 / 1024.0,
+                    st.quant_error() * 100.0
+                ));
+            }
+        }
+        "ngd1" => log_info(&format!(
+            "[CODEC] ngd1 payload {:.1} MB",
+            delta_size as f64 / 1024.0 / 1024.0
+        )),
+        _ => {}
+    }
+
+    // Hand the delta to the uploader only if no refusal arrived before commit.
+    if !hb.commit() {
+        log_warn("Coordinator refused this client; delta discarded, no upload.");
+        let _ = std::fs::remove_file(&tmp_path);
+        return Ok(());
+    }
+    upload_delta_file(client, token, &tmp_path, delta_size, &meta_val);
+    Ok(())
+}
