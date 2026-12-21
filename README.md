@@ -106,6 +106,33 @@ override with `--state-dir` or `CROWDGPT_STATE_DIR`). Other options:
 Exit codes: `0` ok, `1` error, `2` authentication/usage error, `5` no task
 (`--dry-run`), `6` cohort abort, `7` coordinator rejected this client.
 
+`--password` and `--token` are visible to other users of the machine in the
+process list (`ps`). Prefer `--login` once (the password prompt does not echo)
+or the `CROWDGPT_PASSWORD` / `CROWDGPT_TOKEN` environment variables.
+
+### Advanced environment variables
+
+These are for testing and debugging. Most override what the coordinator asks
+for, and a delta it does not expect can be rejected.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `CROWDGPT_ORCHESTRATORS` | — | Comma-separated extra coordinator URLs, tried in turn when one fails |
+| `CROWDGPT_DELTA_CODEC` | from server, else `off` | Force the base delta codec: `off` (dense bf16), `sparse` or `ngd1` |
+| `CROWDGPT_SPARSE_FRAC` | from server, else `0.02` | Fraction of entries kept by the sparse codec |
+| `CROWDGPT_SPARSE_MIN_ENTRIES` | `1` | Minimum entries the sparse codec emits |
+| `CROWDGPT_ENGRAM_CODEC` | from server, else `bf16` | Engram row codec: `bf16` or `q4` |
+| `CROWDGPT_ENGRAM_DELTA_MAX_FRAC` | `0.10` | Largest share of engram rows uploaded |
+| `CROWDGPT_ENGRAM_DELTA_MASS` | `0.995` | Share of the engram update mass the uploaded rows should cover |
+| `CROWDGPT_CLIENT_LR` | `1e-4` | Base learning rate (ignored when a cohort task sets `targetLr`) |
+| `CROWDGPT_CLIENT_ENGRAM_LR` | `1e-4` | Engram learning rate (same rule) |
+| `CROWDGPT_EMB_SHARED` | `0.1` | Shared-embedding projection factor; `1` turns the projection off |
+| `CROWDGPT_EMB_SHARED_AT` | `2026-12-05T18:00:00Z` | Tasks created before this UTC time train without the projection |
+| `CROWDGPT_DILOCO_INNER` | `0` | Value reported as `dilocoInner` in the submit metadata |
+| `CROWDGPT_ROCM_VRAM_FRACTION` | — | `0.5`–`1.0`: scale the memory budget on discrete AMD GPUs |
+| `CROWDGPT_EMAIL` | — | Email for `--register` |
+| `CROWDGPT_VENV_NVIDIA` | Python venv path | `run.sh`: `site-packages/nvidia` dir of the CrowdGPT venv |
+
 ## Benchmark
 
 ```bash

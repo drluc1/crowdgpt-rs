@@ -36,7 +36,13 @@ if [ -n "${CROWDGPT_NVIDIA_DIR:-}" ]; then
   for d in "$CROWDGPT_NVIDIA_DIR"/*/lib; do add_lib_dir "$d"; done
 fi
 # 2) CrowdGPT Python venv, if present (kept compatible with the official client).
-VENV_NV="${CROWDGPT_VENV_NVIDIA:-$HOME/.local/share/crowdgpt/.venv/lib/python3.11/site-packages/nvidia}"
+VENV_NV="${CROWDGPT_VENV_NVIDIA:-}"
+if [ -z "$VENV_NV" ]; then
+  for d in "$HOME"/.local/share/crowdgpt/.venv/lib/python3.*/site-packages/nvidia; do
+    [ -d "$d" ] && VENV_NV="$d" && break
+  done
+  VENV_NV="${VENV_NV:-$HOME/.local/share/crowdgpt/.venv/lib/python3/site-packages/nvidia}"
+fi
 for d in "$VENV_NV"/*/lib; do add_lib_dir "$d"; done
 # 3) System CUDA toolkit.
 for base in /opt/cuda /usr/local/cuda /usr; do
