@@ -363,6 +363,11 @@ pub trait Backend: Send + Sync {
     fn sync(&self) -> Result<()>;
     /// (free bytes, total bytes)
     fn mem_info(&self) -> (u64, u64);
+    /// (free bytes, total bytes) as the driver reports them, without the
+    /// allocator's cached blocks that [`Backend::mem_info`] counts as free.
+    fn mem_info_driver(&self) -> (u64, u64) {
+        self.mem_info()
+    }
     /// Return cached free blocks to the driver (backends with a block cache).
     fn trim_cache(&self) {}
     /// High-water mark of device memory held by this process's allocator
@@ -755,6 +760,11 @@ impl Device {
     }
 
     /// Drop the kernel timings gathered so far (`CROWDGPT_KPROF`).
+    /// Take the kernel timings gathered since the last reset or drain.
+    pub fn kprof_drain(&self) -> Option<Vec<(String, u64, f64)>> {
+        self.inner.kprof_take()
+    }
+
     pub fn kprof_reset(&self) {
         let _ = self.inner.kprof_take();
     }
@@ -804,6 +814,11 @@ impl Device {
                 ms / total * 100.0
             );
         }
+    }
+
+    /// Driver-reported (free bytes, total bytes), excluding cached blocks.
+    pub fn mem_info_driver(&self) -> (u64, u64) {
+        self.inner.mem_info_driver()
     }
 
     /// (free GiB, total GiB)

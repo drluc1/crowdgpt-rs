@@ -493,7 +493,9 @@ pub struct V17Scratch {
 }
 
 impl V17Scratch {
-    pub fn new(dev: &Device, cfg: &V17Config, b: usize, t: usize) -> Result<Self> {
+    /// `bf16`: the bf16 GEMM paths need the tmp_g / tmp_x / tmp_w staging
+    /// buffers (195 MiB at batch 2 x 2048); fp32 never touches them.
+    pub fn new(dev: &Device, cfg: &V17Config, b: usize, t: usize, bf16: bool) -> Result<Self> {
         let nt = b * t;
         let d = cfg.dim;
         let mlp = cfg.mlp_hidden;
@@ -507,6 +509,7 @@ impl V17Scratch {
         let sin = dev.clone_htod(&precompute_sin_v17(t, hd, cfg.rope_theta))?;
         // bf16 linear_bwd keeps the rounded weight and its dW side by side: 2 * n * k.
         let tmp_w_len = (cfg.vocab.clamp(1, 8192) * d).max(2 * mlp * d);
+        let staging = |n: usize| dev.alloc(if bf16 { n } else { 1 });
         Ok(Self {
             ln_a: dev.alloc(nt * d)?,
             ln_b: dev.alloc(nt * d)?,
@@ -532,9 +535,9 @@ impl V17Scratch {
             t3: dev.alloc(nt * d)?,
             cos,
             sin,
-            tmp_g: dev.alloc(nt * mlp)?,
-            tmp_x: dev.alloc(nt * mlp)?,
-            tmp_w: dev.alloc(tmp_w_len)?,
+            tmp_g: staging(nt * mlp)?,
+            tmp_x: staging(nt * mlp)?,
+            tmp_w: staging(tmp_w_len)?,
             x_ids: dev.alloc(nt)?,
             logits: dev.alloc(max_head_rows * cfg.vocab)?,
             x_chunk: dev.alloc(max_head_rows * d)?,
@@ -1047,6 +1050,7 @@ pub(crate) fn gqa_block_forward(
     film_m: Option<&Buf>,
     v0_in: Option<&Buf>,
     v0_out: Option<&Buf>,
+    o_keep: Option<&Buf>,
 ) -> Result<()> {
     let nt = b * t;
     let d = cfg.dim;
@@ -1178,10 +1182,13 @@ pub(crate) fn gqa_block_forward(
     attention_forward(
         dev, &sc.q, &sc.k_exp, &sc.v_exp, &sc.o, &sc.scores, b, t, nh, hd,
     )?;
-    heads_to_flat(dev, &sc.o_flat, &sc.o, b, t, nh, hd, bf16)?;
+    // With `o_keep` the attention output also stays for this block's backward,
+    // which then skips recomputing the attention.
+    let o_flat = o_keep.cloned().unwrap_or_else(|| sc.o_flat.clone());
+    heads_to_flat(dev, &o_flat, &sc.o, b, t, nh, hd, bf16)?;
     linear_fwd(
         dev,
-        &sc.o_flat,
+        &o_flat,
         nt,
         qd,
         &bo.o_w.unwrap().slice(w),
@@ -1466,6 +1473,11 @@ pub struct V17Engine {
     pub last_ce: f32,
     /// Accumulated phase times (`CROWDGPT_V17_PROF`).
     pub prof: V17Prof,
+    /// Per effective layer: the attention output its forward keeps for its
+    /// backward (GQA layers, as many as free memory allows; see
+    /// `plan_attn_keep`). None: the backward recomputes the attention.
+    attn_keep: Vec<Option<Buf>>,
+    attn_keep_planned: bool,
 }
 
 fn k_embed_bwd_kernel(
@@ -1698,7 +1710,7 @@ impl V17Engine {
         let g_gpu = dev.alloc(total)?;
         let nt = batch * seq;
         let d = cfg.dim;
-        let sc = V17Scratch::new(&dev, &cfg, batch, seq)?;
+        let sc = V17Scratch::new(&dev, &cfg, batch, seq, precision == Precision::Bf16)?;
         let dn = crate::dn::DnScratch::new(&dev, &cfg, batch, seq)?;
         let n_eff = cfg.effective_layers();
         let mut ckpt = Vec::with_capacity(n_eff + 1);
@@ -1807,6 +1819,8 @@ impl V17Engine {
             grad_in_norms: Vec::new(),
             last_ce: f32::NAN,
             prof: V17Prof::new(crate::env_flag("CROWDGPT_V17_PROF")),
+            attn_keep: Vec::new(),
+            attn_keep_planned: false,
         })
     }
 
@@ -1888,8 +1902,9 @@ impl V17Engine {
             let v0_in = if has_v0_in { Some(&v0_buf) } else { None };
             let v0_out = if return_v { Some(&v0_buf) } else { None };
             let sc = &mut self.sc;
+            let keep = self.attn_keep.get(eff_idx).and_then(|o| o.as_ref());
             gqa_block_forward(
-                &dev, &cfg, bo, &w, sc, &xin, &xout, b, t, bf16, None, None, v0_in, v0_out,
+                &dev, &cfg, bo, &w, sc, &xin, &xout, b, t, bf16, None, None, v0_in, v0_out, keep,
             )?;
             eff_idx += 1;
             if i == eng_layer_idx && has_engram {
@@ -2001,6 +2016,7 @@ impl V17Engine {
                     let fa = loop_film(&offs, bo, &w, lp);
                     let fm = loop_film_mlp(&offs, bo, &w, lp);
                     let sc = &mut self.sc;
+                    let keep = self.attn_keep.get(eff_idx).and_then(|o| o.as_ref());
                     gqa_block_forward(
                         &dev,
                         &cfg,
@@ -2016,6 +2032,7 @@ impl V17Engine {
                         fm.as_ref(),
                         v0_in,
                         None,
+                        keep,
                     )?;
                 }
                 eff_idx += 1;
@@ -2034,8 +2051,9 @@ impl V17Engine {
                 None
             };
             let sc = &mut self.sc;
+            let keep = self.attn_keep.get(eff_idx).and_then(|o| o.as_ref());
             gqa_block_forward(
-                &dev, &cfg, bo, &w, sc, &xin, &xout, b, t, bf16, None, None, v0_in, None,
+                &dev, &cfg, bo, &w, sc, &xin, &xout, b, t, bf16, None, None, v0_in, None, keep,
             )?;
             eff_idx += 1;
         }
@@ -2406,6 +2424,7 @@ fn gqa_block_backward(
     dv0_add: Option<&Buf>,
     d_vres_alpha_accum: Option<&Buf>,
     dv_raw_extra: Option<&Buf>,
+    o_keep: Option<&Buf>,
 ) -> Result<()> {
     let nt = b * t;
     let d = cfg.dim;
@@ -2541,16 +2560,24 @@ fn gqa_block_backward(
     }
     expand_kv_hm(dev, &sc.k_exp, &sc.k, b, t, nkv, nh, hd, cfg.n_rep())?;
     expand_kv_hm(dev, &sc.v_exp, &sc.dv_mix, b, t, nkv, nh, hd, cfg.n_rep())?;
-    attention_forward(
-        dev, &sc.q, &sc.k_exp, &sc.v_exp, &sc.o, &sc.scores, b, t, nh, hd,
-    )?;
+    // The attention output, kept by the forward or recomputed (the attention
+    // backward recomputes the probabilities itself and needs only q, k, v).
+    let o_flat = match o_keep {
+        Some(o) => o.clone(),
+        None => {
+            attention_forward(
+                dev, &sc.q, &sc.k_exp, &sc.v_exp, &sc.o, &sc.scores, b, t, nh, hd,
+            )?;
+            heads_to_flat(dev, &sc.o_flat, &sc.o, b, t, nh, hd, bf16)?;
+            sc.o_flat.clone()
+        }
+    };
 
     // ---- MLP backward ----
     // recompute x1 = x_in + o_proj(attn)
-    heads_to_flat(dev, &sc.o_flat, &sc.o, b, t, nh, hd, bf16)?;
     linear_fwd(
         dev,
-        &sc.o_flat,
+        &o_flat,
         nt,
         qd,
         &bo.o_w.unwrap().slice(w),
@@ -2605,18 +2632,17 @@ fn gqa_block_backward(
     )?;
     swiglu_fwd(dev, &sc.z, &sc.u1, &sc.u2, nt * cfg.mlp_hidden, bf16)?;
     // dW_down and dZ
-    let dz = dev.alloc_uninit(nt * cfg.mlp_hidden)?;
-    k_copy(dev, &dz, &sc.z, nt * cfg.mlp_hidden)?;
+    // dZ overwrites z in place: linear_bwd reads x for dW before writing dx.
     linear_bwd(
         dev,
         dy,
         nt,
-        &dz,
+        &sc.z,
         cfg.mlp_hidden,
         &bo.down_w.slice(w),
         d,
         &bo.down_w.slice(g),
-        &dz,
+        &sc.z,
         false,
         &sc.tmp_g,
         &sc.tmp_x,
@@ -2625,7 +2651,7 @@ fn gqa_block_backward(
         true,
         true,
     )?;
-    swiglu_bwd(dev, &sc.u1, &sc.u2, &dz, nt * cfg.mlp_hidden, bf16)?;
+    swiglu_bwd(dev, &sc.u1, &sc.u2, &sc.z, nt * cfg.mlp_hidden, bf16)?;
     // gate/up backward accumulate dx into sc.dx2
     k_zero(dev, &sc.dx2, nt * d)?;
     linear_bwd(
@@ -2715,7 +2741,7 @@ fn gqa_block_backward(
         dev,
         &grad_x1,
         nt,
-        &sc.o_flat,
+        &o_flat,
         qd,
         &bo.o_w.unwrap().slice(w),
         d,
@@ -3183,18 +3209,17 @@ fn deltanet_block_backward(
         true,
     )?;
     swiglu_fwd(dev, &sc.z, &sc.u1, &sc.u2, nt * mlp, bf16)?;
-    let dz = dev.alloc_uninit(nt * mlp)?;
-    k_copy(dev, &dz, &sc.z, nt * mlp)?;
+    // dZ overwrites z in place: linear_bwd reads x for dW before writing dx.
     linear_bwd(
         dev,
         dy,
         nt,
-        &dz,
+        &sc.z,
         mlp,
         &bo.down_w.slice(w),
         d,
         &bo.down_w.slice(g),
-        &dz,
+        &sc.z,
         false,
         &sc.tmp_g,
         &sc.tmp_x,
@@ -3203,7 +3228,7 @@ fn deltanet_block_backward(
         true,
         true,
     )?;
-    swiglu_bwd(dev, &sc.u1, &sc.u2, &dz, nt * mlp, bf16)?;
+    swiglu_bwd(dev, &sc.u1, &sc.u2, &sc.z, nt * mlp, bf16)?;
     k_zero(dev, &sc.dx2, nt * d)?;
     linear_bwd(
         dev,
@@ -3624,15 +3649,19 @@ fn head_forward_backward(
         while v0 < vocab {
             let vlen = vch.min(vocab - v0);
             let g_slice = sc.logits.slice(v0..(rows - 1) * vocab + v0 + vlen);
-            let dw = sc.tmp_w.slice(0..vlen * d);
-            dev.gemm_ld_as(
-                native, true, false, vlen, d, rows, 1.0, &g_slice, vocab, &xr, d, 0.0, &dw, d,
-            )?;
             let gw_s = g_wte.slice(v0 * d..(v0 + vlen) * d);
             if bf16 {
+                let dw = sc.tmp_w.slice(0..vlen * d);
+                dev.gemm_ld_as(
+                    native, true, false, vlen, d, rows, 1.0, &g_slice, vocab, &xr, d, 0.0, &dw, d,
+                )?;
                 k_add_round(dev, &gw_s, &dw, vlen * d)?;
             } else {
-                k_add_inplace(dev, &gw_s, &dw, vlen * d)?;
+                // fp32: accumulate in the GEMM (beta = 1), the same fp32 sum
+                // as a separate add.
+                dev.gemm_ld(
+                    true, false, vlen, d, rows, 1.0, &g_slice, vocab, &xr, d, 1.0, &gw_s, d,
+                )?;
             }
             v0 += vlen;
         }
@@ -4017,6 +4046,9 @@ pub struct V17Prof {
     on: bool,
     last: std::time::Instant,
     pub acc: Vec<(&'static str, f64)>,
+    /// With CROWDGPT_KPROF as well: kernel timings per phase,
+    /// ("phase", "kernel") -> (calls, ms).
+    pub kacc: std::collections::HashMap<(&'static str, String), (u64, f64)>,
 }
 
 impl V17Prof {
@@ -4025,11 +4057,13 @@ impl V17Prof {
             on,
             last: std::time::Instant::now(),
             acc: Vec::new(),
+            kacc: Default::default(),
         }
     }
     fn start(&mut self, dev: &Device) -> Result<()> {
         if self.on {
             dev.sync()?;
+            let _ = dev.kprof_drain();
             self.last = std::time::Instant::now();
         }
         Ok(())
@@ -4045,6 +4079,11 @@ impl V17Prof {
         match self.acc.iter_mut().find(|(n, _)| *n == name) {
             Some(e) => e.1 += dt,
             None => self.acc.push((name, dt)),
+        }
+        for (k, n, ms) in dev.kprof_drain().unwrap_or_default() {
+            let e = self.kacc.entry((name, k)).or_default();
+            e.0 += n;
+            e.1 += ms;
         }
         Ok(())
     }
@@ -4295,6 +4334,7 @@ impl V17Engine {
                 Some(&dv0),
                 dal.as_ref(),
                 None,
+                self.attn_keep.get(exit_base + ei).and_then(|o| o.as_ref()),
             )?;
             prof.mark(&dev, "bwd GQA block")?;
             std::mem::swap(&mut cur, &mut other);
@@ -4357,6 +4397,9 @@ impl V17Engine {
                         Some(&dv0),
                         dal.as_ref(),
                         None,
+                        self.attn_keep
+                            .get(core_base + lp * cfg.num_core + ci)
+                            .and_then(|o| o.as_ref()),
                     )?;
                     prof.mark(&dev, "bwd GQA block")?;
                 }
@@ -4457,6 +4500,7 @@ impl V17Engine {
                 if consumer { Some(&dv0) } else { None },
                 dal.as_ref(),
                 if producer { Some(&dv0) } else { None },
+                self.attn_keep.get(i).and_then(|o| o.as_ref()),
             )?;
             prof.mark(&dev, "bwd GQA block")?;
             std::mem::swap(&mut cur, &mut other);
@@ -4469,7 +4513,71 @@ impl V17Engine {
         k_embed_bwd_kernel(&dev, &cur, &g_wte, &x_ids, nt, d)?;
         prof.mark(&dev, "embed bwd")?;
         self.prof = prof;
+        if !self.attn_keep_planned {
+            self.attn_keep_planned = true;
+            self.plan_attn_keep()?;
+        }
         Ok(total / ls)
+    }
+
+    /// After the first micro-step, when the allocator's cache holds the
+    /// step's whole working set, keep the attention output of as many GQA
+    /// layers as the free memory allows (24 MiB per layer at batch 2 x 2048),
+    /// leaving `CROWDGPT_ATTN_KEEP_MARGIN_MB` (default 256) free. The cached
+    /// blocks already hold the steady-state working set, so the driver's free
+    /// memory is what remains (an allocation that misses still releases the
+    /// cache and retries). Their
+    /// backward then skips recomputing the attention. CROWDGPT_ATTN_KEEP=0
+    /// turns this off, =all keeps every layer regardless of memory.
+    fn plan_attn_keep(&mut self) -> Result<()> {
+        let mode = std::env::var("CROWDGPT_ATTN_KEEP").unwrap_or_default();
+        let mode = mode.trim().to_ascii_lowercase();
+        if matches!(mode.as_str(), "0" | "off" | "false" | "no") {
+            return Ok(());
+        }
+        let cfg = &self.cfg;
+        let n_eff = cfg.effective_layers();
+        let mut gqa: Vec<usize> = (0..cfg.num_entry).collect();
+        for lp in 0..cfg.num_loops {
+            for (ci, bo) in self.offs.core.iter().enumerate() {
+                if !bo.use_deltanet {
+                    gqa.push(cfg.num_entry + lp * cfg.num_core + ci);
+                }
+            }
+        }
+        let exit_base = cfg.num_entry + cfg.num_core * cfg.num_loops;
+        gqa.extend(exit_base..exit_base + cfg.num_exit);
+        let len = self.nt * cfg.q_dim();
+        let per = (len * 4) as u64;
+        let n = if mode == "all" {
+            gqa.len()
+        } else {
+            let margin_mb: u64 = std::env::var("CROWDGPT_ATTN_KEEP_MARGIN_MB")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(256);
+            let (free, _) = self.gpu.mem_info_driver();
+            (free.saturating_sub(margin_mb << 20) / per).min(gqa.len() as u64) as usize
+        };
+        self.attn_keep = vec![None; n_eff];
+        let mut kept = 0usize;
+        for &li in gqa.iter().take(n) {
+            match self.gpu.alloc_uninit(len) {
+                Ok(buf) => {
+                    self.attn_keep[li] = Some(buf);
+                    kept += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        if crate::env_flag("CROWDGPT_ATTN_KEEP_LOG") {
+            eprintln!(
+                "attention kept for {kept} of {} GQA layers ({:.0} MiB)",
+                gqa.len(),
+                (kept as u64 * per) as f64 / 1048576.0
+            );
+        }
+        Ok(())
     }
 
     /// Backward of `x += tanh(gate) * proj(norm(e))` given `dy` = d(x after add).
@@ -4622,6 +4730,7 @@ impl V17Engine {
             b,
             t,
             false,
+            None,
             None,
             None,
             None,

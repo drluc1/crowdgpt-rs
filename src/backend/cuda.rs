@@ -1283,6 +1283,11 @@ impl Backend for CudaBackend {
         Some(v)
     }
 
+    fn mem_info_driver(&self) -> (u64, u64) {
+        let (free, total) = self.ctx.mem_get_info().unwrap_or((0, 0));
+        (free as u64, total as u64)
+    }
+
     fn mem_info(&self) -> (u64, u64) {
         let (free, total) = self.ctx.mem_get_info().unwrap_or((0, 0));
         // Cached free blocks are available to this process.
