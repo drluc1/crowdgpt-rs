@@ -466,6 +466,64 @@ fn display_value(v: &Value) -> String {
     }
 }
 
+/// Hand an assignment back to the coordinator (`POST /fl/task/release`), like
+/// the Python client's `_release_task_on_coordinator`. Only a confirmed
+/// release returns true; 409 means the coordinator already has our delta.
+pub fn release_task(client: &Client, token: Option<&str>, tid: &str, hb: Option<&Heartbeat>) -> bool {
+    if tid.is_empty() {
+        return false;
+    }
+    let enc: String = tid
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    let headers = merge_headers(&client.base_headers(token), &client.hardware_headers());
+    let urls = orchestrator_urls(Some(&client.cfg.server));
+    let mut reason = String::from("no attempt");
+    for attempt in 0..3usize {
+        if attempt > 0 {
+            sleep_secs((1u64 << (attempt - 1)) as f64);
+        }
+        if hb.map(|h| h.should_stop()).unwrap_or(false) {
+            return false;
+        }
+        let url = format!("{}/fl/task/release?taskId={enc}", urls[attempt % urls.len()]);
+        match client.http.post(&url, &headers, &[], Some(Duration::from_secs(5))) {
+            Ok(r) if r.status == 200 => {
+                match r.json().and_then(|v| v.get("released").and_then(|b| b.as_bool())) {
+                    Some(released) => {
+                        log_info(&format!(
+                            "Task {tid}: {}",
+                            if released { "released." } else { "no longer assigned." }
+                        ));
+                        return released;
+                    }
+                    None => reason = "invalid release response".into(),
+                }
+            }
+            Ok(r) if r.status == 409 => return false,
+            Ok(r) => {
+                reason = format!("HTTP {}", r.status);
+                if r.status != 408 && r.status != 429 && r.status < 500 {
+                    break;
+                }
+            }
+            // A timeout can follow a successful POST; repeating the same task
+            // id cannot release a newer assignment.
+            Err(e) => reason = e.to_string(),
+        }
+    }
+    log_warn(&format!("Could not confirm release of task {tid} ({reason})."));
+    false
+}
+
+
 pub fn fetch_task_metadata(
     client: &mut Client,
     token: Option<&str>,

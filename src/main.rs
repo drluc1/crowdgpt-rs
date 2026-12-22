@@ -229,9 +229,14 @@ fn run_volunteer_client(args: Args) -> Result<()> {
     }
 }
 
-fn run_bench(args: Args) -> Result<()> {
+/// Check `--batch`, `--seq`, `--steps` and `--accum`; return the accumulation
+/// count (default: round(131072 / (batch*seq))).
+fn bench_accum(args: &Args) -> Result<usize> {
     if args.batch == 0 || args.seq == 0 {
         bail!("--batch and --seq must be >= 1");
+    }
+    if args.steps == 0 {
+        bail!("--steps must be >= 1");
     }
     let nt = args.batch * args.seq;
     let accum = args
@@ -240,6 +245,33 @@ fn run_bench(args: Args) -> Result<()> {
     if accum == 0 {
         bail!("--accum must be >= 1");
     }
+    Ok(accum)
+}
+
+/// Benchmark precision from `--dtype`, else `CROWDGPT_DTYPE`, else `auto`
+/// (bf16 on CUDA/ROCm, fp32 on Metal, like the volunteer client).
+fn bench_precision(args: &Args, gpu: &backend::Device) -> Result<backend::Precision> {
+    let dtype = args
+        .dtype
+        .clone()
+        .or_else(|| std::env::var("CROWDGPT_DTYPE").ok())
+        .unwrap_or_else(|| "auto".into())
+        .trim()
+        .to_ascii_lowercase();
+    Ok(match dtype.as_str() {
+        "" | "auto" => match gpu.kind() {
+            backend::BackendKind::Metal => backend::Precision::Fp32,
+            _ => backend::Precision::Bf16,
+        },
+        "bf16" | "bfloat16" => backend::Precision::Bf16,
+        "fp32" | "float32" => backend::Precision::Fp32,
+        other => bail!("unknown --dtype {other} (expected auto|fp32|bf16)"),
+    })
+}
+
+fn run_bench(args: Args) -> Result<()> {
+    let accum = bench_accum(&args)?;
+    let nt = args.batch * args.seq;
 
     let default_blobs = expand_tilde(PathBuf::from(
         "~/.local/share/crowdgpt/checkpoints/hf_weights/blobs",
@@ -259,22 +291,7 @@ fn run_bench(args: Args) -> Result<()> {
     };
 
     let gpu = backend::Device::new()?;
-    let dtype = args
-        .dtype
-        .clone()
-        .or_else(|| std::env::var("CROWDGPT_DTYPE").ok())
-        .unwrap_or_else(|| "auto".into())
-        .trim()
-        .to_ascii_lowercase();
-    let precision = match dtype.as_str() {
-        "" | "auto" => match gpu.kind() {
-            backend::BackendKind::Metal => backend::Precision::Fp32,
-            _ => backend::Precision::Bf16,
-        },
-        "bf16" | "bfloat16" => backend::Precision::Bf16,
-        "fp32" | "float32" => backend::Precision::Fp32,
-        other => bail!("unknown --dtype {other} (expected auto|fp32|bf16)"),
-    };
+    let precision = bench_precision(&args, &gpu)?;
     if args.debug {
         eprintln!("GPU: {} ({})", gpu.info(), gpu.backend_version());
         eprintln!("precision: {}", precision.label());
@@ -519,12 +536,9 @@ fn run_bench_v17(args: Args) -> Result<()> {
             None => pick_blob(blobs_dir, "engram__", cfg.engram_numel())?,
         })
     };
-    let precision = match args.dtype.as_deref().unwrap_or("fp32").trim().to_ascii_lowercase().as_str() {
-        "bf16" | "bfloat16" => backend::Precision::Bf16,
-        "fp32" | "float32" | "" => backend::Precision::Fp32,
-        other => bail!("unknown --dtype {other} (expected fp32|bf16)"),
-    };
+    let accum = bench_accum(&args)?;
     let gpu = backend::Device::new()?;
+    let precision = bench_precision(&args, &gpu)?;
     eprintln!("GPU: {} | precision {} | model {}", gpu.info(), precision.label(), model_path.display());
     let mb = params::FlatSafetensors::open(&model_path, V17_MODEL_NUMEL)?;
     let eb = match &engram_path {
@@ -706,7 +720,6 @@ fn run_bench_v17(args: Args) -> Result<()> {
         return Ok(());
     }
 
-    let accum = args.accum.unwrap_or_else(|| ((131072.0f64 / nt as f64).round() as usize).max(1));
     let ls = 1.0f32 / accum as f32;
     let mut x = vec![0i32; nt];
     let mut y = vec![0i32; nt];
