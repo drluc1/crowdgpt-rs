@@ -170,10 +170,10 @@ pub(crate) struct Client {
 pub fn default_state_dir() -> PathBuf {
     if let Some(v) = std::env::var_os("CROWDGPT_STATE_DIR") {
         let p = PathBuf::from(v);
-        if let Ok(rest) = p.strip_prefix("~") {
-            if let Some(home) = std::env::var_os("HOME") {
-                return Path::new(&home).join(rest);
-            }
+        if let Ok(rest) = p.strip_prefix("~")
+            && let Some(home) = std::env::var_os("HOME")
+        {
+            return Path::new(&home).join(rest);
         }
         return p;
     }
@@ -257,10 +257,10 @@ pub(crate) fn load_saved_auth(state_dir: &Path) -> Option<SavedAuth> {
 
 fn random_hex16() -> String {
     let mut bytes = [0u8; 8];
-    if let Ok(mut f) = File::open("/dev/urandom") {
-        if f.read_exact(&mut bytes).is_ok() {
-            return bytes.iter().map(|b| format!("{b:02x}")).collect();
-        }
+    if let Ok(mut f) = File::open("/dev/urandom")
+        && f.read_exact(&mut bytes).is_ok()
+    {
+        return bytes.iter().map(|b| format!("{b:02x}")).collect();
     }
     static CTR: AtomicU64 = AtomicU64::new(0);
     let n = SystemTime::now()
@@ -324,10 +324,11 @@ pub(crate) fn load_or_create_device_id(state_dir: &Path) -> String {
 
 pub(crate) fn load_throughput(state_dir: &Path) -> Value {
     let path = state_dir.join("throughput.json");
-    if let Some(v) = read_json(&path) {
-        if v.is_object() && v.get("devices").map(|d| d.is_object()).unwrap_or(false) {
-            return v;
-        }
+    if let Some(v) = read_json(&path)
+        && v.is_object()
+        && v.get("devices").map(|d| d.is_object()).unwrap_or(false)
+    {
+        return v;
     }
     json!({"devices": {}})
 }
@@ -431,7 +432,12 @@ pub(crate) fn estimate_vram_bytes(bs: usize, sl: usize, u8: bool) -> u64 {
 }
 
 /// Conservative VRAM estimate for Crowd-v1.7 (mirrors the Python planner).
-pub(crate) fn estimate_vram_bytes_v17(bs: usize, sl: usize, u8: bool, cfg: &crate::v17::V17Config) -> u64 {
+pub(crate) fn estimate_vram_bytes_v17(
+    bs: usize,
+    sl: usize,
+    u8: bool,
+    cfg: &crate::v17::V17Config,
+) -> u64 {
     let dim = cfg.dim as u64;
     let vocab = cfg.vocab as u64;
     let d_ff = cfg.mlp_hidden as u64;
@@ -503,21 +509,38 @@ impl Client {
         format!("{}|{}", self.backend_kind.header_name(), self.gpu_name)
     }
 
-    pub(crate) fn reported_tokens_per_sec(&self) -> Option<f64> {
+    /// Measured training throughput for this device by precision
+    /// (`"bf16"`, `"fp32"`), from `throughput.json`.
+    pub(crate) fn tokens_per_sec_by_precision(&self) -> BTreeMap<String, f64> {
         let data = load_throughput(&self.state_dir);
-        let dev = data
-            .get("devices")?
-            .get(self.throughput_key())?
-            .as_object()?;
-        let mut rates: Vec<f64> = Vec::new();
-        for (_mode, v) in dev {
-            if let Some(r) = v.get("tok_s").and_then(|x| x.as_f64()) {
-                if r.is_finite() && r > 0.0 {
-                    rates.push(r);
-                }
+        let mut out = BTreeMap::new();
+        let Some(dev) = data
+            .get("devices")
+            .and_then(|d| d.get(self.throughput_key()))
+            .and_then(|d| d.as_object())
+        else {
+            return out;
+        };
+        for (mode, v) in dev {
+            if let Some(r) = v.get("tok_s").and_then(|x| x.as_f64())
+                && r.is_finite()
+                && r > 0.0
+            {
+                out.insert(mode.clone(), r);
             }
         }
-        rates.into_iter().reduce(f64::min)
+        out
+    }
+
+    /// The legacy `X-Client-Tokens-Per-Sec` value, as the Python client
+    /// computes it: the fp32 rate when this client trains in fp32 (a stale bf16
+    /// rate must not pin it, #338), otherwise the slower of the measured rates.
+    pub(crate) fn reported_tokens_per_sec(&self) -> Option<f64> {
+        let rates = self.tokens_per_sec_by_precision();
+        if self.precision == Precision::Fp32 {
+            return rates.get("fp32").copied();
+        }
+        rates.values().copied().reduce(f64::min)
     }
 
     pub(crate) fn hardware_headers(&self) -> Vec<(String, String)> {
@@ -577,6 +600,14 @@ impl Client {
         ];
         if let Some(tps) = self.reported_tokens_per_sec() {
             h.push(("X-Client-Tokens-Per-Sec".into(), format!("{tps:.0}")));
+        }
+        // Per-precision rates, so coordinators can size bf16 and fp32 pools apart.
+        let by_prec = self.tokens_per_sec_by_precision();
+        if let Some(r) = by_prec.get("bf16") {
+            h.push(("X-Client-Tokens-Per-Sec-Bf16".into(), format!("{r:.0}")));
+        }
+        if let Some(r) = by_prec.get("fp32") {
+            h.push(("X-Client-Tokens-Per-Sec-Fp32".into(), format!("{r:.0}")));
         }
         h
     }
@@ -890,14 +921,13 @@ pub fn run_client(cfg: ClientConfig) -> Result<i32> {
             .round()
             / 100.0;
     let unified = is_unified_memory((total_gb * 1024.0f64.powi(3)) as u64);
-    if backend_kind == BackendKind::Rocm && !unified {
-        if let Ok(frac) = std::env::var("CROWDGPT_ROCM_VRAM_FRACTION") {
-            if let Ok(f) = frac.trim().parse::<f64>() {
-                if (0.5..=1.0).contains(&f) {
-                    budget_gb = (budget_gb * f * 100.0).round() / 100.0;
-                }
-            }
-        }
+    if backend_kind == BackendKind::Rocm
+        && !unified
+        && let Ok(frac) = std::env::var("CROWDGPT_ROCM_VRAM_FRACTION")
+        && let Ok(f) = frac.trim().parse::<f64>()
+        && (0.5..=1.0).contains(&f)
+    {
+        budget_gb = (budget_gb * f * 100.0).round() / 100.0;
     }
     if cfg.vram_gb > 0.0 {
         budget_gb = (budget_gb.min(cfg.vram_gb) * 100.0).round() / 100.0;

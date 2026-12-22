@@ -533,10 +533,10 @@ impl Engine {
             // micro-steps when there is comfortable VRAM headroom.
             let need_gb = (VOCAB * DIM * 4) as f64 / 1024.0f64.powi(3);
             let (free_gb, _) = dev.mem_info_gb();
-            if free_gb > need_gb + 0.75 {
-                if let Ok(b) = dev.alloc(VOCAB * DIM) {
-                    scratch.wte_bf16 = Some(b);
-                }
+            if free_gb > need_gb + 0.75
+                && let Ok(b) = dev.alloc(VOCAB * DIM)
+            {
+                scratch.wte_bf16 = Some(b);
             }
         }
         Ok(Self {
@@ -1949,7 +1949,8 @@ fn head_forward(
             };
             let g_slice = logits.slice(v0..(rows - 1) * VOCAB + v0 + vlen);
             dev.gemm_ld_as(
-                native, false, false, rows, DIM, vlen, 1.0, &g_slice, VOCAB, &wr, DIM, 1.0, &dxv, DIM,
+                native, false, false, rows, DIM, vlen, 1.0, &g_slice, VOCAB, &wr, DIM, 1.0, &dxv,
+                DIM,
             )?;
             v0 += vlen;
         }

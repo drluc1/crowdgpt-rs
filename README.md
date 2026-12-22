@@ -1,15 +1,18 @@
 # crowdgpt-rs
 
-GPU client for the **CrowdGPT** volunteer network (`client.py`, protocol v4.27)
-and the **Crowd-v1.6** model. It supports **NVIDIA (CUDA)**, **AMD (ROCm)** and
-**Apple (Metal)** with two training precisions, **fp32** and **bf16 autocast
-parity**.
+GPU client for the **CrowdGPT** volunteer network (a port of the Python client,
+which it identifies as `X-Client-Version: 4.45`). It trains both the
+**Crowd-v1.6** and the **Crowd-v1.7** models, whichever the coordinator's task
+asks for. It supports **NVIDIA (CUDA)**, **AMD (ROCm)** and **Apple (Metal)**
+with two training precisions, **fp32** and **bf16 autocast parity**. It runs on
+Linux and macOS; Windows is not supported (WSL2 works).
 
 The binary has two modes:
 
 - **volunteer client** (default): logs in, fetches tasks from the coordinator,
   trains on the local GPU and uploads the sparse delta;
-- **`--bench`**: local training-step throughput benchmark (`ng-throughput-1`).
+- **`--bench`**: local training-step throughput benchmark (`ng-throughput-1`),
+  for v1.6 or, with `--v17`, for v1.7.
 
 ## Backends and precision
 
@@ -69,21 +72,24 @@ framework ships with the OS.
 
 ## Requirements
 
-- NVIDIA: GPU compute capability 5.0–9.0 (Maxwell through Hopper); runtime
-  compiled by NVRTC for the detected card. About 6–7 GB free VRAM at
-  bs 2 × seq 2048.
+- NVIDIA: GPU compute capability 5.0 or newer; kernels are compiled at start-up
+  by NVRTC for the detected card, so the NVRTC library must know that
+  architecture. Run on Pascal (sm_61) through Blackwell (sm_120). About
+  6–7 GB free VRAM for v1.6 at bs 2 × seq 2048; v1.7 needs more (its weights
+  alone are ~2.6 GB in fp32), see `peakReservedGb` in the benchmark JSON.
 - AMD: ROCm 6 or 7 with HIP, hipBLAS and hipRTC (`libamdhip64`,
   `libhipblas`, `libhiprtc`). The kernels are compiled by hipRTC for the
   device's gfx target.
 - Apple: macOS with Metal.
-- Rust 1.85+ (edition 2024).
+- Rust 1.88+ (edition 2024; the locked dependencies need 1.88).
 
 ## Volunteer client
 
 ```bash
 ./run.sh --login --user NAME          # asks for the password, saves the session
 ./run.sh --register --user NAME --email ADDR
-./run.sh --dry-run                    # fetch task metadata only (exit 0 ok, 5 no task)
+./run.sh --dry-run                    # fetch task metadata only (exit 0 ok, 5 no task;
+                                      # waits while the coordinator is matchmaking)
 ./run.sh                              # train until stopped
 ./run.sh --rounds 1                   # train one round and exit
 ./run.sh --dtype fp32                 # force fp32
@@ -133,12 +139,34 @@ for, and a delta it does not expect can be rejected.
 | `CROWDGPT_EMAIL` | — | Email for `--register` |
 | `CROWDGPT_VENV_NVIDIA` | Python venv path | `run.sh`: `site-packages/nvidia` dir of the CrowdGPT venv |
 
+Settings that also have a command-line option or are described above:
+`CROWDGPT_BACKEND`, `CROWDGPT_DTYPE`, `CROWDGPT_STATE_DIR`, `CROWDGPT_TOKEN`,
+`CROWDGPT_PASSWORD`, `CROWDGPT_ENGRAM` (`0` = `--no-engram`),
+`CROWDGPT_HF_WEIGHTS` (`0` = `--no-hf`), `CROWDGPT_SPARSE_CONTAINER`.
+
+Performance and debugging switches. Boolean switches are on when set to
+anything but `0`, `false`, `no`, `off` or empty:
+
+| Variable | Effect |
+|---|---|
+| `CROWDGPT_DN_STREAMED` | v1.7: use the streamed DeltaNet path (one chunk at a time, less memory, slower) instead of the batched one |
+| `CROWDGPT_NO_ALLOC_CACHE` | CUDA: free device memory immediately instead of caching freed blocks |
+| `CROWDGPT_TRACE_ALLOC` / `CROWDGPT_TRACE_ALLOC_ALL` | Log device allocations of 1 MiB and more / all of them |
+| `CROWDGPT_V17_PROF` | v1.7: print per-phase times (syncs the device at each phase) |
+| `CROWDGPT_V17_DEBUG` | v1.7: extra diagnostics on stderr |
+| `CROWDGPT_V17_SERIAL` | v1.7 bench: run the batch row by row on a one-row engine |
+| `CROWDGPT_V17_LAYOUT` | v1.7 bench: print the parameter layout |
+| `CROWDGPT_V17_DUMP=DIR` | v1.7 `--ref-json`: dump block-0 tensors to `DIR` |
+| `CROWDGPT_V17_SPK3_OUT=DIR` | v1.7 bench: write the SPK3 block and the raw fp32 delta to `DIR` |
+| `CROWDGPT_DN_TEST=DIR` | v1.7 bench: run only the DeltaNet core on `DIR/in.bin` and write `DIR/rust.bin` (`CROWDGPT_DN_REPS` repeats it) |
+
 ## Benchmark
 
 ```bash
 ./run.sh --bench --steps 4 --warmup 1 --batch 2 --seq 2048 --out /tmp/bench.json
 ./run.sh --bench --dtype fp32 --steps 4 --batch 2 --seq 2048
 ./run.sh --bench --dtype bf16 --steps 4 --batch 2 --seq 2048
+./run.sh --bench --v17 --steps 4 --warmup 1 --batch 2 --seq 2048
 ```
 
 By default it picks the newest `model__*.safetensors` and
@@ -154,9 +182,17 @@ By default it picks the newest `model__*.safetensors` and
   reproducible verification against a reference
 - `--debug`: backend, precision, timings, loss and gradient norm on stderr
 - `--grad-report`: per-parameter dense gradient norms after the first warm-up step
+- `--v17`: benchmark Crowd-v1.7 (blobs are picked by size, so v1.6 and v1.7
+  blobs can share the directory)
+- `--ref-json FILE` (with `--v17`): compare one micro-step against a PyTorch
+  reference (loss, per-parameter gradient norms, sampled gradient values)
 
-The JSON records `backend`, `device`, `cuda`/`hip` version, `weightDtype` and
-`throughput.autocast`.
+`--dtype` defaults to `CROWDGPT_DTYPE`, else `auto`, for both models. The JSON
+records `backend`, `device`, `cuda`/`hip` version (the loaded cuBLAS/HIP
+library), `weightDtype`, `throughput.autocast` and `throughput.peakReservedGb`
+(measured allocator high-water mark on CUDA, an estimate elsewhere). The v1.7
+document has the same shape plus `throughput.gradNorm`, `throughput.finite`,
+allocations per micro-step and `config.deltanetPath`.
 
 ## Architecture
 
@@ -167,7 +203,17 @@ The JSON records `backend`, `device`, `cuda`/`hip` version, `weightDtype` and
   blocks with RoPE/GQA/chunked causal attention/SwiGLU, activation
   checkpointing, fused chunked cross-entropy head, fp32/bf16 modes, dense
   AdamW + sparse engram Adam + shared-component projection).
-- `src/delta.rs`: SPK2/SPK1 sparse, dense bf16, NGD1 and engram q4 codecs.
+- `src/v17.rs`, `src/v17_engine.rs`: Crowd-v1.7 config, parameter layout and
+  training step (6 entry blocks, 8 core blocks looped twice with FiLM, 6 exit
+  blocks; GQA attention and DeltaNet blocks, value residual, engram, MTP head,
+  z-loss).
+- `src/dn.rs`: chunked DeltaNet forward/backward. With T a multiple of the
+  chunk size it runs the state-independent work for all chunks at once
+  (batched path, more memory) and walks only the state recurrence chunk by
+  chunk; otherwise, or if that scratch does not fit, it streams one chunk at
+  a time.
+- `src/delta.rs`: SPK3 (v1.7), SPK2/SPK1 sparse, dense bf16, NGD1 and engram
+  q4 codecs.
 - `src/client/`: coordinator protocol, auth, Hugging Face cache, rounds,
   heartbeat and uploads.
 

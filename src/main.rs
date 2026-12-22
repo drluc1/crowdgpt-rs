@@ -1,3 +1,12 @@
+// Kernel-launch wrappers take many scalar arguments by design.
+#![allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::needless_range_loop
+)]
+// Newer clippy only; its fix (`as_chunks`) does not compile with our `try_into`s.
+#![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
+
 mod backend;
 mod client;
 mod data;
@@ -9,6 +18,20 @@ mod params;
 mod rng;
 mod v17;
 mod v17_engine;
+
+/// A boolean environment switch: set and not one of `0`, `false`, `no`, `off`
+/// or empty (case ignored). `CROWDGPT_DN_STREAMED=0` therefore leaves the
+/// batched path on.
+pub(crate) fn env_flag(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off"
+        ),
+        Err(std::env::VarError::NotUnicode(_)) => true,
+        Err(std::env::VarError::NotPresent) => false,
+    }
+}
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
@@ -136,10 +159,10 @@ struct Args {
 }
 
 fn expand_tilde(p: PathBuf) -> PathBuf {
-    if let Ok(s) = p.strip_prefix("~") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return Path::new(&home).join(s);
-        }
+    if let Ok(s) = p.strip_prefix("~")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return Path::new(&home).join(s);
     }
     p
 }
@@ -229,9 +252,14 @@ fn run_volunteer_client(args: Args) -> Result<()> {
     }
 }
 
-fn run_bench(args: Args) -> Result<()> {
+/// Check `--batch`, `--seq`, `--steps` and `--accum`; return the accumulation
+/// count (default: round(131072 / (batch*seq))).
+fn bench_accum(args: &Args) -> Result<usize> {
     if args.batch == 0 || args.seq == 0 {
         bail!("--batch and --seq must be >= 1");
+    }
+    if args.steps == 0 {
+        bail!("--steps must be >= 1");
     }
     let nt = args.batch * args.seq;
     let accum = args
@@ -240,6 +268,33 @@ fn run_bench(args: Args) -> Result<()> {
     if accum == 0 {
         bail!("--accum must be >= 1");
     }
+    Ok(accum)
+}
+
+/// Benchmark precision from `--dtype`, else `CROWDGPT_DTYPE`, else `auto`
+/// (bf16 on CUDA/ROCm, fp32 on Metal, like the volunteer client).
+fn bench_precision(args: &Args, gpu: &backend::Device) -> Result<backend::Precision> {
+    let dtype = args
+        .dtype
+        .clone()
+        .or_else(|| std::env::var("CROWDGPT_DTYPE").ok())
+        .unwrap_or_else(|| "auto".into())
+        .trim()
+        .to_ascii_lowercase();
+    Ok(match dtype.as_str() {
+        "" | "auto" => match gpu.kind() {
+            backend::BackendKind::Metal => backend::Precision::Fp32,
+            _ => backend::Precision::Bf16,
+        },
+        "bf16" | "bfloat16" => backend::Precision::Bf16,
+        "fp32" | "float32" => backend::Precision::Fp32,
+        other => bail!("unknown --dtype {other} (expected auto|fp32|bf16)"),
+    })
+}
+
+fn run_bench(args: Args) -> Result<()> {
+    let accum = bench_accum(&args)?;
+    let nt = args.batch * args.seq;
 
     let default_blobs = expand_tilde(PathBuf::from(
         "~/.local/share/crowdgpt/checkpoints/hf_weights/blobs",
@@ -259,22 +314,7 @@ fn run_bench(args: Args) -> Result<()> {
     };
 
     let gpu = backend::Device::new()?;
-    let dtype = args
-        .dtype
-        .clone()
-        .or_else(|| std::env::var("CROWDGPT_DTYPE").ok())
-        .unwrap_or_else(|| "auto".into())
-        .trim()
-        .to_ascii_lowercase();
-    let precision = match dtype.as_str() {
-        "" | "auto" => match gpu.kind() {
-            backend::BackendKind::Metal => backend::Precision::Fp32,
-            _ => backend::Precision::Bf16,
-        },
-        "bf16" | "bfloat16" => backend::Precision::Bf16,
-        "fp32" | "float32" => backend::Precision::Fp32,
-        other => bail!("unknown --dtype {other} (expected auto|fp32|bf16)"),
-    };
+    let precision = bench_precision(&args, &gpu)?;
     if args.debug {
         eprintln!("GPU: {} ({})", gpu.info(), gpu.backend_version());
         eprintln!("precision: {}", precision.label());
@@ -382,7 +422,12 @@ fn run_bench(args: Args) -> Result<()> {
     let tokens_per_gpu_day = (tokens_per_second * 86400.0) as u64;
     let first_loss = losses.first().copied().unwrap_or(0.0);
     let last_loss = losses.last().copied().unwrap_or(0.0);
-    let peak_reserved_gb = eng.reserved_bytes() as f64 / 1024.0f64.powi(3);
+    let peak_reserved_gb = eng
+        .gpu
+        .peak_reserved_bytes()
+        .map(|b| b as usize)
+        .unwrap_or_else(|| eng.reserved_bytes()) as f64
+        / 1024.0f64.powi(3);
 
     let round_steps = 500usize;
     let round_seq = 2048usize;
@@ -485,17 +530,23 @@ fn pick_blob(dir: &Path, prefix: &str, numel: usize) -> Result<PathBuf> {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with(prefix) && name.ends_with(".safetensors") {
-            let mt = entry.metadata()?.modified().unwrap_or(std::time::UNIX_EPOCH);
+            let mt = entry
+                .metadata()?
+                .modified()
+                .unwrap_or(std::time::UNIX_EPOCH);
             found.push((mt, entry.path()));
         }
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.sort_by_key(|e| std::cmp::Reverse(e.0));
     for (_, p) in found {
         if params::FlatSafetensors::open(&p, numel).is_ok() {
             return Ok(p);
         }
     }
-    bail!("no {prefix}*.safetensors with {numel} parameters in {}", dir.display())
+    bail!(
+        "no {prefix}*.safetensors with {numel} parameters in {}",
+        dir.display()
+    )
 }
 
 fn run_bench_v17(args: Args) -> Result<()> {
@@ -505,7 +556,9 @@ fn run_bench_v17(args: Args) -> Result<()> {
     use v17::{V17_MODEL_NUMEL, V17Config};
     use v17_engine::V17Engine;
     let cfg = V17Config::default();
-    let default_blobs = expand_tilde(PathBuf::from("~/.local/share/crowdgpt/checkpoints/hf_weights/blobs"));
+    let default_blobs = expand_tilde(PathBuf::from(
+        "~/.local/share/crowdgpt/checkpoints/hf_weights/blobs",
+    ));
     let blobs_dir = args.blobs_dir.as_deref().unwrap_or(&default_blobs);
     let model_path = match &args.model {
         Some(p) => expand_tilde(p.clone()),
@@ -519,13 +572,15 @@ fn run_bench_v17(args: Args) -> Result<()> {
             None => pick_blob(blobs_dir, "engram__", cfg.engram_numel())?,
         })
     };
-    let precision = match args.dtype.as_deref().unwrap_or("fp32").trim().to_ascii_lowercase().as_str() {
-        "bf16" | "bfloat16" => backend::Precision::Bf16,
-        "fp32" | "float32" | "" => backend::Precision::Fp32,
-        other => bail!("unknown --dtype {other} (expected fp32|bf16)"),
-    };
+    let accum = bench_accum(&args)?;
     let gpu = backend::Device::new()?;
-    eprintln!("GPU: {} | precision {} | model {}", gpu.info(), precision.label(), model_path.display());
+    let precision = bench_precision(&args, &gpu)?;
+    eprintln!(
+        "GPU: {} | precision {} | model {}",
+        gpu.info(),
+        precision.label(),
+        model_path.display()
+    );
     let mb = params::FlatSafetensors::open(&model_path, V17_MODEL_NUMEL)?;
     let eb = match &engram_path {
         Some(p) => Some(params::FlatSafetensors::open(p, cfg.engram_numel())?),
@@ -533,10 +588,19 @@ fn run_bench_v17(args: Args) -> Result<()> {
     };
     let t0 = Instant::now();
     // Debug: CROWDGPT_V17_SERIAL=1 builds a one-row engine and runs the batch row by row.
-    let serial = std::env::var_os("CROWDGPT_V17_SERIAL").is_some() && args.batch > 1;
+    let serial = crate::env_flag("CROWDGPT_V17_SERIAL") && args.batch > 1;
     let phys_batch = if serial { 1 } else { args.batch };
-    let mut eng = V17Engine::new(gpu, cfg.clone(), &mb, eb.as_ref(), phys_batch, args.seq, args.seed, precision)
-        .context("v1.7 engine init")?;
+    let mut eng = V17Engine::new(
+        gpu,
+        cfg.clone(),
+        &mb,
+        eb.as_ref(),
+        phys_batch,
+        args.seq,
+        args.seed,
+        precision,
+    )
+    .context("v1.7 engine init")?;
     drop(mb);
     drop(eb);
     eprintln!("loaded in {:.1}s", t0.elapsed().as_secs_f64());
@@ -551,15 +615,22 @@ fn run_bench_v17(args: Args) -> Result<()> {
     };
 
     if let Some(rp) = &args.ref_json {
-        let rj: serde_json::Value = serde_json::from_slice(&std::fs::read(expand_tilde(rp.clone()))?)?;
-        let (x, y) = fixed.clone().ok_or_else(|| anyhow!("--ref-json needs --x-file and --y-file"))?;
+        let rj: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(expand_tilde(rp.clone()))?)?;
+        let (x, y) = fixed
+            .clone()
+            .ok_or_else(|| anyhow!("--ref-json needs --x-file and --y-file"))?;
         eng.zero_grads()?;
         let ts = Instant::now();
         let loss = if serial {
             let n = args.seq;
             let (mut l, mut ce) = (0.0f32, 0.0f32);
             for r in 0..args.batch {
-                l += eng.micro_step(&x[r * n..(r + 1) * n], &y[r * n..(r + 1) * n], 1.0 / args.batch as f32)?;
+                l += eng.micro_step(
+                    &x[r * n..(r + 1) * n],
+                    &y[r * n..(r + 1) * n],
+                    1.0 / args.batch as f32,
+                )?;
                 ce += eng.last_ce;
             }
             eng.last_ce = ce / args.batch as f32;
@@ -570,7 +641,11 @@ fn run_bench_v17(args: Args) -> Result<()> {
         eng.gpu.sync()?;
         let step_s = ts.elapsed().as_secs_f64();
         let ref_loss = rj["loss"].as_f64().unwrap_or(f64::NAN);
-        println!("next-token ce rust {:.8} ref {:.8}", eng.last_ce, rj["ce"].as_f64().unwrap_or(f64::NAN));
+        println!(
+            "next-token ce rust {:.8} ref {:.8}",
+            eng.last_ce,
+            rj["ce"].as_f64().unwrap_or(f64::NAN)
+        );
         if let Some(dd) = std::env::var_os("CROWDGPT_V17_DUMP") {
             eng.dump_block0(Path::new(&dd))?;
         }
@@ -580,25 +655,51 @@ fn run_bench_v17(args: Args) -> Result<()> {
             for (k, r) in bi.iter().enumerate() {
                 let r = r.as_f64().unwrap_or(f64::NAN);
                 let a = an.get(k).copied().unwrap_or(f64::NAN);
-                println!("  {k:2}: {a:.6e} / {r:.6e} / {:.2e}", (a - r).abs() / r.abs().max(1e-30));
+                println!(
+                    "  {k:2}: {a:.6e} / {r:.6e} / {:.2e}",
+                    (a - r).abs() / r.abs().max(1e-30)
+                );
             }
             if let Some(gi) = rj["grad_in"].as_array() {
                 println!("d(block input) (eff idx: rust / ref / rel err):");
                 for (k, r) in gi.iter().enumerate() {
                     let r = r.as_f64().unwrap_or(f64::NAN);
                     let a = eng.grad_in_norms.get(k).copied().unwrap_or(f64::NAN);
-                    println!("  g{k:2}: {a:.6e} / {r:.6e} / {:.2e}", (a - r).abs() / r.abs().max(1e-30));
+                    println!(
+                        "  g{k:2}: {a:.6e} / {r:.6e} / {:.2e}",
+                        (a - r).abs() / r.abs().max(1e-30)
+                    );
                 }
             }
             let r = rj["xe_norm"].as_f64().unwrap_or(f64::NAN);
-            println!("  xe: {xe:.6e} / {r:.6e} / {:.2e}", (xe - r).abs() / r.abs().max(1e-30));
+            println!(
+                "  xe: {xe:.6e} / {r:.6e} / {:.2e}",
+                (xe - r).abs() / r.abs().max(1e-30)
+            );
         }
-        println!("loss rust {loss:.8} ref {ref_loss:.8} diff {:.3e} ({step_s:.2}s)", loss as f64 - ref_loss);
-        let names: Vec<String> = rj["names"].as_array().map(|a| a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
-        let ref_norms: Vec<f64> = rj["norms"].as_array().map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect()).unwrap_or_default();
+        println!(
+            "loss rust {loss:.8} ref {ref_loss:.8} diff {:.3e} ({step_s:.2}s)",
+            loss as f64 - ref_loss
+        );
+        let names: Vec<String> = rj["names"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|v| v.as_str().unwrap_or("").to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ref_norms: Vec<f64> = rj["norms"]
+            .as_array()
+            .map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect())
+            .unwrap_or_default();
         let norms = eng.grad_norms()?;
         if norms.len() != ref_norms.len() {
-            bail!("parameter count {} != reference {}", norms.len(), ref_norms.len());
+            bail!(
+                "parameter count {} != reference {}",
+                norms.len(),
+                ref_norms.len()
+            );
         }
         let mut rows: Vec<(f64, usize)> = norms
             .iter()
@@ -610,40 +711,63 @@ fn run_bench_v17(args: Args) -> Result<()> {
         let tot_ref = ref_norms.iter().map(|v| v * v).sum::<f64>().sqrt();
         println!("total grad norm rust {tot_rust:.8} ref {tot_ref:.8}");
         if let Some(en) = rj["engram_norm"].as_f64() {
-            println!("engram grad norm rust {:.8} ref {en:.8}", eng.engram_grad_norm());
+            println!(
+                "engram grad norm rust {:.8} ref {en:.8}",
+                eng.engram_grad_norm()
+            );
         }
         rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         let show = if args.debug { rows.len() } else { 25 };
         println!("worst relative norm errors:");
         for &(rel, i) in rows.iter().take(show) {
-            println!("  {rel:10.3e}  {:<48} rust {:.6e} ref {:.6e}", names.get(i).map(|s| s.as_str()).unwrap_or("?"), norms[i], ref_norms[i]);
+            println!(
+                "  {rel:10.3e}  {:<48} rust {:.6e} ref {:.6e}",
+                names.get(i).map(|s| s.as_str()).unwrap_or("?"),
+                norms[i],
+                ref_norms[i]
+            );
         }
-        if std::env::var_os("CROWDGPT_V17_LAYOUT").is_some() {
+        if crate::env_flag("CROWDGPT_V17_LAYOUT") {
             println!("by layout order:");
             for (i, n) in names.iter().enumerate() {
                 let rel = (norms[i] - ref_norms[i]).abs() / ref_norms[i].abs().max(1e-12);
-                println!("  {i:3} {rel:9.2e} {n:<48} {:.4e} {:.4e}", norms[i], ref_norms[i]);
+                println!(
+                    "  {i:3} {rel:9.2e} {n:<48} {:.4e} {:.4e}",
+                    norms[i], ref_norms[i]
+                );
             }
         }
         let bad = rows.iter().filter(|r| r.0 > 1e-3).count();
-        println!("{bad} of {} parameters differ by more than 1e-3 (relative)", rows.len());
+        println!(
+            "{bad} of {} parameters differ by more than 1e-3 (relative)",
+            rows.len()
+        );
         // Sampled element values.
         if let Some(samples) = rj["samples"].as_object() {
             let mut worst = (0.0f64, String::new());
             for (i, (p, _)) in eng.offs.all.iter().enumerate() {
                 let Some(name) = names.get(i) else { continue };
-                let Some(list) = samples.get(name).and_then(|v| v.as_array()) else { continue };
-                let idx: Vec<usize> = list.iter().map(|e| p.off + e[0].as_u64().unwrap_or(0) as usize).collect();
+                let Some(list) = samples.get(name).and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                let idx: Vec<usize> = list
+                    .iter()
+                    .map(|e| p.off + e[0].as_u64().unwrap_or(0) as usize)
+                    .collect();
                 let vals = eng.grad_at(&idx)?;
                 for (e, v) in list.iter().zip(vals) {
                     let r = e[1].as_f64().unwrap_or(0.0);
-                    let err = (v as f64 - r).abs() / (ref_norms[i] / (p.len as f64).sqrt()).max(1e-20);
+                    let err =
+                        (v as f64 - r).abs() / (ref_norms[i] / (p.len as f64).sqrt()).max(1e-20);
                     if err > worst.0 {
                         worst = (err, format!("{name}[{}] rust {v:.6e} ref {r:.6e}", e[0]));
                     }
                 }
             }
-            println!("worst sampled element (error / rms grad): {:.3e} {}", worst.0, worst.1);
+            println!(
+                "worst sampled element (error / rms grad): {:.3e} {}",
+                worst.0, worst.1
+            );
         }
         // One optimizer step, compared as per-parameter ||dw|| when the reference has one.
         if let (Some(lr), Some(dn)) = (rj["step_lr"].as_f64(), rj["dnorms"].as_array()) {
@@ -668,11 +792,17 @@ fn run_bench_v17(args: Args) -> Result<()> {
                     .sqrt();
                 let r = dn.get(i).and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
                 let name = names.get(i).cloned().unwrap_or_default();
-                worst.push(((d - r).abs() / r.abs().max(1e-20), format!("{name} rust {d:.6e} ref {r:.6e}")));
+                worst.push((
+                    (d - r).abs() / r.abs().max(1e-20),
+                    format!("{name} rust {d:.6e} ref {r:.6e}"),
+                ));
             }
             worst.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
             let bad = worst.iter().filter(|w| w.0 > 1e-3).count();
-            println!("|dw|: {bad} of {} parameters differ by more than 1e-3; worst:", worst.len());
+            println!(
+                "|dw|: {bad} of {} parameters differ by more than 1e-3; worst:",
+                worst.len()
+            );
             for w in worst.iter().take(5) {
                 println!("    {:.3e}  {}", w.0, w.1);
             }
@@ -680,8 +810,14 @@ fn run_bench_v17(args: Args) -> Result<()> {
                 .iter()
                 .enumerate()
                 .flat_map(|(k, &r)| {
-                    let (a, b) = (&eng.engram_table[r as usize * ed..(r as usize + 1) * ed], &e0[k * ed..(k + 1) * ed]);
-                    a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).collect::<Vec<_>>()
+                    let (a, b) = (
+                        &eng.engram_table[r as usize * ed..(r as usize + 1) * ed],
+                        &e0[k * ed..(k + 1) * ed],
+                    );
+                    a.iter()
+                        .zip(b)
+                        .map(|(x, y)| ((x - y) as f64).powi(2))
+                        .collect::<Vec<_>>()
                 })
                 .sum::<f64>()
                 .sqrt();
@@ -694,19 +830,34 @@ fn run_bench_v17(args: Args) -> Result<()> {
             if let Some(dir) = std::env::var_os("CROWDGPT_V17_SPK3_OUT") {
                 let dir = Path::new(&dir);
                 let ranges = eng.offs.spk3_ranges();
-                let (block, st) = delta::build_spk3_block(&eng.w_host, &params::FlatSafetensors::open(&model_path, V17_MODEL_NUMEL)?, &ranges, 0.0625)?;
+                let (block, st) = delta::build_spk3_block(
+                    &eng.w_host,
+                    &params::FlatSafetensors::open(&model_path, V17_MODEL_NUMEL)?,
+                    &ranges,
+                    0.0625,
+                )?;
                 std::fs::write(dir.join("spk3.bin"), &block)?;
                 let mut base = vec![0f32; eng.w_host.len()];
-                params::FlatSafetensors::open(&model_path, V17_MODEL_NUMEL)?.read_f32(0, &mut base)?;
-                let d: Vec<u8> = eng.w_host.iter().zip(&base).flat_map(|(w, b)| (w - b).to_le_bytes()).collect();
+                params::FlatSafetensors::open(&model_path, V17_MODEL_NUMEL)?
+                    .read_f32(0, &mut base)?;
+                let d: Vec<u8> = eng
+                    .w_host
+                    .iter()
+                    .zip(&base)
+                    .flat_map(|(w, b)| (w - b).to_le_bytes())
+                    .collect();
                 std::fs::write(dir.join("delta.f32"), d)?;
-                println!("spk3 block {} bytes, {} entries, mass sent {:.4}", block.len(), st.emitted, st.mass_sent / st.mass);
+                println!(
+                    "spk3 block {} bytes, {} entries, mass sent {:.4}",
+                    block.len(),
+                    st.emitted,
+                    st.mass_sent / st.mass
+                );
             }
         }
         return Ok(());
     }
 
-    let accum = args.accum.unwrap_or_else(|| ((131072.0f64 / nt as f64).round() as usize).max(1));
     let ls = 1.0f32 / accum as f32;
     let mut x = vec![0i32; nt];
     let mut y = vec![0i32; nt];
@@ -741,9 +892,11 @@ fn run_bench_v17(args: Args) -> Result<()> {
     }
     eng.gpu.sync()?;
     let micro = t0.elapsed().as_secs_f64() / args.steps.max(1) as f64;
-    let n_alloc = (backend::ALLOC_COUNT.load(std::sync::atomic::Ordering::Relaxed) - a0) / args.steps.max(1) as u64;
+    let n_alloc = (backend::ALLOC_COUNT.load(std::sync::atomic::Ordering::Relaxed) - a0)
+        / args.steps.max(1) as u64;
     let alloc_mb = (backend::ALLOC_BYTES.load(std::sync::atomic::Ordering::Relaxed) - b0) as f64
-        / args.steps.max(1) as f64 / 1048576.0;
+        / args.steps.max(1) as f64
+        / 1048576.0;
     eprintln!("allocations per micro-step: {n_alloc} ({alloc_mb:.0} MiB)");
     if !eng.prof.acc.is_empty() {
         let tot: f64 = eng.prof.acc.iter().map(|e| e.1).sum();
@@ -755,22 +908,105 @@ fn run_bench_v17(args: Args) -> Result<()> {
     }
     let (end, norm, finite) = eng.window_end_scaled(0, 0)?;
     let per_step = micro + end / accum as f64;
-    let tps = (args.batch * args.seq) as f64 / per_step;
+    let seconds = per_step * args.steps as f64;
+    let tokens = (args.steps * args.batch * args.seq) as f64;
+    let tps = if seconds > 0.0 { tokens / seconds } else { 0.0 };
+    let tokens_per_gpu_day = (tps * 86400.0) as u64;
+    // Measured allocator high-water mark (weights included) where the backend
+    // tracks it; otherwise the engine's own estimate.
+    let peak_reserved_gb = eng
+        .gpu
+        .peak_reserved_bytes()
+        .map(|b| b as usize)
+        .unwrap_or_else(|| eng.reserved_bytes()) as f64
+        / 1024.0f64.powi(3);
+    let round_steps = 500usize;
+    let round_seq = 2048usize;
+    let round_hours = round_steps as f64 * round_seq as f64 / tps.max(1e-9) / 3600.0;
+    let total_params = V17_MODEL_NUMEL
+        + if engram_path.is_some() {
+            cfg.engram_numel()
+        } else {
+            0
+        };
+    let kind = eng.gpu.kind();
+    let (backend_name, device_name) = match kind {
+        backend::BackendKind::Cuda => ("cuda", "cuda:0"),
+        backend::BackendKind::Rocm => ("rocm", "rocm:0"),
+        backend::BackendKind::Metal => ("mps", "mps:0"),
+    };
+    let ver = |k: backend::BackendKind| {
+        if kind == k {
+            json!(eng.gpu.backend_version())
+        } else {
+            serde_json::Value::Null
+        }
+    };
+    let layers = cfg.effective_layers();
+    let bf16 = precision == backend::Precision::Bf16;
+    // Same shape as the v1.6 benchmark (ng-throughput-1); v1.7-only values
+    // (gradNorm, finite, DeltaNet path, allocation counts) are extra fields.
     let result = json!({
         "schema": "ng-throughput-1",
         "engine": "crowdgpt-rs",
-        "model": "v1.7",
-        "precision": precision.label(),
-        "batch": args.batch,
-        "seq": args.seq,
-        "accum": accum,
-        "microStepSeconds": micro,
-        "optimizerSeconds": end,
-        "tokensPerSecond": tps,
-        "firstLoss": losses.first().copied().unwrap_or(0.0),
-        "lastLoss": losses.last().copied().unwrap_or(0.0),
-        "gradNorm": norm,
-        "finite": finite,
+        "device": device_name,
+        "backend": backend_name,
+        "torch": serde_json::Value::Null,
+        "hip": ver(backend::BackendKind::Rocm),
+        "cuda": ver(backend::BackendKind::Cuda),
+        "config": {
+            "seq": args.seq,
+            "batch": args.batch,
+            "preset": "real",
+            "layers": layers,
+            "trimmedLayers": 0,
+            "attention": "crowdgpt-rs",
+            "attentionPolicy": "manual",
+            "attentionTried": [],
+            "compile": "off",
+            "compiledBlocks": 0,
+            "gpuLayers": layers,
+            "headOnGpu": true,
+            "lossCheckpointing": true,
+            "checkpointing": true,
+            "weightDtype": precision.label(),
+            "model": "Crowd-v1.7",
+            "engram": engram_path.is_some(),
+            "deltanetPath": if eng.dn.aligned { "batched" } else { "streamed" },
+        },
+        "params": total_params,
+        "throughput": {
+            "steps": args.steps,
+            "batch": args.batch,
+            "seq": args.seq,
+            "accum": accum,
+            "microStepSeconds": round_to(micro, 6),
+            "windowEndSeconds": round_to(end, 6),
+            "seconds": round_to(seconds, 4),
+            "tokens": tokens as u64,
+            "tokensPerSecond": round_to(tps, 2),
+            "tokensPerGpuDay": tokens_per_gpu_day,
+            "peakReservedGb": round_to(peak_reserved_gb, 2),
+            "firstLoss": round_to(losses.first().copied().unwrap_or(0.0) as f64, 6),
+            "lastLoss": round_to(losses.last().copied().unwrap_or(0.0) as f64, 6),
+            "gradNorm": norm,
+            "finite": finite,
+            "allocationsPerMicroStep": n_alloc,
+            "allocatedMibPerMicroStep": round_to(alloc_mb, 1),
+            "autocast": {
+                "enabled": bf16,
+                "dtype": if bf16 { "torch.bfloat16" } else { "torch.float32" },
+            },
+            "lossChunk": cfg.chunked_ce_tokens,
+        },
+        "projection": {
+            "roundSteps": round_steps,
+            "roundSeq": round_seq,
+            "devices": 1,
+            "roundHours": round_to(round_hours, 2),
+            "tokensPerGpuDay": tokens_per_gpu_day,
+            "tokensPerDayAtThisSize": tokens_per_gpu_day,
+        },
     });
     let txt = serde_json::to_string_pretty(&result)?;
     println!("{txt}");
@@ -792,7 +1028,10 @@ pub fn run_dn_test(dir: &Path, b: usize, t: usize) -> Result<()> {
     let n = b * t * nh * hd;
     let nhh = b * t * nh;
     let raw = std::fs::read(dir.join("in.bin"))?;
-    let f: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    let f: Vec<f32> = raw
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
     let need = 5 * n + 2 * nhh + hd;
     if f.len() != need {
         bail!("in.bin has {} floats, expected {need}", f.len());
@@ -812,7 +1051,10 @@ pub fn run_dn_test(dir: &Path, b: usize, t: usize) -> Result<()> {
     let tmp = dev.alloc(n)?;
     let (dq, dk, dv, dg) = (dev.alloc(n)?, dev.alloc(n)?, dev.alloc(n)?, dev.alloc(n)?);
     let (dal, dbe, don) = (dev.alloc(nhh)?, dev.alloc(nhh)?, dev.alloc(hd)?);
-    let reps: usize = std::env::var("CROWDGPT_DN_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let reps: usize = std::env::var("CROWDGPT_DN_REPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
     let (mut tf, mut tb) = (0.0f64, 0.0f64);
     for r in 0..reps {
         for bf in [&dq, &dk, &dv, &dg, &dal, &dbe, &don] {
@@ -820,10 +1062,14 @@ pub fn run_dn_test(dir: &Path, b: usize, t: usize) -> Result<()> {
         }
         dev.sync()?;
         let t0 = Instant::now();
-        dn::dn_forward(&dev, &mut s, &cfg, &q, &k, &v, &g, &al, &be, &onw, &out, &tmp, false)?;
+        dn::dn_forward(
+            &dev, &mut s, &cfg, &q, &k, &v, &g, &al, &be, &onw, &out, &tmp, false,
+        )?;
         dev.sync()?;
         let t1 = Instant::now();
-        dn::dn_backward(&dev, &mut s, &cfg, &dout, &onw, &dq, &dk, &dv, &dg, &dal, &dbe, &don, false)?;
+        dn::dn_backward(
+            &dev, &mut s, &cfg, &dout, &onw, &dq, &dk, &dv, &dg, &dal, &dbe, &don, false,
+        )?;
         dev.sync()?;
         if r > 0 || reps == 1 {
             tf += (t1 - t0).as_secs_f64();
@@ -831,7 +1077,11 @@ pub fn run_dn_test(dir: &Path, b: usize, t: usize) -> Result<()> {
         }
     }
     let k_eff = if reps > 1 { reps - 1 } else { 1 } as f64;
-    println!("dn_forward {:.1} ms, dn_backward {:.1} ms", tf / k_eff * 1e3, tb / k_eff * 1e3);
+    println!(
+        "dn_forward {:.1} ms, dn_backward {:.1} ms",
+        tf / k_eff * 1e3,
+        tb / k_eff * 1e3
+    );
     let mut res: Vec<f32> = Vec::new();
     for bf in [&out, &dq, &dk, &dv, &dg, &dal, &dbe, &don] {
         res.extend(dev.clone_dtoh(bf)?);

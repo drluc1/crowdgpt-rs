@@ -73,10 +73,10 @@ pub fn interruptible_sleep(secs: f64, hb: Option<&Heartbeat>) -> bool {
     let whole = secs.floor() as u64;
     let frac = secs - whole as f64;
     for _ in 0..whole {
-        if let Some(h) = hb {
-            if h.should_stop() {
-                return false;
-            }
+        if let Some(h) = hb
+            && h.should_stop()
+        {
+            return false;
         }
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -156,10 +156,10 @@ pub fn post_json_with_retry(
             Ok(r) => {
                 if transient_codes.contains(&r.status) {
                     let mut wait_s: Option<f64> = None;
-                    if let Some(ra) = r.header("retry-after") {
-                        if let Ok(v) = ra.trim().parse::<i64>() {
-                            wait_s = Some((v.max(1)) as f64);
-                        }
+                    if let Some(ra) = r.header("retry-after")
+                        && let Ok(v) = ra.trim().parse::<i64>()
+                    {
+                        wait_s = Some((v.max(1)) as f64);
                     }
                     let wait = wait_s
                         .unwrap_or_else(|| (5.0 * 2f64.powi(transient_waits as i32)).min(60.0));
@@ -248,15 +248,15 @@ pub fn do_login(
 
 fn register_error_code(r: &HttpResponse) -> String {
     let mut detail = String::new();
-    if let Some(v) = r.json() {
-        if let Some(o) = v.as_object() {
-            detail = ["detail", "error", "code", "message"]
-                .iter()
-                .map(|k| o.get(*k).map(|v| v.to_string()).unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_ascii_lowercase();
-        }
+    if let Some(v) = r.json()
+        && let Some(o) = v.as_object()
+    {
+        detail = ["detail", "error", "code", "message"]
+            .iter()
+            .map(|k| o.get(*k).map(|v| v.to_string()).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
     }
     if detail.contains("username")
         && (detail.contains("exist") || detail.contains("taken") || detail.contains("already"))
@@ -466,6 +466,83 @@ fn display_value(v: &Value) -> String {
     }
 }
 
+/// Hand an assignment back to the coordinator (`POST /fl/task/release`), like
+/// the Python client's `_release_task_on_coordinator`. Only a confirmed
+/// release returns true; 409 means the coordinator already has our delta.
+pub fn release_task(
+    client: &Client,
+    token: Option<&str>,
+    tid: &str,
+    hb: Option<&Heartbeat>,
+) -> bool {
+    if tid.is_empty() {
+        return false;
+    }
+    let enc: String = tid
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    let headers = merge_headers(&client.base_headers(token), &client.hardware_headers());
+    let urls = orchestrator_urls(Some(&client.cfg.server));
+    let mut reason = String::from("no attempt");
+    for attempt in 0..3usize {
+        if attempt > 0 {
+            sleep_secs((1u64 << (attempt - 1)) as f64);
+        }
+        if hb.map(|h| h.should_stop()).unwrap_or(false) {
+            return false;
+        }
+        let url = format!(
+            "{}/fl/task/release?taskId={enc}",
+            urls[attempt % urls.len()]
+        );
+        match client
+            .http
+            .post(&url, &headers, &[], Some(Duration::from_secs(5)))
+        {
+            Ok(r) if r.status == 200 => {
+                match r
+                    .json()
+                    .and_then(|v| v.get("released").and_then(|b| b.as_bool()))
+                {
+                    Some(released) => {
+                        log_info(&format!(
+                            "Task {tid}: {}",
+                            if released {
+                                "released."
+                            } else {
+                                "no longer assigned."
+                            }
+                        ));
+                        return released;
+                    }
+                    None => reason = "invalid release response".into(),
+                }
+            }
+            Ok(r) if r.status == 409 => return false,
+            Ok(r) => {
+                reason = format!("HTTP {}", r.status);
+                if r.status != 408 && r.status != 429 && r.status < 500 {
+                    break;
+                }
+            }
+            // A timeout can follow a successful POST; repeating the same task
+            // id cannot release a newer assignment.
+            Err(e) => reason = e.to_string(),
+        }
+    }
+    log_warn(&format!(
+        "Could not confirm release of task {tid} ({reason})."
+    ));
+    false
+}
+
 pub fn fetch_task_metadata(
     client: &mut Client,
     token: Option<&str>,
@@ -595,10 +672,10 @@ pub fn fetch_task_metadata(
             let raw = &r.body;
             if raw.len() >= 4 {
                 let ml = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
-                if raw.len() >= 4 + ml {
-                    if let Ok(md) = serde_json::from_slice::<Value>(&raw[4..4 + ml]) {
-                        return Ok(Some(md));
-                    }
+                if raw.len() >= 4 + ml
+                    && let Ok(md) = serde_json::from_slice::<Value>(&raw[4..4 + ml])
+                {
+                    return Ok(Some(md));
                 }
             }
             log_warn("Invalid task metadata response");
@@ -679,10 +756,9 @@ fn stream_get_once(
                 if let Some(cl) = resp
                     .header("content-length")
                     .and_then(|v| v.trim().parse::<usize>().ok())
+                    && cl < 3_000_000_000
                 {
-                    if cl < 3_000_000_000 {
-                        body.reserve(cl);
-                    }
+                    body.reserve(cl);
                 }
                 use std::io::Read;
                 let mut reader = resp.into_reader();
@@ -1034,14 +1110,13 @@ impl Heartbeat {
                 if let Ok(rr) = self
                     .http
                     .get(&url, &self.headers, Some(Duration::from_secs(30)))
+                    && rr.status == 403
                 {
-                    if rr.status == 403 {
-                        let d = rr.detail();
-                        if !d.is_empty()
-                            && self.reject(&format!("coordinator rejected: HTTP 403 — {d}"))
-                        {
-                            detail = d;
-                        }
+                    let d = rr.detail();
+                    if !d.is_empty()
+                        && self.reject(&format!("coordinator rejected: HTTP 403 — {d}"))
+                    {
+                        detail = d;
                     }
                 }
                 if recorded {
@@ -1066,21 +1141,21 @@ impl Heartbeat {
                     }
                     return;
                 }
-                if rr.status == 200 {
-                    if let Some(st) = rr.json() {
-                        let cur = st.get("current_round").unwrap_or(&self.round);
-                        if cur != &self.round {
-                            self.end_round(&format!(
-                                "The coordinator moved on from round {}.",
-                                display_value(&self.round)
-                            ));
-                        } else if round_at_upload_cutoff(&st) {
-                            self.end_round(&format!(
-                                "Round {} reached the {}-minute upload cutoff.",
-                                display_value(&self.round),
-                                ROUND_UPLOAD_RESERVE_MIN
-                            ));
-                        }
+                if rr.status == 200
+                    && let Some(st) = rr.json()
+                {
+                    let cur = st.get("current_round").unwrap_or(&self.round);
+                    if cur != &self.round {
+                        self.end_round(&format!(
+                            "The coordinator moved on from round {}.",
+                            display_value(&self.round)
+                        ));
+                    } else if round_at_upload_cutoff(&st) {
+                        self.end_round(&format!(
+                            "Round {} reached the {}-minute upload cutoff.",
+                            display_value(&self.round),
+                            ROUND_UPLOAD_RESERVE_MIN
+                        ));
                     }
                 }
             }

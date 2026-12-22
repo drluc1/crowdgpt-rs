@@ -44,6 +44,10 @@ struct BlockCache {
     /// Free blocks by size.
     free: HashMap<usize, Vec<u64>>,
     cached_bytes: usize,
+    /// Sum of live block sizes, and the high-water mark of live + cached
+    /// (what PyTorch reports as reserved memory).
+    live_bytes: usize,
+    peak_reserved: usize,
     disabled: bool,
 }
 
@@ -105,7 +109,7 @@ impl CudaBackend {
             name,
             cc: (major, minor),
             pool: Arc::new(Mutex::new(BlockCache {
-                disabled: std::env::var_os("CROWDGPT_NO_ALLOC_CACHE").is_some(),
+                disabled: crate::env_flag("CROWDGPT_NO_ALLOC_CACHE"),
                 ..Default::default()
             })),
             bf16_cvt: None,
@@ -128,7 +132,9 @@ impl CudaBackend {
             match me.probe_bf16_gemm() {
                 Ok(()) => {}
                 Err(e) => {
-                    eprintln!("bf16 GEMM via cuBLAS unavailable ({e}); emulating bf16 with f32 SGEMM");
+                    eprintln!(
+                        "bf16 GEMM via cuBLAS unavailable ({e}); emulating bf16 with f32 SGEMM"
+                    );
                     me.bf16_cvt = None;
                 }
             }
@@ -161,6 +167,8 @@ impl CudaBackend {
             }
         };
         pool.live.insert(dptr, bytes);
+        pool.live_bytes += bytes;
+        pool.peak_reserved = pool.peak_reserved.max(pool.live_bytes + pool.cached_bytes);
         Ok(dptr)
     }
 
@@ -223,8 +231,16 @@ impl CudaBackend {
         // Elements spanned by each operand: rows * ld, minus the tail of the last row.
         let (a_rows, a_cols) = if op_a { (k, m) } else { (m, k) };
         let (b_rows, b_cols) = if op_b { (n, k) } else { (k, n) };
-        let a_n = if a_rows == 0 { 0 } else { (a_rows - 1) * lda + a_cols };
-        let b_n = if b_rows == 0 { 0 } else { (b_rows - 1) * ldb + b_cols };
+        let a_n = if a_rows == 0 {
+            0
+        } else {
+            (a_rows - 1) * lda + a_cols
+        };
+        let b_n = if b_rows == 0 {
+            0
+        } else {
+            (b_rows - 1) * ldb + b_cols
+        };
         let a_bytes = (a_n * 2).div_ceil(256) * 256;
         let scratch = self.raw_alloc(a_bytes + b_n * 2)?;
         let a16 = scratch;
@@ -291,7 +307,11 @@ impl CudaBackend {
         }
         let bytes = (m * k + k * n + m * n) * 4;
         let base = self.raw_alloc(bytes)?;
-        let (pa, pb, pc) = (base, base + (m * k * 4) as u64, base + ((m * k + k * n) * 4) as u64);
+        let (pa, pb, pc) = (
+            base,
+            base + (m * k * 4) as u64,
+            base + ((m * k + k * n) * 4) as u64,
+        );
         let mut got = vec![0f32; m * n];
         let res = (|| -> Result<()> {
             self.ctx.bind_to_thread().ok();
@@ -386,11 +406,33 @@ impl Backend for CudaBackend {
         c: &Buf,
         ldc: usize,
     ) -> Result<()> {
-        self.gemm_bf16_raw(op_a, op_b, m, n, k, alpha, a.ptr(), lda, b.ptr(), ldb, beta, c.ptr(), ldc)
+        self.gemm_bf16_raw(
+            op_a,
+            op_b,
+            m,
+            n,
+            k,
+            alpha,
+            a.ptr(),
+            lda,
+            b.ptr(),
+            ldb,
+            beta,
+            c.ptr(),
+            ldc,
+        )
     }
 
     fn version(&self) -> String {
-        "12.4".into()
+        // The cuBLAS library actually loaded (user-space CUDA, like
+        // torch.version.cuda), e.g. 120903 -> "12.9".
+        let mut v: i32 = 0;
+        let st = unsafe { blas_sys::cublasGetVersion_v2(*self.blas.handle(), &mut v) };
+        if st == blas_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS && v > 0 {
+            format!("{}.{}", v / 10000, (v % 10000) / 100)
+        } else {
+            "unknown".into()
+        }
     }
 
     fn alloc(&self, dev: &super::Device, bytes: usize) -> Result<Buf> {
@@ -399,7 +441,14 @@ impl Backend for CudaBackend {
         let want = bytes.max(4);
         let dptr = self.raw_alloc(want)?;
         let bytes = want.div_ceil(512) * 512;
-        Ok(Buf::from_parts(dev.clone(), dptr, bytes, 0, want / 4, Box::new(())))
+        Ok(Buf::from_parts(
+            dev.clone(),
+            dptr,
+            bytes,
+            0,
+            want / 4,
+            Box::new(()),
+        ))
     }
 
     fn make_ptr(&self, base: u64, offset: usize) -> u64 {
@@ -409,6 +458,9 @@ impl Backend for CudaBackend {
     fn free_raw(&self, ptr: u64) -> Result<()> {
         let mut pool = self.pool.lock().unwrap();
         let bytes = pool.live.remove(&ptr);
+        if let Some(b) = bytes {
+            pool.live_bytes -= b;
+        }
         if let (Some(bytes), false) = (bytes, pool.disabled) {
             pool.free.entry(bytes).or_default().push(ptr);
             pool.cached_bytes += bytes;
@@ -422,6 +474,16 @@ impl Backend for CudaBackend {
             }
         }
         Ok(())
+    }
+
+    fn peak_reserved_bytes(&self) -> Option<u64> {
+        self.pool.lock().ok().map(|p| p.peak_reserved as u64)
+    }
+
+    fn reset_peak_reserved(&self) {
+        if let Ok(mut p) = self.pool.lock() {
+            p.peak_reserved = p.live_bytes + p.cached_bytes;
+        }
     }
 
     fn trim_cache(&self) {

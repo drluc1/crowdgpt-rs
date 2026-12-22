@@ -13,9 +13,9 @@ use crate::client::{
     Client, HF_MODEL_REPO_ID, MAX_CACHED_REVISIONS, MAX_HF_CACHE_GB, STALE_BAK_AGE_SEC,
     STALE_PART_AGE_SEC, ensure_dir, log_info,
 };
-use crate::v17::{V17Config, V17_MODEL_NUMEL, task_is_v17};
 use crate::http::HttpClient;
 use crate::params::{EXPECTED_ENGRAM_NUMEL, EXPECTED_MODEL_NUMEL, FlatSafetensors};
+use crate::v17::{V17_MODEL_NUMEL, V17Config, task_is_v17};
 
 fn require_hf_url(url: &str, label: &str) -> Result<()> {
     let mut ok = false;
@@ -216,10 +216,10 @@ fn try_download(
     let resp = match req.call() {
         Ok(r) => r,
         Err(ureq::Error::Status(416, _r)) => {
-            if let Some(exp) = expected_size {
-                if done >= exp {
-                    return Ok(());
-                }
+            if let Some(exp) = expected_size
+                && done >= exp
+            {
+                return Ok(());
             }
             let _ = fs::remove_file(part);
             return Err(anyhow!("HTTP 416 unsatisfiable range"));
@@ -261,10 +261,10 @@ fn try_download(
         done += n as u64;
     }
     file.flush()?;
-    if let Some(exp) = expected_size {
-        if done != exp {
-            return Err(anyhow!("Size mismatch: got {done}, expected {exp}"));
-        }
+    if let Some(exp) = expected_size
+        && done != exp
+    {
+        return Err(anyhow!("Size mismatch: got {done}, expected {exp}"));
     }
     Ok(())
 }
@@ -398,17 +398,14 @@ pub fn fetch_weights_from_hf(
         }
         let (cid, hsize) = hf_head_identity(&client.http, url);
         let mut size = info_size(info).or(hsize);
-        if size.is_none() {
-            if let Ok(r) = client.http.head(url, &[], Some(Duration::from_secs(30))) {
-                if let Some(cl) = r
-                    .header("content-length")
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                {
-                    if cl > 0 {
-                        size = Some(cl);
-                    }
-                }
-            }
+        if size.is_none()
+            && let Ok(r) = client.http.head(url, &[], Some(Duration::from_secs(30)))
+            && let Some(cl) = r
+                .header("content-length")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+            && cl > 0
+        {
+            size = Some(cl);
         }
         let path = weight_blob_path(&client.state_dir, role, cid.as_deref(), size, revision);
         let cached = match fs::metadata(&path) {
