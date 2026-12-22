@@ -74,9 +74,10 @@ pub fn interruptible_sleep(secs: f64, hb: Option<&Heartbeat>) -> bool {
     let frac = secs - whole as f64;
     for _ in 0..whole {
         if let Some(h) = hb
-            && h.should_stop() {
-                return false;
-            }
+            && h.should_stop()
+        {
+            return false;
+        }
         std::thread::sleep(Duration::from_secs(1));
     }
     if frac > 0.0 {
@@ -156,9 +157,10 @@ pub fn post_json_with_retry(
                 if transient_codes.contains(&r.status) {
                     let mut wait_s: Option<f64> = None;
                     if let Some(ra) = r.header("retry-after")
-                        && let Ok(v) = ra.trim().parse::<i64>() {
-                            wait_s = Some((v.max(1)) as f64);
-                        }
+                        && let Ok(v) = ra.trim().parse::<i64>()
+                    {
+                        wait_s = Some((v.max(1)) as f64);
+                    }
                     let wait = wait_s
                         .unwrap_or_else(|| (5.0 * 2f64.powi(transient_waits as i32)).min(60.0));
                     if total_waited + wait > limit_s {
@@ -247,14 +249,15 @@ pub fn do_login(
 fn register_error_code(r: &HttpResponse) -> String {
     let mut detail = String::new();
     if let Some(v) = r.json()
-        && let Some(o) = v.as_object() {
-            detail = ["detail", "error", "code", "message"]
-                .iter()
-                .map(|k| o.get(*k).map(|v| v.to_string()).unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_ascii_lowercase();
-        }
+        && let Some(o) = v.as_object()
+    {
+        detail = ["detail", "error", "code", "message"]
+            .iter()
+            .map(|k| o.get(*k).map(|v| v.to_string()).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+    }
     if detail.contains("username")
         && (detail.contains("exist") || detail.contains("taken") || detail.contains("already"))
     {
@@ -466,7 +469,12 @@ fn display_value(v: &Value) -> String {
 /// Hand an assignment back to the coordinator (`POST /fl/task/release`), like
 /// the Python client's `_release_task_on_coordinator`. Only a confirmed
 /// release returns true; 409 means the coordinator already has our delta.
-pub fn release_task(client: &Client, token: Option<&str>, tid: &str, hb: Option<&Heartbeat>) -> bool {
+pub fn release_task(
+    client: &Client,
+    token: Option<&str>,
+    tid: &str,
+    hb: Option<&Heartbeat>,
+) -> bool {
     if tid.is_empty() {
         return false;
     }
@@ -490,14 +498,27 @@ pub fn release_task(client: &Client, token: Option<&str>, tid: &str, hb: Option<
         if hb.map(|h| h.should_stop()).unwrap_or(false) {
             return false;
         }
-        let url = format!("{}/fl/task/release?taskId={enc}", urls[attempt % urls.len()]);
-        match client.http.post(&url, &headers, &[], Some(Duration::from_secs(5))) {
+        let url = format!(
+            "{}/fl/task/release?taskId={enc}",
+            urls[attempt % urls.len()]
+        );
+        match client
+            .http
+            .post(&url, &headers, &[], Some(Duration::from_secs(5)))
+        {
             Ok(r) if r.status == 200 => {
-                match r.json().and_then(|v| v.get("released").and_then(|b| b.as_bool())) {
+                match r
+                    .json()
+                    .and_then(|v| v.get("released").and_then(|b| b.as_bool()))
+                {
                     Some(released) => {
                         log_info(&format!(
                             "Task {tid}: {}",
-                            if released { "released." } else { "no longer assigned." }
+                            if released {
+                                "released."
+                            } else {
+                                "no longer assigned."
+                            }
                         ));
                         return released;
                     }
@@ -516,10 +537,11 @@ pub fn release_task(client: &Client, token: Option<&str>, tid: &str, hb: Option<
             Err(e) => reason = e.to_string(),
         }
     }
-    log_warn(&format!("Could not confirm release of task {tid} ({reason})."));
+    log_warn(&format!(
+        "Could not confirm release of task {tid} ({reason})."
+    ));
     false
 }
-
 
 pub fn fetch_task_metadata(
     client: &mut Client,
@@ -651,9 +673,10 @@ pub fn fetch_task_metadata(
             if raw.len() >= 4 {
                 let ml = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
                 if raw.len() >= 4 + ml
-                    && let Ok(md) = serde_json::from_slice::<Value>(&raw[4..4 + ml]) {
-                        return Ok(Some(md));
-                    }
+                    && let Ok(md) = serde_json::from_slice::<Value>(&raw[4..4 + ml])
+                {
+                    return Ok(Some(md));
+                }
             }
             log_warn("Invalid task metadata response");
             sleep_secs(10.0);
@@ -733,9 +756,10 @@ fn stream_get_once(
                 if let Some(cl) = resp
                     .header("content-length")
                     .and_then(|v| v.trim().parse::<usize>().ok())
-                    && cl < 3_000_000_000 {
-                        body.reserve(cl);
-                    }
+                    && cl < 3_000_000_000
+                {
+                    body.reserve(cl);
+                }
                 use std::io::Read;
                 let mut reader = resp.into_reader();
                 let mut buf = vec![0u8; 1024 * 1024];
@@ -1086,14 +1110,15 @@ impl Heartbeat {
                 if let Ok(rr) = self
                     .http
                     .get(&url, &self.headers, Some(Duration::from_secs(30)))
-                    && rr.status == 403 {
-                        let d = rr.detail();
-                        if !d.is_empty()
-                            && self.reject(&format!("coordinator rejected: HTTP 403 — {d}"))
-                        {
-                            detail = d;
-                        }
+                    && rr.status == 403
+                {
+                    let d = rr.detail();
+                    if !d.is_empty()
+                        && self.reject(&format!("coordinator rejected: HTTP 403 — {d}"))
+                    {
+                        detail = d;
                     }
+                }
                 if recorded {
                     self.log_refusal(&detail);
                 }
@@ -1117,21 +1142,22 @@ impl Heartbeat {
                     return;
                 }
                 if rr.status == 200
-                    && let Some(st) = rr.json() {
-                        let cur = st.get("current_round").unwrap_or(&self.round);
-                        if cur != &self.round {
-                            self.end_round(&format!(
-                                "The coordinator moved on from round {}.",
-                                display_value(&self.round)
-                            ));
-                        } else if round_at_upload_cutoff(&st) {
-                            self.end_round(&format!(
-                                "Round {} reached the {}-minute upload cutoff.",
-                                display_value(&self.round),
-                                ROUND_UPLOAD_RESERVE_MIN
-                            ));
-                        }
+                    && let Some(st) = rr.json()
+                {
+                    let cur = st.get("current_round").unwrap_or(&self.round);
+                    if cur != &self.round {
+                        self.end_round(&format!(
+                            "The coordinator moved on from round {}.",
+                            display_value(&self.round)
+                        ));
+                    } else if round_at_upload_cutoff(&st) {
+                        self.end_round(&format!(
+                            "Round {} reached the {}-minute upload cutoff.",
+                            display_value(&self.round),
+                            ROUND_UPLOAD_RESERVE_MIN
+                        ));
                     }
+                }
             }
             self.wait_15();
         }

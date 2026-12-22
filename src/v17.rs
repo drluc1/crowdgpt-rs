@@ -111,7 +111,10 @@ fn j_f32(v: Option<&Value>, d: f32) -> f32 {
 fn j_bool(v: Option<&Value>, d: bool) -> bool {
     v.and_then(|x| {
         x.as_bool()
-            .or_else(|| x.as_str().map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")))
+            .or_else(|| {
+                x.as_str()
+                    .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            })
             .or_else(|| x.as_u64().map(|u| u != 0))
     })
     .unwrap_or(d)
@@ -138,9 +141,10 @@ pub fn is_v17_cfg(v: &Value) -> bool {
 /// Detect v1.7 from task metadata (`modelConfig` or the metadata itself).
 pub fn task_is_v17(md: &Value) -> bool {
     if let Some(mc) = md.get("modelConfig")
-        && is_v17_cfg(mc) {
-            return true;
-        }
+        && is_v17_cfg(mc)
+    {
+        return true;
+    }
     is_v17_cfg(md)
 }
 
@@ -168,7 +172,8 @@ impl V17Config {
             c.use_loop_film = j_bool(o.get("useLoopFilm"), c.use_loop_film);
             c.use_value_residual = j_bool(o.get("useValueResidual"), c.use_value_residual);
             c.use_deltanet = j_bool(o.get("useDeltanet"), c.use_deltanet);
-            c.deltanet_full_every = j_usize(o.get("deltanetFullEvery"), c.deltanet_full_every).max(1);
+            c.deltanet_full_every =
+                j_usize(o.get("deltanetFullEvery"), c.deltanet_full_every).max(1);
             c.deltanet_chunk = j_usize(o.get("deltanetChunkSize"), c.deltanet_chunk).max(16);
             c.mtp_weight = j_f32(o.get("mtpWeight"), c.mtp_weight);
             c.z_loss_weight = j_f32(o.get("zLossWeight"), c.z_loss_weight);
@@ -180,9 +185,11 @@ impl V17Config {
             c.weight_tying = j_bool(o.get("weightTying"), c.weight_tying);
         }
         if let Some(gb) = md.get("engramParams").and_then(|v| v.as_u64())
-            && c.engram_buckets > 0 && (gb as usize) == c.engram_buckets * c.engram_dim {
-                // consistent
-            }
+            && c.engram_buckets > 0
+            && (gb as usize) == c.engram_buckets * c.engram_dim
+        {
+            // consistent
+        }
         c
     }
 
@@ -258,8 +265,7 @@ pub struct V17BlockOffsets {
     pub down_w: P,
 }
 
-impl V17BlockOffsets {
-}
+impl V17BlockOffsets {}
 
 #[derive(Clone, Debug)]
 pub struct V17Offsets {
@@ -304,16 +310,15 @@ impl V17Offsets {
         let embed = push(cfg.vocab * d, false);
 
         let build_block = |kind: V17BlockKind,
-                               is_core: bool,
-                               accept_vres: bool,
-                               use_dn: bool,
-                               push: &mut dyn FnMut(usize, bool) -> P|
+                           is_core: bool,
+                           accept_vres: bool,
+                           use_dn: bool,
+                           push: &mut dyn FnMut(usize, bool) -> P|
          -> V17BlockOffsets {
             let has_film = is_core && cfg.use_loop_film;
             let use_deltanet = use_dn && cfg.use_deltanet;
             let has_qk_norm = !use_deltanet && cfg.qk_norm;
-            let accept_value_residual =
-                accept_vres && cfg.use_value_residual && !use_deltanet;
+            let accept_value_residual = accept_vres && cfg.use_value_residual && !use_deltanet;
 
             // Direct parameters first (named_parameters order).
             let loop_film_attn = if has_film {
@@ -582,9 +587,7 @@ mod tests {
 
     #[test]
     fn detects_v17_metadata() {
-        assert!(
-            is_v17_cfg(&serde_json::json!({"architecture": "CrowdV17"}))
-        );
+        assert!(is_v17_cfg(&serde_json::json!({"architecture": "CrowdV17"})));
         assert!(is_v17_cfg(&serde_json::json!({"modelVersion": "v1.7"})));
         assert!(!is_v17_cfg(&serde_json::json!({"architecture": "SotaGPT"})));
         assert!(task_is_v17(&serde_json::json!({

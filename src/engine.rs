@@ -534,9 +534,10 @@ impl Engine {
             let need_gb = (VOCAB * DIM * 4) as f64 / 1024.0f64.powi(3);
             let (free_gb, _) = dev.mem_info_gb();
             if free_gb > need_gb + 0.75
-                && let Ok(b) = dev.alloc(VOCAB * DIM) {
-                    scratch.wte_bf16 = Some(b);
-                }
+                && let Ok(b) = dev.alloc(VOCAB * DIM)
+            {
+                scratch.wte_bf16 = Some(b);
+            }
         }
         Ok(Self {
             gpu: dev,

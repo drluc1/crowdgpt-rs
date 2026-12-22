@@ -591,7 +591,12 @@ impl Device {
         }
         if crate::env_flag("CROWDGPT_TRACE_ALLOC") && len >= (1 << 20) {
             let loc = std::panic::Location::caller();
-            eprintln!("[alloc] {:>9.1} MiB {}:{}", len as f64 * 4.0 / 1048576.0, loc.file(), loc.line());
+            eprintln!(
+                "[alloc] {:>9.1} MiB {}:{}",
+                len as f64 * 4.0 / 1048576.0,
+                loc.file(),
+                loc.line()
+            );
         }
         let mut b = Buf::alloc(self, len)?;
         self.memset_zero(&b)?;

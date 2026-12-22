@@ -620,9 +620,7 @@ pub fn build_spk3_block(
         let size = size as usize;
         base_buf.resize(size, 0.0);
         base.read_f32(start, &mut base_buf)?;
-        let delta: Vec<f32> = (0..size)
-            .map(|i| w_host[start + i] - base_buf[i])
-            .collect();
+        let delta: Vec<f32> = (0..size).map(|i| w_host[start + i] - base_buf[i]).collect();
         all_abs += delta.iter().map(|&v| (v as f64).abs()).sum::<f64>();
         controls_abs += delta.iter().map(|&v| (v as f64).abs()).sum::<f64>();
         controls.extend_from_slice(&delta);
@@ -745,14 +743,15 @@ pub fn select_topk(delta: &[f32], cfg: &SparseConfig) -> (Vec<u32>, Vec<u16>) {
                 val_bits: v.to_bits(),
             }));
         } else if let Some(std::cmp::Reverse(min)) = heap.peek()
-            && ab > min.abs_bits {
-                heap.pop();
-                heap.push(std::cmp::Reverse(HeapEntry {
-                    abs_bits: ab,
-                    idx: i as u32,
-                    val_bits: v.to_bits(),
-                }));
-            }
+            && ab > min.abs_bits
+        {
+            heap.pop();
+            heap.push(std::cmp::Reverse(HeapEntry {
+                abs_bits: ab,
+                idx: i as u32,
+                val_bits: v.to_bits(),
+            }));
+        }
     }
     let entries: Vec<HeapEntry> = heap.into_iter().map(|r| r.0).collect();
     let mut idx: Vec<u32> = entries.iter().map(|e| e.idx).collect();
@@ -1227,7 +1226,10 @@ mod tests {
     #[test]
     fn spk3_block_size_matches_reference() {
         assert_eq!(SPK3_PREFIX, 606_764);
-        assert_eq!(spk3_block_bytes(), 606_764 + 24 + 161_352 * (256 * 2 + 64 + 8));
+        assert_eq!(
+            spk3_block_bytes(),
+            606_764 + 24 + 161_352 * (256 * 2 + 64 + 8)
+        );
     }
 
     #[test]
@@ -1242,7 +1244,10 @@ mod tests {
             assert!(src + len <= SPK3_COMPACT);
             if is_control {
                 controls += len;
-                assert_eq!(len, ranges.iter().find(|(s, _)| *s as usize == fs).unwrap().1 as usize);
+                assert_eq!(
+                    len,
+                    ranges.iter().find(|(s, _)| *s as usize == fs).unwrap().1 as usize
+                );
             } else {
                 assert_eq!(src, compact);
                 compact += len;

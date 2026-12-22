@@ -63,14 +63,9 @@ impl StreamingShardDataset {
         let chunk_size = Self::discover(&http, repo_id, ci, &mut fmt)?;
         let mut sub_size = ss.max(1);
         if cohort_mode {
-            sub_size = Self::cohort_slice_bytes(
-                ss as u64,
-                chunk_size,
-                tps as u64,
-                steps,
-                bs,
-                token_bytes,
-            ) as usize;
+            sub_size =
+                Self::cohort_slice_bytes(ss as u64, chunk_size, tps as u64, steps, bs, token_bytes)
+                    as usize;
         }
         let n_slices = (chunk_size / sub_size as u64).max(1);
         let off = (slot as u64 % n_slices) * sub_size as u64;

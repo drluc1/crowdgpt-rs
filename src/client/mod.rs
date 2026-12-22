@@ -171,9 +171,10 @@ pub fn default_state_dir() -> PathBuf {
     if let Some(v) = std::env::var_os("CROWDGPT_STATE_DIR") {
         let p = PathBuf::from(v);
         if let Ok(rest) = p.strip_prefix("~")
-            && let Some(home) = std::env::var_os("HOME") {
-                return Path::new(&home).join(rest);
-            }
+            && let Some(home) = std::env::var_os("HOME")
+        {
+            return Path::new(&home).join(rest);
+        }
         return p;
     }
     if let Some(home) = std::env::var_os("HOME") {
@@ -257,9 +258,10 @@ pub(crate) fn load_saved_auth(state_dir: &Path) -> Option<SavedAuth> {
 fn random_hex16() -> String {
     let mut bytes = [0u8; 8];
     if let Ok(mut f) = File::open("/dev/urandom")
-        && f.read_exact(&mut bytes).is_ok() {
-            return bytes.iter().map(|b| format!("{b:02x}")).collect();
-        }
+        && f.read_exact(&mut bytes).is_ok()
+    {
+        return bytes.iter().map(|b| format!("{b:02x}")).collect();
+    }
     static CTR: AtomicU64 = AtomicU64::new(0);
     let n = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -323,9 +325,11 @@ pub(crate) fn load_or_create_device_id(state_dir: &Path) -> String {
 pub(crate) fn load_throughput(state_dir: &Path) -> Value {
     let path = state_dir.join("throughput.json");
     if let Some(v) = read_json(&path)
-        && v.is_object() && v.get("devices").map(|d| d.is_object()).unwrap_or(false) {
-            return v;
-        }
+        && v.is_object()
+        && v.get("devices").map(|d| d.is_object()).unwrap_or(false)
+    {
+        return v;
+    }
     json!({"devices": {}})
 }
 
@@ -428,7 +432,12 @@ pub(crate) fn estimate_vram_bytes(bs: usize, sl: usize, u8: bool) -> u64 {
 }
 
 /// Conservative VRAM estimate for Crowd-v1.7 (mirrors the Python planner).
-pub(crate) fn estimate_vram_bytes_v17(bs: usize, sl: usize, u8: bool, cfg: &crate::v17::V17Config) -> u64 {
+pub(crate) fn estimate_vram_bytes_v17(
+    bs: usize,
+    sl: usize,
+    u8: bool,
+    cfg: &crate::v17::V17Config,
+) -> u64 {
     let dim = cfg.dim as u64;
     let vocab = cfg.vocab as u64;
     let d_ff = cfg.mlp_hidden as u64;
@@ -514,9 +523,11 @@ impl Client {
         };
         for (mode, v) in dev {
             if let Some(r) = v.get("tok_s").and_then(|x| x.as_f64())
-                && r.is_finite() && r > 0.0 {
-                    out.insert(mode.clone(), r);
-                }
+                && r.is_finite()
+                && r > 0.0
+            {
+                out.insert(mode.clone(), r);
+            }
         }
         out
     }
@@ -910,12 +921,14 @@ pub fn run_client(cfg: ClientConfig) -> Result<i32> {
             .round()
             / 100.0;
     let unified = is_unified_memory((total_gb * 1024.0f64.powi(3)) as u64);
-    if backend_kind == BackendKind::Rocm && !unified
+    if backend_kind == BackendKind::Rocm
+        && !unified
         && let Ok(frac) = std::env::var("CROWDGPT_ROCM_VRAM_FRACTION")
-            && let Ok(f) = frac.trim().parse::<f64>()
-                && (0.5..=1.0).contains(&f) {
-                    budget_gb = (budget_gb * f * 100.0).round() / 100.0;
-                }
+        && let Ok(f) = frac.trim().parse::<f64>()
+        && (0.5..=1.0).contains(&f)
+    {
+        budget_gb = (budget_gb * f * 100.0).round() / 100.0;
+    }
     if cfg.vram_gb > 0.0 {
         budget_gb = (budget_gb.min(cfg.vram_gb) * 100.0).round() / 100.0;
     }

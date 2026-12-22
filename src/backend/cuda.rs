@@ -198,7 +198,14 @@ impl Backend for CudaBackend {
         pool.live_bytes += bytes;
         pool.peak_reserved = pool.peak_reserved.max(pool.live_bytes + pool.cached_bytes);
         drop(pool);
-        Ok(Buf::from_parts(dev.clone(), dptr, bytes, 0, want / 4, Box::new(())))
+        Ok(Buf::from_parts(
+            dev.clone(),
+            dptr,
+            bytes,
+            0,
+            want / 4,
+            Box::new(()),
+        ))
     }
 
     fn make_ptr(&self, base: u64, offset: usize) -> u64 {

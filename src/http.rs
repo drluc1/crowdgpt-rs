@@ -56,12 +56,13 @@ impl HttpResponse {
         }
         let lower = out.trim_start().to_ascii_lowercase();
         if (lower.starts_with("<!doctype") || lower.starts_with("<html"))
-            && let (Some(a), Some(b)) = (lower.find("<title"), out.rfind("</title>")) {
-                let open_end = out[a..].find('>').map(|p| a + p + 1).unwrap_or(0);
-                if open_end > 0 && open_end <= b {
-                    out = out[open_end..b].to_string();
-                }
+            && let (Some(a), Some(b)) = (lower.find("<title"), out.rfind("</title>"))
+        {
+            let open_end = out[a..].find('>').map(|p| a + p + 1).unwrap_or(0);
+            if open_end > 0 && open_end <= b {
+                out = out[open_end..b].to_string();
             }
+        }
         let redacted = redact_ids(&out);
         let clean: Vec<&str> = redacted.split_whitespace().collect();
         let mut s = clean.join(" ");
