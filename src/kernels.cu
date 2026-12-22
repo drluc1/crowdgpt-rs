@@ -231,6 +231,27 @@ extern "C" __global__ void k_copy_round_bf16(float* dst, const float* src, long 
         for (long long j = i; j < n; j += stride) dst[j] = bf16_rne(src[j]);
     }
 }
+// out[b] = transpose(in[b]): in[b] is rows x cols with row stride ld_in, out[b]
+// is cols x rows, packed. Used by the GEMM autotuner to change an operand's
+// layout. Grid (ceil(cols/32), ceil(rows/32), batch), block (32, 8).
+extern "C" __global__ void k_transpose_f32(float* out, const float* in, int rows, int cols,
+                                           long long ld_in, long long stride_in, long long stride_out) {
+    __shared__ float tile[32][33];
+    const float* src = in + (long long)blockIdx.z * stride_in;
+    float* dst = out + (long long)blockIdx.z * stride_out;
+    int c0 = blockIdx.x * 32, r0 = blockIdx.y * 32;
+    int tx = threadIdx.x, ty = threadIdx.y;
+    for (int j = ty; j < 32; j += 8) {
+        int r = r0 + j, c = c0 + tx;
+        if (r < rows && c < cols) tile[j][tx] = src[(long long)r * ld_in + c];
+    }
+    __syncthreads();
+    for (int j = ty; j < 32; j += 8) {
+        int c = c0 + j, r = r0 + tx;
+        if (c < cols && r < rows) dst[(long long)c * rows + r] = tile[tx][j];
+    }
+}
+
 // Packed bf16 operands for the tensor-core GEMM: dst[i] = bf16_rne(src[i]) as
 // raw bf16 bits. On a value that is already bf16 this is exact truncation.
 extern "C" __global__ void k_f32_to_bf16_bits(unsigned short* dst, const float* src, long long n) {

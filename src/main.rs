@@ -400,6 +400,7 @@ fn run_bench(args: Args) -> Result<()> {
     }
 
     eng.gpu.sync()?;
+    eng.gpu.kprof_reset();
     let t0 = Instant::now();
     let mut losses = Vec::with_capacity(args.steps);
     for _ in 0..args.steps {
@@ -409,8 +410,11 @@ fn run_bench(args: Args) -> Result<()> {
     }
     eng.gpu.sync()?;
     let micro = t0.elapsed().as_secs_f64() / args.steps.max(1) as f64;
+    eng.gpu
+        .kprof_report("micro-step", args.steps, micro * args.steps as f64);
 
     let (end, norm, finite) = eng.window_end()?;
+    eng.gpu.kprof_report("window end (optimizer)", 1, end);
     if args.debug {
         eprintln!("window_end {:.6}s norm {:.6} finite {}", end, norm, finite);
     }
@@ -882,6 +886,7 @@ fn run_bench_v17(args: Args) -> Result<()> {
         eprintln!("warmup window_end {s:.3}s norm {n:.6} finite {f}");
     }
     eng.gpu.sync()?;
+    eng.gpu.kprof_reset();
     let t0 = Instant::now();
     let a0 = backend::ALLOC_COUNT.load(std::sync::atomic::Ordering::Relaxed);
     let b0 = backend::ALLOC_BYTES.load(std::sync::atomic::Ordering::Relaxed);
@@ -898,6 +903,8 @@ fn run_bench_v17(args: Args) -> Result<()> {
         / args.steps.max(1) as f64
         / 1048576.0;
     eprintln!("allocations per micro-step: {n_alloc} ({alloc_mb:.0} MiB)");
+    eng.gpu
+        .kprof_report("micro-step", args.steps, micro * args.steps as f64);
     if !eng.prof.acc.is_empty() {
         let tot: f64 = eng.prof.acc.iter().map(|e| e.1).sum();
         eprintln!("phase times per micro-step (synced):");
@@ -907,6 +914,7 @@ fn run_bench_v17(args: Args) -> Result<()> {
         }
     }
     let (end, norm, finite) = eng.window_end_scaled(0, 0)?;
+    eng.gpu.kprof_report("window end (optimizer)", 1, end);
     let per_step = micro + end / accum as f64;
     let seconds = per_step * args.steps as f64;
     let tokens = (args.steps * args.batch * args.seq) as f64;

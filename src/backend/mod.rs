@@ -356,6 +356,11 @@ pub trait Backend: Send + Sync {
     }
     /// Restart the high-water mark from the current reservation.
     fn reset_peak_reserved(&self) {}
+    /// `CROWDGPT_KPROF`: per-key (calls, total GPU ms) since the last call,
+    /// slowest first; `None` when profiling is off or unsupported.
+    fn kprof_take(&self) -> Option<Vec<(String, u64, f64)>> {
+        None
+    }
 
     fn launch(
         &self,
@@ -706,6 +711,58 @@ impl Device {
     /// See [`Backend::reset_peak_reserved`].
     pub fn reset_peak_reserved(&self) {
         self.inner.reset_peak_reserved()
+    }
+
+    /// Drop the kernel timings gathered so far (`CROWDGPT_KPROF`).
+    pub fn kprof_reset(&self) {
+        let _ = self.inner.kprof_take();
+    }
+
+    /// Print the kernel timings gathered since the last reset, divided by
+    /// `per` (e.g. the number of timed micro-steps), to stderr.
+    pub fn kprof_report(&self, title: &str, per: usize, wall_s: f64) {
+        let Some(rows) = self.inner.kprof_take() else {
+            return;
+        };
+        let per = per.max(1) as f64;
+        let total: f64 = rows.iter().map(|r| r.2).sum();
+        eprintln!(
+            "kernel profile: {title} (per step: GPU busy {:.1} ms of {:.1} ms wall)",
+            total / per,
+            wall_s * 1e3 / per
+        );
+        eprintln!(
+            "  {:>9} {:>6} {:>8} {:>9}  kernel",
+            "ms/step", "%", "calls", "us/call"
+        );
+        let mut by_kind: std::collections::BTreeMap<String, f64> = Default::default();
+        for (k, n, ms) in &rows {
+            let kind = k.split_whitespace().next().unwrap_or("").to_string();
+            *by_kind
+                .entry(if kind.starts_with("sgemm") || kind.starts_with("gemm") {
+                    kind
+                } else {
+                    "other kernels".into()
+                })
+                .or_default() += ms;
+            if *ms / total < 0.002 {
+                continue;
+            }
+            eprintln!(
+                "  {:9.2} {:5.1}% {:8.0} {:9.1}  {k}",
+                ms / per,
+                ms / total * 100.0,
+                *n as f64 / per,
+                ms * 1e3 / *n as f64
+            );
+        }
+        for (k, ms) in by_kind {
+            eprintln!(
+                "  total {k}: {:.1} ms/step ({:.1}%)",
+                ms / per,
+                ms / total * 100.0
+            );
+        }
     }
 
     /// (free GiB, total GiB)
