@@ -216,11 +216,10 @@ fn try_download(
     let resp = match req.call() {
         Ok(r) => r,
         Err(ureq::Error::Status(416, _r)) => {
-            if let Some(exp) = expected_size {
-                if done >= exp {
+            if let Some(exp) = expected_size
+                && done >= exp {
                     return Ok(());
                 }
-            }
             let _ = fs::remove_file(part);
             return Err(anyhow!("HTTP 416 unsatisfiable range"));
         }
@@ -261,11 +260,10 @@ fn try_download(
         done += n as u64;
     }
     file.flush()?;
-    if let Some(exp) = expected_size {
-        if done != exp {
+    if let Some(exp) = expected_size
+        && done != exp {
             return Err(anyhow!("Size mismatch: got {done}, expected {exp}"));
         }
-    }
     Ok(())
 }
 
@@ -398,18 +396,14 @@ pub fn fetch_weights_from_hf(
         }
         let (cid, hsize) = hf_head_identity(&client.http, url);
         let mut size = info_size(info).or(hsize);
-        if size.is_none() {
-            if let Ok(r) = client.http.head(url, &[], Some(Duration::from_secs(30))) {
-                if let Some(cl) = r
+        if size.is_none()
+            && let Ok(r) = client.http.head(url, &[], Some(Duration::from_secs(30)))
+                && let Some(cl) = r
                     .header("content-length")
                     .and_then(|v| v.trim().parse::<u64>().ok())
-                {
-                    if cl > 0 {
+                    && cl > 0 {
                         size = Some(cl);
                     }
-                }
-            }
-        }
         let path = weight_blob_path(&client.state_dir, role, cid.as_deref(), size, revision);
         let cached = match fs::metadata(&path) {
             Ok(md) => match size {

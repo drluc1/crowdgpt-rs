@@ -115,7 +115,7 @@ impl DnScratch {
     /// streamed path, which keeps one chunk.
     pub fn new(dev: &Device, cfg: &V17Config, b: usize, t: usize) -> Result<Self> {
         let cs = cfg.deltanet_chunk.min(t.max(1)).max(16);
-        let want_batched = t % cs == 0 && !crate::env_flag("CROWDGPT_DN_STREAMED");
+        let want_batched = t.is_multiple_of(cs) && !crate::env_flag("CROWDGPT_DN_STREAMED");
         if !want_batched {
             return Self::build(dev, cfg, b, t, false);
         }

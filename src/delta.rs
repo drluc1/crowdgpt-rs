@@ -488,7 +488,6 @@ pub const SPK3_META_BYTES: usize = 8; // <4s f4
 pub const SPK3_MODEL: usize = crate::v17::V17_MODEL_NUMEL;
 pub const SPK3_CONTROLS: usize = crate::v17::V17_CONTROLS_NUMEL;
 pub const SPK3_COMPACT: usize = crate::v17::V17_SPK3_COMPACT;
-pub const SPK3_MAX_CONTROL_SIZE: usize = crate::v17::V17_SPK3_MAX_CONTROL_SIZE;
 pub const SPK3_LAYOUT: &str = crate::v17::V17_SPK3_LAYOUT;
 pub const SPK3_SPAN_BYTES: usize = 124 * 8;
 pub const SPK3_PREFIX: usize = SPK3_META_BYTES + SPK3_SPAN_BYTES + 4 * SPK3_CONTROLS;
@@ -555,10 +554,11 @@ pub fn spk3_pack(ranges: &[(u32, u32)], controls: &[f32], compact: &[u8]) -> Res
 }
 
 /// Parse an SPK3 block: `(ranges, controls, scale, compact_slice)`.
-pub fn spk3_unpack<'a>(
-    raw: &'a [u8],
+#[cfg(test)]
+pub fn spk3_unpack(
+    raw: &[u8],
     model_size: usize,
-) -> Result<(Vec<(u32, u32)>, Vec<f32>, f32, &'a [u8])> {
+) -> Result<(Vec<(u32, u32)>, Vec<f32>, f32, &[u8])> {
     if model_size != SPK3_MODEL || raw.len() < SPK3_PREFIX {
         bail!("wrong SPK3 model or short prefix");
     }
@@ -744,8 +744,8 @@ pub fn select_topk(delta: &[f32], cfg: &SparseConfig) -> (Vec<u32>, Vec<u16>) {
                 idx: i as u32,
                 val_bits: v.to_bits(),
             }));
-        } else if let Some(std::cmp::Reverse(min)) = heap.peek() {
-            if ab > min.abs_bits {
+        } else if let Some(std::cmp::Reverse(min)) = heap.peek()
+            && ab > min.abs_bits {
                 heap.pop();
                 heap.push(std::cmp::Reverse(HeapEntry {
                     abs_bits: ab,
@@ -753,7 +753,6 @@ pub fn select_topk(delta: &[f32], cfg: &SparseConfig) -> (Vec<u32>, Vec<u16>) {
                     val_bits: v.to_bits(),
                 }));
             }
-        }
     }
     let entries: Vec<HeapEntry> = heap.into_iter().map(|r| r.0).collect();
     let mut idx: Vec<u32> = entries.iter().map(|e| e.idx).collect();
@@ -1129,6 +1128,26 @@ pub fn write_delta_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spk3_pack_unpack_roundtrip() {
+        let offs = crate::v17::V17Offsets::new(crate::v17::V17Config::default());
+        let ranges = offs.spk3_ranges();
+        let n: usize = ranges.iter().map(|&(_, s)| s as usize).sum();
+        let controls: Vec<f32> = (0..n).map(|i| (i as f32 * 0.37).sin()).collect();
+        let compact = vec![0xabu8, 0xcd, 0xef];
+        let block = spk3_pack(&ranges, &controls, &compact).unwrap();
+        assert_eq!(block.len(), SPK3_PREFIX + compact.len());
+        let (r2, c2, scale, tail) = spk3_unpack(&block, SPK3_MODEL).unwrap();
+        assert_eq!(r2, ranges);
+        assert_eq!(c2, controls);
+        assert_eq!(scale, 1.0);
+        assert_eq!(tail, &compact[..]);
+        let mut bad = block.clone();
+        bad[0] = b'X';
+        assert!(spk3_unpack(&bad, SPK3_MODEL).is_err());
+        assert!(spk3_pack(&ranges, &controls[1..], &compact).is_err());
+    }
 
     #[test]
     fn pack_2bit_bit_order() {

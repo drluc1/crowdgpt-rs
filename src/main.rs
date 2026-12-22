@@ -1,3 +1,8 @@
+// Kernel-launch wrappers take many scalar arguments by design.
+#![allow(clippy::too_many_arguments, clippy::type_complexity, clippy::needless_range_loop)]
+// Newer clippy only; its fix (`as_chunks`) does not compile with our `try_into`s.
+#![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
+
 mod backend;
 mod client;
 mod data;
@@ -147,11 +152,10 @@ struct Args {
 }
 
 fn expand_tilde(p: PathBuf) -> PathBuf {
-    if let Ok(s) = p.strip_prefix("~") {
-        if let Some(home) = std::env::var_os("HOME") {
+    if let Ok(s) = p.strip_prefix("~")
+        && let Some(home) = std::env::var_os("HOME") {
             return Path::new(&home).join(s);
         }
-    }
     p
 }
 
@@ -522,7 +526,7 @@ fn pick_blob(dir: &Path, prefix: &str, numel: usize) -> Result<PathBuf> {
             found.push((mt, entry.path()));
         }
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.sort_by_key(|e| std::cmp::Reverse(e.0));
     for (_, p) in found {
         if params::FlatSafetensors::open(&p, numel).is_ok() {
             return Ok(p);

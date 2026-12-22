@@ -73,11 +73,10 @@ pub fn interruptible_sleep(secs: f64, hb: Option<&Heartbeat>) -> bool {
     let whole = secs.floor() as u64;
     let frac = secs - whole as f64;
     for _ in 0..whole {
-        if let Some(h) = hb {
-            if h.should_stop() {
+        if let Some(h) = hb
+            && h.should_stop() {
                 return false;
             }
-        }
         std::thread::sleep(Duration::from_secs(1));
     }
     if frac > 0.0 {
@@ -156,11 +155,10 @@ pub fn post_json_with_retry(
             Ok(r) => {
                 if transient_codes.contains(&r.status) {
                     let mut wait_s: Option<f64> = None;
-                    if let Some(ra) = r.header("retry-after") {
-                        if let Ok(v) = ra.trim().parse::<i64>() {
+                    if let Some(ra) = r.header("retry-after")
+                        && let Ok(v) = ra.trim().parse::<i64>() {
                             wait_s = Some((v.max(1)) as f64);
                         }
-                    }
                     let wait = wait_s
                         .unwrap_or_else(|| (5.0 * 2f64.powi(transient_waits as i32)).min(60.0));
                     if total_waited + wait > limit_s {
@@ -248,8 +246,8 @@ pub fn do_login(
 
 fn register_error_code(r: &HttpResponse) -> String {
     let mut detail = String::new();
-    if let Some(v) = r.json() {
-        if let Some(o) = v.as_object() {
+    if let Some(v) = r.json()
+        && let Some(o) = v.as_object() {
             detail = ["detail", "error", "code", "message"]
                 .iter()
                 .map(|k| o.get(*k).map(|v| v.to_string()).unwrap_or_default())
@@ -257,7 +255,6 @@ fn register_error_code(r: &HttpResponse) -> String {
                 .join(" ")
                 .to_ascii_lowercase();
         }
-    }
     if detail.contains("username")
         && (detail.contains("exist") || detail.contains("taken") || detail.contains("already"))
     {
@@ -653,11 +650,10 @@ pub fn fetch_task_metadata(
             let raw = &r.body;
             if raw.len() >= 4 {
                 let ml = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
-                if raw.len() >= 4 + ml {
-                    if let Ok(md) = serde_json::from_slice::<Value>(&raw[4..4 + ml]) {
+                if raw.len() >= 4 + ml
+                    && let Ok(md) = serde_json::from_slice::<Value>(&raw[4..4 + ml]) {
                         return Ok(Some(md));
                     }
-                }
             }
             log_warn("Invalid task metadata response");
             sleep_secs(10.0);
@@ -737,11 +733,9 @@ fn stream_get_once(
                 if let Some(cl) = resp
                     .header("content-length")
                     .and_then(|v| v.trim().parse::<usize>().ok())
-                {
-                    if cl < 3_000_000_000 {
+                    && cl < 3_000_000_000 {
                         body.reserve(cl);
                     }
-                }
                 use std::io::Read;
                 let mut reader = resp.into_reader();
                 let mut buf = vec![0u8; 1024 * 1024];
@@ -1092,8 +1086,7 @@ impl Heartbeat {
                 if let Ok(rr) = self
                     .http
                     .get(&url, &self.headers, Some(Duration::from_secs(30)))
-                {
-                    if rr.status == 403 {
+                    && rr.status == 403 {
                         let d = rr.detail();
                         if !d.is_empty()
                             && self.reject(&format!("coordinator rejected: HTTP 403 — {d}"))
@@ -1101,7 +1094,6 @@ impl Heartbeat {
                             detail = d;
                         }
                     }
-                }
                 if recorded {
                     self.log_refusal(&detail);
                 }
@@ -1124,8 +1116,8 @@ impl Heartbeat {
                     }
                     return;
                 }
-                if rr.status == 200 {
-                    if let Some(st) = rr.json() {
+                if rr.status == 200
+                    && let Some(st) = rr.json() {
                         let cur = st.get("current_round").unwrap_or(&self.round);
                         if cur != &self.round {
                             self.end_round(&format!(
@@ -1140,7 +1132,6 @@ impl Heartbeat {
                             ));
                         }
                     }
-                }
             }
             self.wait_15();
         }

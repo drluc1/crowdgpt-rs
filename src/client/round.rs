@@ -66,7 +66,7 @@ impl TrainEngine {
                     e.micro_step(x, y, ls)?;
                     return Ok(e.last_ce);
                 }
-                if x.len() % rows != 0 || y.len() != x.len() {
+                if !x.len().is_multiple_of(rows) || y.len() != x.len() {
                     bail!("batch of {} tokens does not split into {rows} rows", x.len());
                 }
                 let n = x.len() / rows;
@@ -478,11 +478,10 @@ fn env_float_positive(name: &str, default: f64) -> f64 {
 }
 
 fn effective_codec(client: &Client) -> String {
-    if let Ok(v) = std::env::var("CROWDGPT_DELTA_CODEC") {
-        if !v.is_empty() {
+    if let Ok(v) = std::env::var("CROWDGPT_DELTA_CODEC")
+        && !v.is_empty() {
             return v.trim().to_ascii_lowercase();
         }
-    }
     match client.server_codec.codec.as_deref() {
         Some(c) if matches!(c, "off" | "sparse" | "ngd1") => c.to_string(),
         _ => "off".to_string(),
@@ -1307,11 +1306,10 @@ fn run_round_with_heartbeat(
             if micro_step >= cohort_steps {
                 break;
             }
-        } else if let Some(dl) = deadline {
-            if Instant::now() >= dl {
+        } else if let Some(dl) = deadline
+            && Instant::now() >= dl {
                 break;
             }
-        }
         engine.zero_grads()?;
         accum_count = 0;
         als = 0.0f64;
@@ -1323,11 +1321,10 @@ fn run_round_with_heartbeat(
                 if micro_step >= cohort_steps {
                     break;
                 }
-            } else if let Some(dl) = deadline {
-                if Instant::now() >= dl {
+            } else if let Some(dl) = deadline
+                && Instant::now() >= dl {
                     break;
                 }
-            }
             if ds.needs_new_subchunk(bs) {
                 ds.advance(Some(&server), "bf16", &hw_headers)?;
             }

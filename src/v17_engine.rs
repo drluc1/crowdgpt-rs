@@ -13,7 +13,7 @@ use crate::params::{FlatSafetensors, P};
 use crate::v17::*;
 
 pub(crate) fn grid_for(n: usize) -> u32 {
-    (n.div_ceil(256).max(1)).min(4096) as u32
+    n.div_ceil(256).clamp(1, 4096) as u32
 }
 
 pub(crate) fn i32a(v: i32) -> Arg {
@@ -83,15 +83,6 @@ pub(crate) fn k_scale(dev: &Device, x: &Buf, n: usize, s: f32) -> Result<()> {
     )
 }
 
-pub(crate) fn k_scale_scalar_buf(dev: &Device, x: &Buf, s: &Buf, n: usize) -> Result<()> {
-    dev.launch(
-        "k_scale_vec",
-        (grid_for(n), 1, 1),
-        (256, 1, 1),
-        &[Arg::buf(x), Arg::buf(s), Arg::I64(n as i64)],
-    )
-}
-
 pub(crate) fn k_lincomb(dev: &Device, out: &Buf, a: &Buf, b: &Buf, sa: f32, sb: f32, n: usize) -> Result<()> {
     dev.launch(
         "k_lincomb",
@@ -117,15 +108,6 @@ pub(crate) fn k_mul_out(dev: &Device, out: &Buf, a: &Buf, b: &Buf, n: usize) -> 
     )
 }
 
-pub(crate) fn k_mul_inplace(dev: &Device, a: &Buf, b: &Buf, n: usize) -> Result<()> {
-    dev.launch(
-        "k_mul_inplace",
-        (grid_for(n), 1, 1),
-        (256, 1, 1),
-        &[Arg::buf(a), Arg::buf(b), Arg::I64(n as i64)],
-    )
-}
-
 pub(crate) fn k_silu_fwd(dev: &Device, out: &Buf, x: &Buf, n: usize, rnd: bool) -> Result<()> {
     dev.launch(
         "k_silu_fwd",
@@ -135,36 +117,12 @@ pub(crate) fn k_silu_fwd(dev: &Device, out: &Buf, x: &Buf, n: usize, rnd: bool) 
     )
 }
 
-pub(crate) fn k_silu_bwd(dev: &Device, dx: &Buf, x: &Buf, dy: &Buf, n: usize, rnd: bool) -> Result<()> {
-    dev.launch(
-        "k_silu_bwd",
-        (grid_for(n), 1, 1),
-        (256, 1, 1),
-        &[
-            Arg::buf(dx),
-            Arg::buf(x),
-            Arg::buf(dy),
-            Arg::I64(n as i64),
-            i32a(rnd as i32),
-        ],
-    )
-}
-
 pub(crate) fn k_sigmoid_fwd(dev: &Device, out: &Buf, x: &Buf, n: usize, rnd: bool) -> Result<()> {
     dev.launch(
         "k_sigmoid_fwd",
         (grid_for(n), 1, 1),
         (256, 1, 1),
         &[Arg::buf(out), Arg::buf(x), Arg::I64(n as i64), i32a(rnd as i32)],
-    )
-}
-
-pub(crate) fn k_exp_vec(dev: &Device, out: &Buf, x: &Buf, n: usize) -> Result<()> {
-    dev.launch(
-        "k_exp_vec",
-        (grid_for(n), 1, 1),
-        (256, 1, 1),
-        &[Arg::buf(out), Arg::buf(x), Arg::I64(n as i64)],
     )
 }
 
@@ -461,7 +419,7 @@ impl V17Scratch {
         let cos = dev.clone_htod(&precompute_cos_v17(t, hd, cfg.rope_theta))?;
         let sin = dev.clone_htod(&precompute_sin_v17(t, hd, cfg.rope_theta))?;
         // bf16 linear_bwd keeps the rounded weight and its dW side by side: 2 * n * k.
-        let tmp_w_len = (cfg.vocab.min(8192).max(1) * d).max(2 * mlp * d);
+        let tmp_w_len = (cfg.vocab.clamp(1, 8192) * d).max(2 * mlp * d);
         Ok(Self {
             ln_a: dev.alloc(nt * d)?,
             ln_b: dev.alloc(nt * d)?,
@@ -869,7 +827,6 @@ pub(crate) fn k_reduce_heads_hm(
 /// Forward of one GQA block. Returns v_raw if `return_v` (stored in `v0_out`),
 /// otherwise writes into scratch. Leaves the post-MLP output in `x_out`.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn gqa_block_forward(
     dev: &Device,
     cfg: &V17Config,
@@ -1003,18 +960,6 @@ pub(crate) fn swiglu_bwd(dev: &Device, w1: &Buf, w2: &Buf, da: &Buf, n: usize, r
 
 
 
-pub fn k_mul_out2(dev: &Device, out: &Buf, a: &Buf, b: &Buf, n: usize) -> Result<()> {
-    k_mul_out(dev, out, a, b, n)
-}
-
-/// L2-normalize x into `out` and store the true L2 norm per row in `norm`.
-pub fn k_l2norm_bwd_normed(
-    dev: &Device, dx: &Buf, dout: &Buf, x: &Buf, norm: &Buf, rows: usize, d: usize,
-    accum: bool,
-) -> Result<()> {
-    k_l2norm_bwd_dx(dev, dx, dout, x, norm, rows, d, accum)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bgemm_nt(dev: &Device, batch: usize, m: usize, n: usize, k: usize, alpha: f32,
             a: &Buf, sa: usize, b: &Buf, sb: usize, beta: f32, c: &Buf, sc: usize) -> Result<()> {
@@ -1085,8 +1030,6 @@ pub struct V17Engine {
     /// Buffers for gradient flows.
     pub grad_a: Buf,
     pub grad_b: Buf,
-    /// Adaptive attention query-tile size (unused placeholder).
-    pub attn_qs: usize,
     /// Per loop `lp >= 1`: the previous loop's output, the pre-norm mix
     /// `alpha * prev + (1 - alpha) * x_entry`, and the loop-norm rstd.
     pub loop_prev: Vec<Buf>,
@@ -1359,11 +1302,10 @@ impl V17Engine {
         if precision == Precision::Bf16 {
             let need_gb = (cfg.vocab * d * 4) as f64 / 1024.0f64.powi(3);
             let (free_gb, _) = dev.mem_info_gb();
-            if free_gb > need_gb + 1.5 {
-                if let Ok(b) = dev.alloc(cfg.vocab * d) {
+            if free_gb > need_gb + 1.5
+                && let Ok(b) = dev.alloc(cfg.vocab * d) {
                     sc.wte_bf16 = Some(b);
                 }
-            }
         }
         Ok(Self {
             gpu: dev,
@@ -1406,7 +1348,6 @@ impl V17Engine {
             rng: seed.max(1),
             grad_a,
             grad_b,
-            attn_qs: 256,
             loop_prev,
             loop_mix,
             loop_rstd,
@@ -1452,9 +1393,6 @@ impl V17Engine {
 }
 
 impl V17Config {
-    fn hidden_proj_len(&self) -> usize {
-        self.dim * 2 * self.dim
-    }
 }
 
 pub fn upload_f32(dev: &Device, w_host: &[f32]) -> Result<Buf> {
@@ -1620,9 +1558,6 @@ impl V17Engine {
         Ok(())
     }
 
-    fn eng_buf_host_scratch(&self, _proj: &Buf) -> Result<()> {
-        Ok(())
-    }
 }
 
 fn sc_tmp_g(sc: &V17Scratch) -> Buf { sc.tmp_g.clone() }
@@ -2306,7 +2241,7 @@ fn head_forward_backward(
             (rows as u32, 1, 1),
             (256, 1, 1),
             &[
-                Arg::buf(&if dxe_accum { dxe.clone() } else { dxe.clone() }),
+                Arg::buf(dxe),
                 Arg::buf(&dxv),
                 i32a(1),
                 i32a(nt as i32),
