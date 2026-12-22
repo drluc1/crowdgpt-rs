@@ -76,7 +76,7 @@ framework ships with the OS.
   `libhipblas`, `libhiprtc`). The kernels are compiled by hipRTC for the
   device's gfx target.
 - Apple: macOS with Metal.
-- Rust 1.85+ (edition 2024).
+- Rust 1.88+ (edition 2024; the locked dependencies need 1.88).
 
 ## Volunteer client
 

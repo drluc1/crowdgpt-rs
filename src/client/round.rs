@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::backend::Precision;
 use crate::client::hf::fetch_weights_from_hf;
-use crate::client::net::{Heartbeat, fetch_task, fetch_task_metadata, wait_for_round};
+use crate::client::net::{Heartbeat, fetch_task, fetch_task_metadata, release_task, wait_for_round};
 use crate::client::upload::upload_delta_file;
 use crate::client::{
     CAL_MAX_MICRO_HARD, CAL_MIN_MICRO, CAL_TIME_BUDGET, Client, ClientError, DATASET_REPO_ID,
@@ -588,9 +588,17 @@ fn load_task_and_weights(
             .and_then(|w| w.get("source"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        let v17_task = task_is_v17(&md);
         if src == "huggingface" {
             log_info("Checking weights on Hugging Face...");
-            match fetch_weights_from_hf(client, &md, Some(hb)) {
+            let got = fetch_weights_from_hf(client, &md, Some(hb)).and_then(|(m, e)| {
+                if engram_active && e.is_none() {
+                    Err(anyhow!("Incomplete Hugging Face weights"))
+                } else {
+                    Ok((m, e))
+                }
+            });
+            match got {
                 Ok((m, e)) => {
                     model_base = Some(m);
                     engram_base = e;
@@ -599,10 +607,33 @@ fn load_task_and_weights(
                     if hb.should_stop() {
                         return Ok(None);
                     }
+                    if v17_task {
+                        // The HF downloader already retries and resumes. Do not
+                        // turn a failed pinned revision into a second /fl/task
+                        // request streaming ~2 GB per peer from the coordinator
+                        // (Python client 4.45, #400).
+                        release_task(client, token, &meta.tid, Some(hb));
+                        let msg = e.to_string();
+                        let detail: String = msg
+                            .split("https://")
+                            .next()
+                            .unwrap_or("")
+                            .split("http://")
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .take(180)
+                            .collect();
+                        bail!(
+                            "v1.7 Hugging Face weights failed ({detail}). Skipping coordinator download for this task."
+                        );
+                    }
                     log_warn(&format!("Hugging Face weight download failed: {e}"));
                     log_warn("Falling back to coordinator weight stream...");
                 }
             }
+        } else if v17_task {
+            log_info("[CrowdV17] Task has no Hugging Face weights. Coordinator stream required.");
         }
     }
     if model_base.is_none() || (engram_active && engram_base.is_none()) {
