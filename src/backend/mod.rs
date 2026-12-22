@@ -144,6 +144,18 @@ pub const KERNEL_NAMES: &[&str] = &[
     "k_dn_state_update_strided",
 ];
 
+/// Faster kernels from kernels.cu that the CUDA and ROCm backends load when
+/// present. Metal does not have them: callers ask [`Device::has_kernel`] and
+/// fall back to a kernel of [`KERNEL_NAMES`].
+pub const EXTRA_KERNEL_NAMES: &[&str] = &[
+    "k_rmsnorm_bwd_w_part",
+    "k_rmsnorm_bwd_w_fin",
+    "k_rmsnorm_fwd_wr",
+    "k_rmsnorm_bwd_dx_wr",
+    "k_l2norm_fwd_wr",
+    "k_l2norm_bwd_dx_wr",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum BackendKind {
@@ -329,6 +341,10 @@ pub trait Backend: Send + Sync {
     fn name(&self) -> String;
     fn compute_cap(&self) -> Option<(i32, i32)>;
     fn supports_bf16(&self) -> bool;
+    /// Whether `name` (one of [`EXTRA_KERNEL_NAMES`]) can be launched.
+    fn has_kernel(&self, _name: &str) -> bool {
+        false
+    }
     /// Version string for benchmark JSON (`"12.4"`, `"7.0"`, `"metal"`...).
     fn version(&self) -> String;
 
@@ -616,6 +632,10 @@ impl Device {
         self.inner.supports_bf16()
     }
 
+    pub fn has_kernel(&self, name: &str) -> bool {
+        self.inner.has_kernel(name)
+    }
+
     pub fn backend_version(&self) -> String {
         self.inner.version()
     }
@@ -645,6 +665,27 @@ impl Device {
 
     pub fn alloc_zeros(&self, len: usize) -> Result<Buf> {
         self.alloc(len)
+    }
+
+    /// Allocate without zeroing, for a buffer every element of which is
+    /// written before it is read. CROWDGPT_POISON_ALLOC=1 fills it with NaN
+    /// instead, so a read before the write shows up as a NaN loss or gradient.
+    #[track_caller]
+    pub fn alloc_uninit(&self, len: usize) -> Result<Buf> {
+        static POISON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *POISON.get_or_init(|| crate::env_flag("CROWDGPT_POISON_ALLOC")) {
+            let b = self.alloc(len)?;
+            self.launch(
+                "k_scale",
+                (len.div_ceil(256).clamp(1, 4096) as u32, 1, 1),
+                (256, 1, 1),
+                &[Arg::buf(&b), Arg::I64(len as i64), Arg::F32(f32::NAN)],
+            )?;
+            return Ok(b);
+        }
+        ALLOC_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(len as u64 * 4, std::sync::atomic::Ordering::Relaxed);
+        Buf::alloc(self, len)
     }
 
     pub fn copy_htod(&self, buf: &Buf, src: &[f32]) -> Result<()> {

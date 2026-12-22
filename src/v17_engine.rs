@@ -12,6 +12,13 @@ use crate::backend::{Arg, Buf, Device, Precision};
 use crate::params::{FlatSafetensors, P};
 use crate::v17::*;
 
+/// Threads per block of a one-block-per-row kernel: 256 leave most threads
+/// idle on a 96-wide head row, and fewer threads per block let more rows run
+/// at once. 64 is a multiple of every warp/wave size (32 or 64).
+pub(crate) fn row_block(d: usize) -> u32 {
+    if d <= 128 { 64 } else { 256 }
+}
+
 pub(crate) fn grid_for(n: usize) -> u32 {
     n.div_ceil(256).clamp(1, 4096) as u32
 }
@@ -159,10 +166,15 @@ pub(crate) fn k_rmsnorm_fwd(
 ) -> Result<()> {
     let dummy = w;
     let modb = mod_.unwrap_or(dummy);
+    let wr = d <= 128 && dev.has_kernel("k_rmsnorm_fwd_wr");
     dev.launch(
-        "k_rmsnorm_fwd",
-        (rows as u32, 1, 1),
-        (256, 1, 1),
+        if wr {
+            "k_rmsnorm_fwd_wr"
+        } else {
+            "k_rmsnorm_fwd"
+        },
+        (if wr { rows.div_ceil(8) } else { rows } as u32, 1, 1),
+        (if wr { 256 } else { row_block(d) }, 1, 1),
         &[
             Arg::buf(out),
             Arg::buf(rstd),
@@ -194,10 +206,15 @@ pub(crate) fn k_rmsnorm_bwd_dx(
 ) -> Result<()> {
     let dummy = w;
     let modb = mod_.unwrap_or(dummy);
+    let wr = d <= 128 && dev.has_kernel("k_rmsnorm_bwd_dx_wr");
     dev.launch(
-        "k_rmsnorm_bwd_dx",
-        (rows as u32, 1, 1),
-        (256, 1, 1),
+        if wr {
+            "k_rmsnorm_bwd_dx_wr"
+        } else {
+            "k_rmsnorm_bwd_dx"
+        },
+        (if wr { rows.div_ceil(8) } else { rows } as u32, 1, 1),
+        (if wr { 256 } else { row_block(d) }, 1, 1),
         &[
             Arg::buf(dx),
             Arg::buf(dout),
@@ -230,6 +247,42 @@ pub(crate) fn k_rmsnorm_bwd_w(
     let dummy = w;
     let modb = mod_.unwrap_or(dummy);
     let dm = dmod.unwrap_or(dummy);
+    // Split the rows so the grid fills the GPU: ~128 rows per block.
+    let splits = rows.div_ceil(128).min(256);
+    if splits > 1 && dev.has_kernel("k_rmsnorm_bwd_w_part") {
+        let rps = rows.div_ceil(splits);
+        let splits = rows.div_ceil(rps);
+        let part = dev.alloc_uninit(splits * d)?;
+        dev.launch(
+            "k_rmsnorm_bwd_w_part",
+            (d.div_ceil(32) as u32, splits as u32, 1),
+            (256, 1, 1),
+            &[
+                Arg::buf(&part),
+                Arg::buf(dout),
+                Arg::buf(x),
+                Arg::buf(rstd),
+                i32a(rows as i32),
+                i32a(d as i32),
+                i32a(rps as i32),
+            ],
+        )?;
+        return dev.launch(
+            "k_rmsnorm_bwd_w_fin",
+            (d.div_ceil(256) as u32, 1, 1),
+            (256, 1, 1),
+            &[
+                Arg::buf(dw),
+                Arg::buf(dm),
+                Arg::buf(&part),
+                Arg::buf(w),
+                Arg::buf(modb),
+                i32a(mod_.is_some() as i32),
+                i32a(splits as i32),
+                i32a(d as i32),
+            ],
+        );
+    }
     dev.launch(
         "k_rmsnorm_bwd_w",
         ((d.div_ceil(32)) as u32, 1, 1),
@@ -258,10 +311,15 @@ pub(crate) fn k_l2norm_fwd(
     rows: usize,
     d: usize,
 ) -> Result<()> {
+    let wr = d <= 128 && dev.has_kernel("k_l2norm_fwd_wr");
     dev.launch(
-        "k_l2norm_fwd",
-        (rows as u32, 1, 1),
-        (256, 1, 1),
+        if wr {
+            "k_l2norm_fwd_wr"
+        } else {
+            "k_l2norm_fwd"
+        },
+        (if wr { rows.div_ceil(8) } else { rows } as u32, 1, 1),
+        (if wr { 256 } else { row_block(d) }, 1, 1),
         &[
             Arg::buf(out),
             Arg::buf(norm),
@@ -284,10 +342,15 @@ pub(crate) fn k_l2norm_bwd_dx(
     d: usize,
     accum: bool,
 ) -> Result<()> {
+    let wr = d <= 128 && dev.has_kernel("k_l2norm_bwd_dx_wr");
     dev.launch(
-        "k_l2norm_bwd_dx",
-        (rows as u32, 1, 1),
-        (256, 1, 1),
+        if wr {
+            "k_l2norm_bwd_dx_wr"
+        } else {
+            "k_l2norm_bwd_dx"
+        },
+        (if wr { rows.div_ceil(8) } else { rows } as u32, 1, 1),
+        (if wr { 256 } else { row_block(d) }, 1, 1),
         &[
             Arg::buf(dx),
             Arg::buf(dout),
@@ -2149,7 +2212,7 @@ fn deltanet_block_forward(
         true,
     )?;
     // v -> sc.u1? u1 is nt*mlp; use first qd cols? no clean shape. Allocate a dedicated buffer.
-    let v_flat = dev.alloc(nt * qd)?;
+    let v_flat = dev.alloc_uninit(nt * qd)?;
     linear_fwd(
         dev,
         &sc.ln_a,
@@ -2164,7 +2227,7 @@ fn deltanet_block_forward(
         true,
         true,
     )?;
-    let g_flat = dev.alloc(nt * qd)?;
+    let g_flat = dev.alloc_uninit(nt * qd)?;
     linear_fwd(
         dev,
         &sc.ln_a,
@@ -2210,8 +2273,8 @@ fn deltanet_block_forward(
         true,
     )?;
     // DeltaNet forward -> out_flat [nt*qd]
-    let out_flat = dev.alloc(nt * qd)?;
-    let tmp_hm = dev.alloc(nt * qd)?;
+    let out_flat = dev.alloc_uninit(nt * qd)?;
+    let tmp_hm = dev.alloc_uninit(nt * qd)?;
     crate::dn::dn_forward(
         dev,
         dn,
@@ -2228,7 +2291,7 @@ fn deltanet_block_forward(
         bf16,
     )?;
     // proj -> x_out (residual + x_in)
-    let proj_out = dev.alloc(nt * d)?;
+    let proj_out = dev.alloc_uninit(nt * d)?;
     linear_fwd(
         dev,
         &out_flat,
@@ -2386,7 +2449,7 @@ fn gqa_block_backward(
     let rstd_q = sc.qk_rstd.slice(0..rows);
     let rstd_k = sc.qk_rstd.slice(rows..rows + rows_k);
     // RMSNorm backward needs the pre-norm input: keep the raw q/k heads.
-    let q_pre_rope = dev.alloc(nt * qd)?;
+    let q_pre_rope = dev.alloc_uninit(nt * qd)?;
     k_copy(dev, &q_pre_rope, &sc.q, nt * qd)?;
     if bo.has_qk_norm {
         k_rmsnorm_fwd(
@@ -2419,7 +2482,7 @@ fn gqa_block_backward(
         true,
     )?;
     flat_to_heads(dev, &sc.k, &sc.t1, b, t, nkv, hd)?;
-    let k_pre_rope = dev.alloc(nt * kvd)?;
+    let k_pre_rope = dev.alloc_uninit(nt * kvd)?;
     k_copy(dev, &k_pre_rope, &sc.k, nt * kvd)?;
     if bo.has_qk_norm {
         k_rmsnorm_fwd(
@@ -2542,7 +2605,7 @@ fn gqa_block_backward(
     )?;
     swiglu_fwd(dev, &sc.z, &sc.u1, &sc.u2, nt * cfg.mlp_hidden, bf16)?;
     // dW_down and dZ
-    let dz = dev.alloc(nt * cfg.mlp_hidden)?;
+    let dz = dev.alloc_uninit(nt * cfg.mlp_hidden)?;
     k_copy(dev, &dz, &sc.z, nt * cfg.mlp_hidden)?;
     linear_bwd(
         dev,
@@ -2602,7 +2665,7 @@ fn gqa_block_backward(
         true,
     )?;
     // norm2 backward params + dx -> add dy to form grad wrt x1
-    let dx1 = dev.alloc(nt * d)?;
+    let dx1 = dev.alloc_uninit(nt * d)?;
     k_rmsnorm_bwd_dx(
         dev,
         &dx1,
@@ -2642,12 +2705,12 @@ fn gqa_block_backward(
         // dy contribution from residual is fp32 add of dtype-rounded dy? PyTorch residual add
         // stays fp32 (x1 is fp32) => add dx1+dy in fp32 (dy already bf16-valued from linear_bwd dx).
     }
-    let grad_x1 = dev.alloc(nt * d)?;
+    let grad_x1 = dev.alloc_uninit(nt * d)?;
     k_copy(dev, &grad_x1, &dx1, nt * d)?;
     k_add_inplace(dev, &grad_x1, dy, nt * d)?;
 
     // ---- o_proj backward ----
-    let d_o_flat = dev.alloc(nt * qd)?;
+    let d_o_flat = dev.alloc_uninit(nt * qd)?;
     linear_bwd(
         dev,
         &grad_x1,
@@ -2667,29 +2730,29 @@ fn gqa_block_backward(
         true,
     )?;
     // convert d_o_flat [nt, nh*hd] -> head-major o gradient
-    let d_o = dev.alloc(nt * qd)?;
+    let d_o = dev.alloc_uninit(nt * qd)?;
     flat_to_heads(dev, &d_o, &d_o_flat, b, t, nh, hd)?;
 
     // ---- attention backward ----
-    let dq_out = dev.alloc(nt * qd)?;
-    let dk_exp = dev.alloc(nt * qd)?;
-    let dv_exp = dev.alloc(nt * qd)?;
+    let dq_out = dev.alloc_uninit(nt * qd)?;
+    let dk_exp = dev.alloc_uninit(nt * qd)?;
+    let dv_exp = dev.alloc_uninit(nt * qd)?;
     attention_backward(
         dev, &sc.q, &sc.k_exp, &sc.v_exp, &d_o, &dq_out, &dk_exp, &dv_exp, &sc.scores, &sc.dp, b,
         t, nh, hd,
     )?;
     // dk_exp/dv_exp are [B, nh*T, hd] head-major for all query heads; reduce to kv heads.
-    let dk_red = dev.alloc(nt * kvd)?;
-    let dv_red = dev.alloc(nt * kvd)?;
+    let dk_red = dev.alloc_uninit(nt * kvd)?;
+    let dv_red = dev.alloc_uninit(nt * kvd)?;
     k_reduce_heads_hm(dev, &dk_red, &dk_exp, b, t, nkv, nh, hd, cfg.n_rep(), bf16)?;
     k_reduce_heads_hm(dev, &dv_red, &dv_exp, b, t, nkv, nh, hd, cfg.n_rep(), bf16)?;
 
     // ---- q: inverse RoPE -> qk-norm backward -> q_proj ----
-    let dq_hm = dev.alloc(nt * qd)?;
+    let dq_hm = dev.alloc_uninit(nt * qd)?;
     // k_rope_interleaved_bwd_flat expects [B,H,T,Dh] layout; our buffers are head-major [B,H,T,Dh]
     // in row index (b*H+h)*T+t. Same memory layout! Use directly.
     k_rope_bwd(dev, &dq_hm, &dq_out, &sc.cos, &sc.sin, b, t, nh, hd, bf16)?;
-    let dq_pre = dev.alloc(nt * qd)?;
+    let dq_pre = dev.alloc_uninit(nt * qd)?;
     if bo.has_qk_norm {
         k_rmsnorm_bwd_dx(
             dev,
@@ -2720,9 +2783,9 @@ fn gqa_block_backward(
         k_copy(dev, &dq_pre, &dq_hm, nt * qd)?;
     }
     // ---- k: inverse RoPE -> k-norm backward -> k_proj ----
-    let dk_hm = dev.alloc(nt * kvd)?;
+    let dk_hm = dev.alloc_uninit(nt * kvd)?;
     k_rope_bwd(dev, &dk_hm, &dk_red, &sc.cos, &sc.sin, b, t, nkv, hd, bf16)?;
-    let dk_pre = dev.alloc(nt * kvd)?;
+    let dk_pre = dev.alloc_uninit(nt * kvd)?;
     if bo.has_qk_norm {
         k_rmsnorm_bwd_dx(
             dev,
@@ -2805,7 +2868,7 @@ fn gqa_block_backward(
 
     // ---- q/k/v projections backward from pre-norm head-major gradients ----
     // Convert dq_pre [B,nh,T,hd] -> flat [nt, qd]
-    let dq_buf = dev.alloc(nt * qd)?;
+    let dq_buf = dev.alloc_uninit(nt * qd)?;
     let dk_buf = dev.alloc(nt * kvd)?;
     let dv_buf = dev.alloc(nt * kvd)?;
     heads_to_flat(dev, &dq_buf, &dq_pre, b, t, nh, hd, false)?;
@@ -2953,10 +3016,10 @@ fn deltanet_block_backward(
         cfg.rms_eps,
         rmode,
     )?;
-    let q_flat = dev.alloc(nt * qd)?;
-    let k_flat = dev.alloc(nt * qd)?;
-    let v_flat = dev.alloc(nt * qd)?;
-    let g_flat = dev.alloc(nt * qd)?;
+    let q_flat = dev.alloc_uninit(nt * qd)?;
+    let k_flat = dev.alloc_uninit(nt * qd)?;
+    let v_flat = dev.alloc_uninit(nt * qd)?;
+    let g_flat = dev.alloc_uninit(nt * qd)?;
     let alpha_flat = dev.alloc(nt * nh)?;
     let beta_flat = dev.alloc(nt * nh)?;
     linear_fwd(
@@ -3043,8 +3106,8 @@ fn deltanet_block_backward(
         bf16,
         bf16,
     )?;
-    let out_flat = dev.alloc(nt * qd)?;
-    let tmp_hm = dev.alloc(nt * qd)?;
+    let out_flat = dev.alloc_uninit(nt * qd)?;
+    let tmp_hm = dev.alloc_uninit(nt * qd)?;
     crate::dn::dn_forward(
         dev,
         dn,
@@ -3061,7 +3124,7 @@ fn deltanet_block_backward(
         bf16,
     )?;
     // recompute proj residual and x1 = x_in + proj(out_flat)
-    let proj_out = dev.alloc(nt * d)?;
+    let proj_out = dev.alloc_uninit(nt * d)?;
     linear_fwd(
         dev,
         &out_flat,
@@ -3120,7 +3183,7 @@ fn deltanet_block_backward(
         true,
     )?;
     swiglu_fwd(dev, &sc.z, &sc.u1, &sc.u2, nt * mlp, bf16)?;
-    let dz = dev.alloc(nt * mlp)?;
+    let dz = dev.alloc_uninit(nt * mlp)?;
     k_copy(dev, &dz, &sc.z, nt * mlp)?;
     linear_bwd(
         dev,
@@ -3178,7 +3241,7 @@ fn deltanet_block_backward(
         true,
         true,
     )?;
-    let dx1 = dev.alloc(nt * d)?;
+    let dx1 = dev.alloc_uninit(nt * d)?;
     k_rmsnorm_bwd_dx(
         dev,
         &dx1,
@@ -3212,12 +3275,12 @@ fn deltanet_block_backward(
     if let (Some(dfm), Some(gm)) = (d_fm.as_ref(), film_m_g) {
         k_add_inplace(dev, gm, dfm, d)?;
     }
-    let grad_x1 = dev.alloc(nt * d)?;
+    let grad_x1 = dev.alloc_uninit(nt * d)?;
     k_copy(dev, &grad_x1, &dx1, nt * d)?;
     k_add_inplace(dev, &grad_x1, dy, nt * d)?;
 
     // ---- DeltaNet proj backward ----
-    let d_out_flat = dev.alloc(nt * qd)?;
+    let d_out_flat = dev.alloc_uninit(nt * qd)?;
     linear_bwd(
         dev,
         &grad_x1,
@@ -3237,10 +3300,10 @@ fn deltanet_block_backward(
         true,
     )?;
     // ---- DeltaNet internals backward ----
-    let dq_flat = dev.alloc(nt * qd)?;
-    let dk_flat = dev.alloc(nt * qd)?;
-    let dv_flat = dev.alloc(nt * qd)?;
-    let dg_flat = dev.alloc(nt * qd)?;
+    let dq_flat = dev.alloc_uninit(nt * qd)?;
+    let dk_flat = dev.alloc_uninit(nt * qd)?;
+    let dv_flat = dev.alloc_uninit(nt * qd)?;
+    let dg_flat = dev.alloc_uninit(nt * qd)?;
     let dalpha = dev.alloc(nt * nh)?;
     let dbeta = dev.alloc(nt * nh)?;
     let d_onorm = dev.alloc(cfg.head_dim)?;

@@ -29,6 +29,8 @@ pub struct CudaBackend {
     bf16_cvt: Option<CudaFunction>,
     /// Per-kernel GPU timing (`CROWDGPT_KPROF`).
     kprof: Option<Mutex<KProf>>,
+    /// CROWDGPT_KPROF=2: profiler keys of kernels include grid and block.
+    kprof_shapes: bool,
     /// `k_transpose_f32`, used by the GEMM autotuner.
     transpose_fn: Option<CudaFunction>,
     /// GEMM autotuner: chosen plan per shape (`CROWDGPT_GEMM_TUNE=0` turns it off).
@@ -174,6 +176,11 @@ impl CudaBackend {
                 .map_err(|e| anyhow!("load_function {kname}: {e:?}"))?;
             funcs.insert(kname, f);
         }
+        for &kname in super::EXTRA_KERNEL_NAMES {
+            if let Ok(f) = module.load_function(kname) {
+                funcs.insert(kname, f);
+            }
+        }
         let blas =
             Arc::new(CudaBlas::new(stream.clone()).map_err(|e| anyhow!("CudaBlas::new: {e:?}"))?);
         let name = ctx.name().unwrap_or_else(|_| "CUDA GPU".into());
@@ -191,6 +198,7 @@ impl CudaBackend {
             })),
             bf16_cvt: None,
             kprof: crate::env_flag("CROWDGPT_KPROF").then(|| Mutex::new(KProf::default())),
+            kprof_shapes: std::env::var("CROWDGPT_KPROF").is_ok_and(|v| v.trim() == "2"),
             transpose_fn: module.load_function("k_transpose_f32").ok(),
             gemm_tune: !matches!(
                 std::env::var("CROWDGPT_GEMM_TUNE")
@@ -1066,6 +1074,10 @@ impl Backend for CudaBackend {
         Some(self.cc)
     }
 
+    fn has_kernel(&self, name: &str) -> bool {
+        self.funcs.contains_key(name)
+    }
+
     fn supports_bf16(&self) -> bool {
         // PyTorch's is_bf16_supported(including_emulation=True): True on
         // compute capability >= 8 or where the bf16 tensor path is emulated.
@@ -1325,7 +1337,16 @@ impl Backend for CudaBackend {
             .result()
             .map_err(|e| anyhow!("cuLaunchKernel {name}: {e:?}"))
         };
-        self.kp_end(t, || name.to_string());
+        self.kp_end(t, || {
+            if self.kprof_shapes {
+                format!(
+                    "{name} <{}x{}x{},{}x{}x{}>",
+                    grid.0, grid.1, grid.2, block.0, block.1, block.2
+                )
+            } else {
+                name.to_string()
+            }
+        });
         r
     }
 

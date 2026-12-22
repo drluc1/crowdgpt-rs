@@ -338,7 +338,7 @@ impl RocmBackend {
             }
             let mut funcs = HashMap::new();
             let mut loaded: Vec<(&'static str, HipFunction)> = Vec::new();
-            for &kname in super::KERNEL_NAMES {
+            for &kname in super::KERNEL_NAMES.iter().chain(super::EXTRA_KERNEL_NAMES) {
                 let ck = CString::new(kname)?;
                 let mut f: HipFunction = std::ptr::null_mut();
                 let r = (api.module_get_function)(&mut f, module, ck.as_ptr());
@@ -427,6 +427,10 @@ impl Backend for RocmBackend {
 
     fn compute_cap(&self) -> Option<(i32, i32)> {
         Some(self.cc)
+    }
+
+    fn has_kernel(&self, name: &str) -> bool {
+        self.inner.funcs.contains_key(name)
     }
 
     fn supports_bf16(&self) -> bool {
