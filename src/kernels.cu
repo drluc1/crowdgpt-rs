@@ -1613,6 +1613,20 @@ extern "C" __global__ void k_ce_z_grad(float* logits, const int* tgt, int rows, 
     }
 }
 
+// Strided state update for the batched DeltaNet path: for b < batch, j < hd2,
+// out[b*bstride + j] = gs_o[b*bstride + j] + prev[b*bstride + j] * cdecay[b*cstride].
+extern "C" __global__ void k_dn_state_update_strided(float* out, const float* gs_o, const float* prev,
+                                                     const float* cdecay, int batch, int hd2,
+                                                     long long bstride, int cstride) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)batch * hd2;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < total; i += stride) {
+        int b = (int)(i / hd2);
+        long long p = (long long)b * bstride + (i - (long long)b * hd2);
+        out[p] = gs_o[p] + prev[p] * cdecay[(long long)b * cstride];
+    }
+}
 // out[b, i] = gs_o[b,i] + gs_prev[b,i] * cdecay[b]
 extern "C" __global__ void k_dn_state_update(float* out, const float* gs_o, const float* gs_prev,
                                              const float* cdecay, int batch, int hd2) {

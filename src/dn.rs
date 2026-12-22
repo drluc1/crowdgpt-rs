@@ -1,5 +1,11 @@
-//! Gated DeltaNet (Crowd-v1.7) chunkwise forward/backward, streamed per chunk
-//! so memory stays O(B*NH*CS*HD + B*NH*HD*HD), not O(nchunk).
+//! Gated DeltaNet (Crowd-v1.7) chunkwise forward/backward.
+//!
+//! When T is a multiple of the chunk size (the training case), the head-major
+//! `[B,NH,T,HD]` tensors already are the chunk layout `[B*NH*nchunk, CS, HD]`:
+//! every state-independent piece of the algorithm runs once over all chunks
+//! (batch `B*NH*nchunk`), and only the state recurrence and its gradient walk
+//! the chunks one by one (a few strided batched GEMMs per chunk). Otherwise
+//! (padded T) the streamed per-chunk path runs instead.
 
 use anyhow::Result;
 
@@ -18,6 +24,14 @@ pub struct DnScratch {
     pub bh: usize,
     pub nt_h: usize,
     pub nt_hh: usize,
+    /// T % CS == 0: the batched all-chunks path is used.
+    pub aligned: bool,
+    /// Batched path: gradient of the state after each chunk, `[BH, nchunk, HD, HD]`.
+    pub dstates: Buf,
+    /// Batched path: chunk-layout gradients `[BH*nchunk, CS]` and `d(k_decay)`.
+    pub dgcum: Buf,
+    pub dbt: Buf,
+    pub dkdec: Buf,
     // token-level persistent [B,NH,T,HD]
     pub qn: Buf,
     pub kn: Buf,
@@ -102,11 +116,22 @@ impl DnScratch {
         let bh = b * nh;
         let nt_h = bh * t * hd;
         let nt_hh = b * t * nh;
-        let cv = bh * cs * hd;
-        let cm = bh * cs * cs;
-        let rows = bh * cs;
+        let aligned = t % cs == 0 && std::env::var_os("CROWDGPT_DN_STREAMED").is_none();
+        // Chunk-level buffers hold every chunk at once on the batched path; the
+        // streamed-only temporaries stay one chunk long.
+        let mb = if aligned { bh * nchunk } else { bh };
+        let cv1 = bh * cs * hd;
+        let cm1 = bh * cs * cs;
         let st = bh * hd * hd;
+        let cv = mb * cs * hd;
+        let cm = mb * cs * cs;
+        let rows = mb * cs;
         Ok(Self {
+            aligned,
+            dstates: dev.alloc(if aligned { st * nchunk } else { 1 })?,
+            dgcum: dev.alloc(if aligned { rows } else { 1 })?,
+            dbt: dev.alloc(if aligned { rows } else { 1 })?,
+            dkdec: dev.alloc(if aligned { cv } else { 1 })?,
             b,
             nh,
             t,
@@ -130,11 +155,11 @@ impl DnScratch {
             knorm: dev.alloc(bh * t)?,
             alpha_raw: dev.alloc(nt_hh)?,
             beta_raw: dev.alloc(nt_hh)?,
-            q: dev.alloc(cv)?,
-            k: dev.alloc(cv)?,
-            vc: dev.alloc(cv)?,
-            la: dev.alloc(rows)?,
-            bt: dev.alloc(rows)?,
+            q: dev.alloc(cv1)?,
+            k: dev.alloc(cv1)?,
+            vc: dev.alloc(cv1)?,
+            la: dev.alloc(bh * cs)?,
+            bt: dev.alloc(bh * cs)?,
             gcum: dev.alloc(rows)?,
             decs: dev.alloc(cm)?,
             decc: dev.alloc(cm)?,
@@ -145,36 +170,36 @@ impl DnScratch {
             rhsw: dev.alloc(cv)?,
             rhsu: dev.alloc(cv)?,
             wm: dev.alloc(cv)?,
-            um: dev.alloc(cv)?,
+            um: dev.alloc(cv1)?,
             uadj: dev.alloc(cv)?,
             qkc: dev.alloc(cm)?,
             qs: dev.alloc(cv)?,
             kdec: dev.alloc(cv)?,
-            cdec: dev.alloc(bh)?,
+            cdec: dev.alloc(mb)?,
             states: dev.alloc(st * (nchunk + 1))?,
             dS: dev.alloc(st)?,
-            dO: dev.alloc(cv)?,
+            dO: dev.alloc(cv1)?,
             duadj: dev.alloc(cv)?,
             dqkc: dev.alloc(cm)?,
             dqs: dev.alloc(cv)?,
             dW: dev.alloc(cv)?,
-            dU: dev.alloc(cv)?,
+            dU: dev.alloc(cv1)?,
             dAinv: dev.alloc(cm)?,
-            dA: dev.alloc(cm)?,
+            dA: dev.alloc(cm1)?,
             dkk: dev.alloc(cm)?,
             drhsw: dev.alloc(cv)?,
             drhsu: dev.alloc(cv)?,
-            dq_c: dev.alloc(cv)?,
-            dk_c: dev.alloc(cv)?,
-            dv_c: dev.alloc(cv)?,
-            tmp_v1: dev.alloc(cv)?,
+            dq_c: dev.alloc(cv1)?,
+            dk_c: dev.alloc(cv1)?,
+            dv_c: dev.alloc(cv1)?,
+            tmp_v1: dev.alloc(cv1)?,
             tmp_st: dev.alloc(st)?,
             tmp_st2: dev.alloc(st)?,
             tmp_m1: dev.alloc(cm)?,
             tmp_m2: dev.alloc(cm)?,
             kd_exp: dev.alloc(rows)?,
             kd_flag: dev.alloc(rows)?,
-            cdec_grad: dev.alloc(bh)?,
+            cdec_grad: dev.alloc(mb)?,
             dq_hm: dev.alloc(nt_h)?,
             dk_hm: dev.alloc(nt_h)?,
             dv_hm: dev.alloc(nt_h)?,
@@ -511,11 +536,15 @@ pub fn dn_forward(
     preprocess_alpha_beta(dev, s)?;
 
     let st = s.st();
-    k_zero(dev, &s.states.slice(0..st), st)?;
-    for c in 0..s.nchunk {
-        let sb = s.states.slice(c * st..(c + 1) * st);
-        let sn = s.states.slice((c + 1) * st..(c + 2) * st);
-        chunk_forward(dev, s, c, &sb, &sn)?;
+    if s.aligned {
+        forward_batched(dev, s)?;
+    } else {
+        k_zero(dev, &s.states.slice(0..st), st)?;
+        for c in 0..s.nchunk {
+            let sb = s.states.slice(c * st..(c + 1) * st);
+            let sn = s.states.slice((c + 1) * st..(c + 2) * st);
+            chunk_forward(dev, s, c, &sb, &sn)?;
+        }
     }
     k_rmsnorm_fwd(
         dev, &s.o_norm_val, &s.o_rstd, &s.o_raw, o_norm_w, None, s.bh * s.t, s.hd, cfg.rms_eps,
@@ -550,13 +579,8 @@ pub fn dn_backward(
     let bh = s.bh;
     let nh = s.nh;
     let hd = s.hd;
-    let cs = s.cs;
-    let cv = s.cv();
-    let cm = s.cm();
-    let rows = s.rows();
     let st = s.st();
     let nt_h = s.nt_h;
-    let nt_hh = s.nt_hh;
 
     // ---- 1) token-level o_norm + g_out backward ----
     // Recompute o_norm_val = o_norm(o_raw) (fp32), rounded g_out already recomputed/cached.
@@ -602,6 +626,23 @@ pub fn dn_backward(
     k_zero(dev, &d_la_tok, bh * s.t)?;
     k_zero(dev, &d_bt_tok, bh * s.t)?;
     k_zero(dev, &s.dS, st)?;
+    if s.aligned {
+        backward_batched(dev, s, &d_la_tok, &d_bt_tok)?;
+    } else {
+        backward_streamed(dev, s, &d_la_tok, &d_bt_tok)?;
+    }
+    tail_backward(dev, s, dq_flat, dk_flat, dv_flat, dg_flat, d_alpha_flat, d_beta_flat, &d_la_tok, &d_bt_tok)
+}
+
+/// Streamed per-chunk recurrence backward (padded T): recomputes each chunk.
+fn backward_streamed(dev: &Device, s: &mut DnScratch, d_la_tok: &Buf, d_bt_tok: &Buf) -> Result<()> {
+    let bh = s.bh;
+    let hd = s.hd;
+    let cs = s.cs;
+    let cv = s.cv();
+    let cm = s.cm();
+    let rows = s.rows();
+    let st = s.st();
 
     // per-chunk dgcum and dbeta buffers in chunk layout ([rows])
     let dgcum_chunk = dev.alloc(rows)?;
@@ -813,8 +854,8 @@ pub fn dn_backward(
             (32, 1, 1),
             &[Arg::buf(&dla_c), Arg::buf(&dgcum_c), i32a(bh as i32), i32a(cs as i32)],
         )?;
-        unpack_s_add(dev, s, c, &d_la_tok, &dla_c, true)?;
-        unpack_s_add(dev, s, c, &d_bt_tok, &dbt_chunk.clone(), true)?;
+        unpack_s_add(dev, s, c, d_la_tok, &dla_c, true)?;
+        unpack_s_add(dev, s, c, d_bt_tok, &dbt_chunk.clone(), true)?;
 
         // dS_prev = dS*cdec + qs^T @ dO - W^T @ du_adj
         bgemm_tn(dev, bh, hd, hd, cs, 1.0, &s.qs, cs * hd, &s.dO, cs * hd, 0.0, &s.tmp_st, hd * hd)?;
@@ -834,7 +875,20 @@ pub fn dn_backward(
         bgemm_tn(dev, bh, hd, hd, cs, -1.0, &s.wm, cs * hd, &s.duadj, cs * hd, 1.0, &s.tmp_st2, hd * hd)?;
         k_copy(dev, &s.dS, &s.tmp_st2, st)?;
     }
+    Ok(())
+}
 
+/// q/k L2-norm backward, flatten, and the alpha/beta chain to the raw inputs.
+#[allow(clippy::too_many_arguments)]
+fn tail_backward(
+    dev: &Device, s: &mut DnScratch, dq_flat: &Buf, dk_flat: &Buf, dv_flat: &Buf, dg_flat: &Buf,
+    d_alpha_flat: &Buf, d_beta_flat: &Buf, d_la_tok: &Buf, d_bt_tok: &Buf,
+) -> Result<()> {
+    let bh = s.bh;
+    let nh = s.nh;
+    let hd = s.hd;
+    let nt_h = s.nt_h;
+    let nt_hh = s.nt_hh;
     // ---- 3) q/k L2-norm backward and flatten ----
     let dq_l2 = dev.alloc(nt_h)?;
     let dk_l2 = dev.alloc(nt_h)?;
@@ -849,8 +903,8 @@ pub fn dn_backward(
     // d_la_tok [B,NH,T] -> flat [B*T,NH]
     let d_la_flat = dev.alloc(nt_hh)?;
     let d_bt_flat = dev.alloc(nt_hh)?;
-    bht_to_bt(dev, &d_la_flat, &d_la_tok, s.b, s.t, nh, false)?;
-    bht_to_bt(dev, &d_bt_flat, &d_bt_tok, s.b, s.t, nh, false)?;
+    bht_to_bt(dev, &d_la_flat, d_la_tok, s.b, s.t, nh, false)?;
+    bht_to_bt(dev, &d_bt_flat, d_bt_tok, s.b, s.t, nh, false)?;
     let tmp = dev.alloc(nt_hh)?;
     dev.launch(
         "k_logsigmoid_clamp8_bwd",
@@ -866,5 +920,362 @@ pub fn dn_backward(
         &[Arg::buf(&tmp), Arg::buf(&s.beta_raw), Arg::buf(&d_bt_flat), Arg::I64(nt_hh as i64), i32a(0)],
     )?;
     k_copy(dev, d_beta_flat, &tmp, nt_hh)?;
+    Ok(())
+}
+
+
+#[allow(clippy::too_many_arguments)]
+fn launch_state_update_strided(
+    dev: &Device, out: &Buf, gs_o: &Buf, prev: &Buf, cdec: &Buf, bh: usize, hd2: usize,
+    bstride: usize, cstride: usize,
+) -> Result<()> {
+    dev.launch(
+        "k_dn_state_update_strided",
+        (grid_for(bh * hd2), 1, 1),
+        (256, 1, 1),
+        &[
+            Arg::buf(out),
+            Arg::buf(gs_o),
+            Arg::buf(prev),
+            Arg::buf(cdec),
+            i32a(bh as i32),
+            i32a(hd2 as i32),
+            Arg::I64(bstride as i64),
+            i32a(cstride as i32),
+        ],
+    )
+}
+
+/// Batched forward over all chunks (T % CS == 0). Chunk `c` of head `h` is batch
+/// entry `m = h * nchunk + c` of the head-major tensors. States are stored as
+/// `states[h, c]` = state before chunk `c` (`[BH, nchunk, HD, HD]`).
+fn forward_batched(dev: &Device, s: &mut DnScratch) -> Result<()> {
+    let (bh, hd, cs, nc) = (s.bh, s.hd, s.cs, s.nchunk);
+    let m = bh * nc;
+    let cv = m * cs * hd;
+    let cm = m * cs * cs;
+    let hd2 = hd * hd;
+    let (sv, smat) = (cs * hd, cs * cs);
+    dev.launch(
+        "k_dn_cumsum",
+        (m as u32, 1, 1),
+        (32, 1, 1),
+        &[Arg::buf(&s.gcum), Arg::buf(&s.la_tok), i32a(m as i32), i32a(cs as i32)],
+    )?;
+    dev.launch(
+        "k_dn_decay",
+        (grid_for(cm), 1, 1),
+        (256, 1, 1),
+        &[
+            Arg::buf(&s.decs),
+            Arg::buf(&s.decc),
+            Arg::buf(&s.flag),
+            Arg::buf(&s.gcum),
+            i32a(m as i32),
+            i32a(cs as i32),
+        ],
+    )?;
+    bgemm_nt(dev, m, cs, cs, hd, 1.0, &s.kn, sv, &s.kn, sv, 0.0, &s.kk, smat)?;
+    dev.launch(
+        "k_dn_build_a",
+        (grid_for(cm), 1, 1),
+        (256, 1, 1),
+        &[
+            Arg::buf(&s.a),
+            Arg::buf(&s.kk),
+            Arg::buf(&s.decs),
+            Arg::buf(&s.bt_tok),
+            i32a(m as i32),
+            i32a(cs as i32),
+        ],
+    )?;
+    k_unit_lower_inv(dev, &s.ainv, &s.a, m, cs)?;
+    dev.launch(
+        "k_dn_rhs",
+        (grid_for(cv), 1, 1),
+        (256, 1, 1),
+        &[
+            Arg::buf(&s.rhsw),
+            Arg::buf(&s.rhsu),
+            Arg::buf(&s.kn),
+            Arg::buf(&s.v),
+            Arg::buf(&s.gcum),
+            Arg::buf(&s.bt_tok),
+            i32a(m as i32),
+            i32a(cs as i32),
+            i32a(hd as i32),
+        ],
+    )?;
+    bgemm_nn(dev, m, cs, hd, cs, 1.0, &s.ainv, smat, &s.rhsw, sv, 0.0, &s.wm, sv)?;
+    // u; becomes u_adj = u - W @ S in place during the recurrence
+    bgemm_nn(dev, m, cs, hd, cs, 1.0, &s.ainv, smat, &s.rhsu, sv, 0.0, &s.uadj, sv)?;
+    dev.launch(
+        "k_dn_scale_rows",
+        (grid_for(cv), 1, 1),
+        (256, 1, 1),
+        &[
+            Arg::buf(&s.qs),
+            Arg::buf(&s.qn),
+            Arg::buf(&s.gcum),
+            i32a(m as i32),
+            i32a(cs as i32),
+            i32a(hd as i32),
+        ],
+    )?;
+    bgemm_nt(dev, m, cs, cs, hd, 1.0, &s.qn, sv, &s.kn, sv, 0.0, &s.qkc, smat)?;
+    dev.launch(
+        "k_dn_mul_decay_mat",
+        (grid_for(cm), 1, 1),
+        (256, 1, 1),
+        &[Arg::buf(&s.qkc), Arg::buf(&s.decc), Arg::I64(cm as i64)],
+    )?;
+    dev.launch(
+        "k_dn_kdecay",
+        (grid_for(cv), 1, 1),
+        (256, 1, 1),
+        &[
+            Arg::buf(&s.kdec),
+            Arg::buf(&s.kn),
+            Arg::buf(&s.gcum),
+            Arg::buf(&s.cdec),
+            i32a(m as i32),
+            i32a(cs as i32),
+            i32a(hd as i32),
+        ],
+    )?;
+    dev.launch(
+        "k_dn_chunk_decay",
+        (m as u32, 1, 1),
+        (32, 1, 1),
+        &[Arg::buf(&s.cdec), Arg::buf(&s.gcum), i32a(m as i32), i32a(cs as i32)],
+    )?;
+    // Sequential state recurrence. Per-head strides between chunk c of head h
+    // and of head h+1: nc*CS*HD (vectors), nc*CS*CS (matrices), nc*HD*HD (states).
+    let (bv, bm, bs_) = (nc * sv, nc * smat, nc * hd2);
+    let nst = bh * nc * hd2;
+    k_zero(dev, &s.states, nst)?;
+    for c in 0..nc {
+        let s_c = s.states.slice(c * hd2..nst);
+        let wm_c = s.wm.slice(c * sv..cv);
+        let u_c = s.uadj.slice(c * sv..cv);
+        let qs_c = s.qs.slice(c * sv..cv);
+        let qkc_c = s.qkc.slice(c * smat..cm);
+        let o_c = s.o_raw.slice(c * sv..cv);
+        // u_adj_c = u_c - W_c @ S_c
+        bgemm_nn(dev, bh, cs, hd, hd, -1.0, &wm_c, bv, &s_c, bs_, 1.0, &u_c, bv)?;
+        // o_c = qs_c @ S_c + qkc_c @ u_adj_c
+        bgemm_nn(dev, bh, cs, hd, hd, 1.0, &qs_c, bv, &s_c, bs_, 0.0, &o_c, bv)?;
+        bgemm_nn(dev, bh, cs, hd, cs, 1.0, &qkc_c, bm, &u_c, bv, 1.0, &o_c, bv)?;
+        if c + 1 < nc {
+            // S_{c+1} = S_c * cdec_c + k_decay_c^T @ u_adj_c
+            let s_n = s.states.slice((c + 1) * hd2..nst);
+            let kd_c = s.kdec.slice(c * sv..cv);
+            bgemm_tn(dev, bh, hd, hd, cs, 1.0, &kd_c, bv, &u_c, bv, 0.0, &s_n, bs_)?;
+            let cd = s.cdec.slice(c..m);
+            launch_state_update_strided(dev, &s_n, &s_n, &s_c, &cd, bh, hd2, bs_, nc)?;
+        }
+    }
+    Ok(())
+}
+
+/// Batched recurrence backward (T % CS == 0). Uses the intermediates left by the
+/// `forward_batched` call that recomputed this block just before.
+fn backward_batched(dev: &Device, s: &mut DnScratch, d_la_tok: &Buf, d_bt_tok: &Buf) -> Result<()> {
+    let (bh, hd, cs, nc) = (s.bh, s.hd, s.cs, s.nchunk);
+    let m = bh * nc;
+    let cv = m * cs * hd;
+    let cm = m * cs * cs;
+    let hd2 = hd * hd;
+    let nst = m * hd2;
+    let (sv, smat) = (cs * hd, cs * cs);
+    let (bv, bm, bs_) = (nc * sv, nc * smat, nc * hd2);
+    let d_o = s.d_oraw.clone(); // head-major = chunk layout
+    // dstates[h, c] = dL/d(state after chunk c); zero for the last chunk.
+    k_zero(dev, &s.dstates, nst)?;
+    for c in (0..nc).rev() {
+        let ds_c = s.dstates.slice(c * hd2..nst);
+        let qkc_c = s.qkc.slice(c * smat..cm);
+        let do_c = d_o.slice(c * sv..cv);
+        let du_c = s.duadj.slice(c * sv..cv);
+        let kd_c = s.kdec.slice(c * sv..cv);
+        // du_adj_c = qkc_c^T @ dO_c + k_decay_c @ dS_c
+        bgemm_tn(dev, bh, cs, hd, cs, 1.0, &qkc_c, bm, &do_c, bv, 0.0, &du_c, bv)?;
+        bgemm_nn(dev, bh, cs, hd, hd, 1.0, &kd_c, bv, &ds_c, bs_, 1.0, &du_c, bv)?;
+        if c > 0 {
+            // dS_{c-1} = dS_c * cdec_c + qs_c^T @ dO_c - W_c^T @ du_adj_c
+            let ds_p = s.dstates.slice((c - 1) * hd2..nst);
+            let qs_c = s.qs.slice(c * sv..cv);
+            let wm_c = s.wm.slice(c * sv..cv);
+            bgemm_tn(dev, bh, hd, hd, cs, 1.0, &qs_c, bv, &do_c, bv, 0.0, &ds_p, bs_)?;
+            bgemm_tn(dev, bh, hd, hd, cs, -1.0, &wm_c, bv, &du_c, bv, 1.0, &ds_p, bs_)?;
+            let cd = s.cdec.slice(c..m);
+            launch_state_update_strided(dev, &ds_p, &ds_p, &ds_c, &cd, bh, hd2, bs_, nc)?;
+        }
+    }
+    // Everything below is batched over all M = BH*nchunk chunks.
+    // S = states (before each chunk), dS = dstates (after each chunk).
+    k_zero(dev, &s.dgcum, m * cs)?;
+    k_zero(dev, &s.dbt, m * cs)?;
+    // d_qkc = dO @ u_adj^T ; d_qs = dO @ S^T ; dW = -du_adj @ S^T ; d_kdec = u_adj @ dS^T
+    bgemm_nt(dev, m, cs, cs, hd, 1.0, &d_o, sv, &s.uadj, sv, 0.0, &s.dqkc, smat)?;
+    bgemm_nt(dev, m, cs, hd, hd, 1.0, &d_o, sv, &s.states, hd2, 0.0, &s.dqs, sv)?;
+    bgemm_nt(dev, m, cs, hd, hd, -1.0, &s.duadj, sv, &s.states, hd2, 0.0, &s.dW, sv)?;
+    bgemm_nt(dev, m, cs, hd, hd, 1.0, &s.uadj, sv, &s.dstates, hd2, 0.0, &s.dkdec, sv)?;
+    // chunk-decay grad: dG_last += cdec * sum(dS * S)
+    dev.launch(
+        "k_dn_cdec_dot",
+        (m as u32, 1, 1),
+        (256, 1, 1),
+        &[
+            Arg::buf(&s.cdec_grad),
+            Arg::buf(&s.dstates),
+            Arg::buf(&s.states),
+            i32a(m as i32),
+            i32a(hd2 as i32),
+        ],
+    )?;
+    dev.launch(
+        "k_mul_inplace",
+        (grid_for(m), 1, 1),
+        (256, 1, 1),
+        &[Arg::buf(&s.cdec_grad), Arg::buf(&s.cdec), Arg::I64(m as i64)],
+    )?;
+    dev.launch(
+        "k_dn_add_last",
+        (m as u32, 1, 1),
+        (32, 1, 1),
+        &[
+            Arg::buf(&s.dgcum),
+            Arg::buf(&s.cdec_grad),
+            i32a(0),
+            i32a(nc as i32),
+            i32a(m as i32),
+            i32a(cs as i32),
+        ],
+    )?;
+    // dq/dk from the qkc matmul, written straight into the head-major token grads
+    dev.launch(
+        "k_dn_mul",
+        (grid_for(cm), 1, 1),
+        (256, 1, 1),
+        &[Arg::buf(&s.tmp_m1), Arg::buf(&s.dqkc), Arg::buf(&s.decc), Arg::I64(cm as i64)],
+    )?;
+    bgemm_nn(dev, m, cs, hd, cs, 1.0, &s.tmp_m1, smat, &s.kn, sv, 0.0, &s.dq_hm, sv)?;
+    bgemm_tn(dev, m, cs, hd, cs, 1.0, &s.tmp_m1, smat, &s.qn, sv, 0.0, &s.dk_hm, sv)?;
+    bgemm_nt(dev, m, cs, cs, hd, 1.0, &s.qn, sv, &s.kn, sv, 0.0, &s.tmp_m2, smat)?;
+    dev.launch(
+        "k_dn_gdiff_nonstrict_grad",
+        (m as u32, 1, 1),
+        (64, 1, 1),
+        &[
+            Arg::buf(&s.dgcum),
+            Arg::buf(&s.dqkc),
+            Arg::buf(&s.tmp_m2),
+            Arg::buf(&s.decc),
+            Arg::buf(&s.flag),
+            i32a(m as i32),
+            i32a(cs as i32),
+        ],
+    )?;
+    dev.launch(
+        "k_dn_qscaled_grad",
+        (m as u32, 1, 1),
+        (64, 1, 1),
+        &[
+            Arg::buf(&s.dq_hm),
+            Arg::buf(&s.dgcum),
+            Arg::buf(&s.dqs),
+            Arg::buf(&s.qn),
+            Arg::buf(&s.gcum),
+            i32a(m as i32),
+            i32a(cs as i32),
+            i32a(hd as i32),
+        ],
+    )?;
+    // A / rhs grads (dU = du_adj)
+    bgemm_tn(dev, m, cs, hd, cs, 1.0, &s.ainv, smat, &s.dW, sv, 0.0, &s.drhsw, sv)?;
+    bgemm_tn(dev, m, cs, hd, cs, 1.0, &s.ainv, smat, &s.duadj, sv, 0.0, &s.drhsu, sv)?;
+    bgemm_nt(dev, m, cs, cs, hd, 1.0, &s.dW, sv, &s.rhsw, sv, 0.0, &s.dAinv, smat)?;
+    bgemm_nt(dev, m, cs, cs, hd, 1.0, &s.duadj, sv, &s.rhsu, sv, 1.0, &s.dAinv, smat)?;
+    // dA = -A^-T @ d(A^-1) @ A^-T, into `a` (A itself is no longer needed)
+    let d_a = s.a.clone();
+    bgemm_tn(dev, m, cs, cs, cs, 1.0, &s.ainv, smat, &s.dAinv, smat, 0.0, &s.tmp_m1, smat)?;
+    bgemm_nt(dev, m, cs, cs, cs, -1.0, &s.tmp_m1, smat, &s.ainv, smat, 0.0, &d_a, smat)?;
+    dev.launch(
+        "k_dn_mask_mat",
+        (grid_for(cm), 1, 1),
+        (256, 1, 1),
+        &[Arg::buf(&d_a), i32a(m as i32), i32a(cs as i32), i32a(1)],
+    )?;
+    dev.launch(
+        "k_dn_a_decay_grad",
+        (m as u32, 1, 1),
+        (64, 1, 1),
+        &[
+            Arg::buf(&s.dgcum),
+            Arg::buf(&s.dbt),
+            Arg::buf(&s.dkk),
+            Arg::buf(&d_a),
+            Arg::buf(&s.bt_tok),
+            Arg::buf(&s.kk),
+            Arg::buf(&s.decs),
+            Arg::buf(&s.flag),
+            i32a(m as i32),
+            i32a(cs as i32),
+        ],
+    )?;
+    bgemm_nn(dev, m, cs, hd, cs, 1.0, &s.dkk, smat, &s.kn, sv, 1.0, &s.dk_hm, sv)?;
+    bgemm_tn(dev, m, cs, hd, cs, 1.0, &s.dkk, smat, &s.kn, sv, 1.0, &s.dk_hm, sv)?;
+    k_zero(dev, &s.dv_hm, s.nt_h)?;
+    dev.launch(
+        "k_dn_rhs_bwd",
+        (m as u32, 1, 1),
+        (64, 1, 1),
+        &[
+            Arg::buf(&s.dk_hm),
+            Arg::buf(&s.dv_hm),
+            Arg::buf(&s.dbt),
+            Arg::buf(&s.dgcum),
+            Arg::buf(&s.drhsw),
+            Arg::buf(&s.drhsu),
+            Arg::buf(&s.kn),
+            Arg::buf(&s.v),
+            Arg::buf(&s.gcum),
+            Arg::buf(&s.bt_tok),
+            i32a(m as i32),
+            i32a(cs as i32),
+            i32a(hd as i32),
+        ],
+    )?;
+    dev.launch(
+        "k_dn_kd_ef",
+        (m as u32, 1, 1),
+        (32, 1, 1),
+        &[Arg::buf(&s.kd_exp), Arg::buf(&s.kd_flag), Arg::buf(&s.gcum), i32a(m as i32), i32a(cs as i32)],
+    )?;
+    dev.launch(
+        "k_dn_kdec_grad_final",
+        (m as u32, 1, 1),
+        (64, 1, 1),
+        &[
+            Arg::buf(&s.dk_hm),
+            Arg::buf(&s.dgcum),
+            Arg::buf(&s.dkdec),
+            Arg::buf(&s.kn),
+            Arg::buf(&s.kd_exp),
+            Arg::buf(&s.kd_flag),
+            i32a(m as i32),
+            i32a(cs as i32),
+            i32a(hd as i32),
+        ],
+    )?;
+    // d log-alpha = reverse cumsum of d g_cum; d beta as is ([M, CS] = [B,NH,T]).
+    dev.launch(
+        "k_dn_revcumsum",
+        (m as u32, 1, 1),
+        (32, 1, 1),
+        &[Arg::buf(d_la_tok), Arg::buf(&s.dgcum), i32a(m as i32), i32a(cs as i32)],
+    )?;
+    k_copy(dev, d_bt_tok, &s.dbt, m * cs)?;
     Ok(())
 }

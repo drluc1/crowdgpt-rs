@@ -137,6 +137,7 @@ pub const KERNEL_NAMES: &[&str] = &[
     "k_dn_kdec_grad_final",
     "k_dn_unpack_chunk_hd",
     "k_dn_state_update",
+    "k_dn_state_update_strided",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -342,6 +343,8 @@ pub trait Backend: Send + Sync {
     fn sync(&self) -> Result<()>;
     /// (free bytes, total bytes)
     fn mem_info(&self) -> (u64, u64);
+    /// Return cached free blocks to the driver (backends with a block cache).
+    fn trim_cache(&self) {}
 
     fn launch(
         &self,
@@ -573,6 +576,12 @@ impl Device {
 
     #[track_caller]
     pub fn alloc(&self, len: usize) -> Result<Buf> {
+        ALLOC_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(len as u64 * 4, std::sync::atomic::Ordering::Relaxed);
+        if std::env::var_os("CROWDGPT_TRACE_ALLOC_ALL").is_some() {
+            let loc = std::panic::Location::caller();
+            eprintln!("[alloc-all] {} {}:{}", len, loc.file(), loc.line());
+        }
         if std::env::var_os("CROWDGPT_TRACE_ALLOC").is_some() && len >= (1 << 20) {
             let loc = std::panic::Location::caller();
             eprintln!("[alloc] {:>9.1} MiB {}:{}", len as f64 * 4.0 / 1048576.0, loc.file(), loc.line());
@@ -635,6 +644,12 @@ impl Device {
 
     pub fn sync(&self) -> Result<()> {
         self.inner.sync()
+    }
+
+    /// Release the allocator's cached free blocks, e.g. after a round's engine
+    /// is dropped, so the next model build sees all free memory.
+    pub fn trim_cache(&self) {
+        self.inner.trim_cache()
     }
 
     /// (free GiB, total GiB)
@@ -879,3 +894,7 @@ impl Device {
         )
     }
 }
+
+/// Number and total bytes of `Device::alloc` calls since start (profiling).
+pub static ALLOC_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ALLOC_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

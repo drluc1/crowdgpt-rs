@@ -1112,6 +1112,8 @@ pub struct V17Engine {
     pub grad_in_norms: Vec<f64>,
     /// Mean next-token CE (no z-loss, no MTP) of the last micro-step: what the round reports.
     pub last_ce: f32,
+    /// Accumulated phase times (`CROWDGPT_V17_PROF`).
+    pub prof: V17Prof,
 }
 
 fn k_embed_bwd_kernel(dev: &Device, dx: &Buf, gwte: &Buf, idx: &Buf, nt: usize, d: usize) -> Result<()> {
@@ -1421,6 +1423,7 @@ impl V17Engine {
             engram_gate_tanh: 0.0,
             grad_in_norms: Vec::new(),
             last_ce: f32::NAN,
+            prof: V17Prof::new(std::env::var_os("CROWDGPT_V17_PROF").is_some()),
         })
     }
 
@@ -2519,6 +2522,41 @@ fn dot_dev(dev: &Device, acc: &Buf, a: &Buf, b: &Buf, n: usize) -> Result<f32> {
     Ok(dev.clone_dtoh(&acc.slice(0..1))?[0])
 }
 
+/// Phase timer for `CROWDGPT_V17_PROF`: syncs the device at each mark and
+/// accumulates wall time per phase name (off: every call is a no-op).
+pub struct V17Prof {
+    on: bool,
+    last: std::time::Instant,
+    pub acc: Vec<(&'static str, f64)>,
+}
+
+impl V17Prof {
+    fn new(on: bool) -> Self {
+        V17Prof { on, last: std::time::Instant::now(), acc: Vec::new() }
+    }
+    fn start(&mut self, dev: &Device) -> Result<()> {
+        if self.on {
+            dev.sync()?;
+            self.last = std::time::Instant::now();
+        }
+        Ok(())
+    }
+    fn mark(&mut self, dev: &Device, name: &'static str) -> Result<()> {
+        if !self.on {
+            return Ok(());
+        }
+        dev.sync()?;
+        let now = std::time::Instant::now();
+        let dt = (now - self.last).as_secs_f64();
+        self.last = now;
+        match self.acc.iter_mut().find(|(n, _)| *n == name) {
+            Some(e) => e.1 += dt,
+            None => self.acc.push((name, dt)),
+        }
+        Ok(())
+    }
+}
+
 fn debug_on() -> bool {
     std::env::var_os("CROWDGPT_V17_DEBUG").is_some()
 }
@@ -2552,9 +2590,12 @@ impl V17Engine {
         let kvd = cfg.kv_dim();
         let use_vres = cfg.use_value_residual;
 
+        let mut prof = std::mem::replace(&mut self.prof, V17Prof::new(false));
+        prof.start(&dev)?;
         let x_ids = self.sc.x_ids.slice(0..nt);
         dev.memcpy_htod_i32(x, &x_ids)?;
         self.forward_features(x, &x_ids)?;
+        prof.mark(&dev, "forward")?;
 
         // ---- head: CE + z-loss on the final hidden ----
         let wte = offs.embed.slice(&w);
@@ -2565,6 +2606,7 @@ impl V17Engine {
             cfg.z_loss_weight, &dxe, false, bf16,
         )?;
         self.last_ce = self.sc.last_ce;
+        prof.mark(&dev, "head CE fwd+bwd")?;
 
         // ---- MTP (t+2): mtp_head(xe[:, :-1], embed(x[:, 1:])) vs y[:, 1:] ----
         if offs.mtp_proj.is_some() && cfg.mtp_weight > 0.0 && t > 1 {
@@ -2616,6 +2658,7 @@ impl V17Engine {
             k_embed_bwd_kernel(&dev, &de, &g_wte, &mtp_ids, rows, d)?;
         }
 
+        prof.mark(&dev, "MTP fwd+bwd")?;
         // ---- final norm backward ----
         let n_eff = cfg.effective_layers();
         let mut cur = self.grad_b.slice(0..nt * d);
@@ -2636,6 +2679,7 @@ impl V17Engine {
         if dbg {
             self.grad_in_norms = vec![f64::NAN; n_eff];
         }
+        prof.mark(&dev, "final norm bwd")?;
         // ---- exit blocks ----
         let core_base = cfg.num_entry;
         let exit_base = cfg.num_entry + cfg.num_core * cfg.num_loops;
@@ -2649,6 +2693,7 @@ impl V17Engine {
                 if use_vres { Some(&v0) } else { None },
                 Some(&dv0), dal.as_ref(), None,
             )?;
+            prof.mark(&dev, "bwd GQA block")?;
             std::mem::swap(&mut cur, &mut other);
             if dbg {
                 self.grad_in_norms[exit_base + ei] = buf_norm(&dev, &cur)?;
@@ -2669,6 +2714,7 @@ impl V17Engine {
                         &dev, &cfg, bo, &w, &g, &mut self.sc, &mut self.dn, &xin, &cur, &other,
                         b, t, bf16, lp as i32, fa.as_ref(), fm.as_ref(), fag.as_ref(), fmg.as_ref(),
                     )?;
+                    prof.mark(&dev, "bwd DeltaNet block")?;
                 } else {
                     let dal = bo.v_res_alpha.map(|p| p.slice(&g));
                     gqa_block_backward(
@@ -2677,6 +2723,7 @@ impl V17Engine {
                         if use_vres { Some(&v0) } else { None },
                         Some(&dv0), dal.as_ref(), None,
                     )?;
+                    prof.mark(&dev, "bwd GQA block")?;
                 }
                 std::mem::swap(&mut cur, &mut other);
                 if dbg {
@@ -2707,6 +2754,7 @@ impl V17Engine {
                 k_add_inplace(&dev, &dx_entry, &cur, nt * d)?;
                 k_copy(&dev, &cur, &dx_entry, nt * d)?;
             }
+            prof.mark(&dev, "loop conditioner bwd")?;
         }
 
         // ---- entry blocks (reverse), engram after block engram_layer-1 ----
@@ -2715,6 +2763,7 @@ impl V17Engine {
         for i in (0..cfg.num_entry).rev() {
             if i == eng_idx && has_engram {
                 self.engram_backward(&cur)?;
+                prof.mark(&dev, "engram bwd")?;
             }
             let bo = &offs.entry[i];
             let xin = self.ckpt[i].slice(0..nt * d);
@@ -2729,6 +2778,7 @@ impl V17Engine {
                 dal.as_ref(),
                 if producer { Some(&dv0) } else { None },
             )?;
+            prof.mark(&dev, "bwd GQA block")?;
             std::mem::swap(&mut cur, &mut other);
             if dbg {
                 self.grad_in_norms[i] = buf_norm(&dev, &cur)?;
@@ -2737,6 +2787,8 @@ impl V17Engine {
 
         // ---- token embedding ----
         k_embed_bwd_kernel(&dev, &cur, &g_wte, &x_ids, nt, d)?;
+        prof.mark(&dev, "embed bwd")?;
+        self.prof = prof;
         Ok(total / ls)
     }
 

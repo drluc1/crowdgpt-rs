@@ -12,7 +12,7 @@ use cudarc::driver::{CudaContext, CudaFunction};
 use cudarc::nvrtc::{CompileOptions, compile_ptx_with_opts};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::{Arg, Backend, BackendKind, Buf};
 
@@ -23,6 +23,38 @@ pub struct CudaBackend {
     funcs: Arc<HashMap<&'static str, CudaFunction>>,
     name: String,
     cc: (i32, i32),
+    pool: Arc<Mutex<BlockCache>>,
+}
+
+/// Caching allocator. `cuMemFree` synchronizes the whole device, so freeing the
+/// per-call scratch of every backward stalls the CPU behind the GPU hundreds of
+/// times per step. Freed blocks go back to a free list keyed by size and the
+/// next allocation of that size reuses them. Every kernel and copy runs on the
+/// one stream, so a block freed after its last use was enqueued is safe to hand
+/// to the next work enqueued on that stream. When `cuMemAlloc` fails, the cache
+/// is released and the allocation retried, so peak usage never exceeds what the
+/// driver could give without the cache.
+#[derive(Default)]
+struct BlockCache {
+    /// Live blocks: device pointer -> size in bytes.
+    live: HashMap<u64, usize>,
+    /// Free blocks by size.
+    free: HashMap<usize, Vec<u64>>,
+    cached_bytes: usize,
+    disabled: bool,
+}
+
+impl BlockCache {
+    fn release_all(&mut self) {
+        for (_, ptrs) in self.free.drain() {
+            for p in ptrs {
+                unsafe {
+                    let _ = cu_sys::cuMemFree_v2(p as cu_sys::CUdeviceptr);
+                }
+            }
+        }
+        self.cached_bytes = 0;
+    }
 }
 
 impl CudaBackend {
@@ -68,6 +100,10 @@ impl CudaBackend {
             funcs: Arc::new(funcs),
             name,
             cc: (major, minor),
+            pool: Arc::new(Mutex::new(BlockCache {
+                disabled: std::env::var_os("CROWDGPT_NO_ALLOC_CACHE").is_some(),
+                ..Default::default()
+            })),
         })
     }
 
@@ -121,22 +157,34 @@ impl Backend for CudaBackend {
     }
 
     fn alloc(&self, dev: &super::Device, bytes: usize) -> Result<Buf> {
-        let bytes = bytes.max(4);
-        let mut dptr: cu_sys::CUdeviceptr = 0;
-        unsafe {
-            let r = cu_sys::cuMemAlloc_v2(&mut dptr, bytes);
-            if r != cu_sys::CUresult::CUDA_SUCCESS {
-                return Err(anyhow!("cuMemAlloc_v2({bytes}): {r:?}"));
+        // The block is rounded to 512 bytes (alignment, and near-equal sizes share
+        // blocks); the buffer itself keeps the requested length.
+        let want = bytes.max(4);
+        let bytes = want.div_ceil(512) * 512;
+        let mut pool = self.pool.lock().unwrap();
+        let reused = pool.free.get_mut(&bytes).and_then(|v| v.pop());
+        let dptr = match reused {
+            Some(p) => {
+                pool.cached_bytes -= bytes;
+                p
             }
-        }
-        Ok(Buf::from_parts(
-            dev.clone(),
-            dptr as u64,
-            bytes,
-            0,
-            bytes / 4,
-            Box::new(()),
-        ))
+            None => {
+                self.ctx.bind_to_thread().ok();
+                let mut dptr: cu_sys::CUdeviceptr = 0;
+                let mut r = unsafe { cu_sys::cuMemAlloc_v2(&mut dptr, bytes) };
+                if r != cu_sys::CUresult::CUDA_SUCCESS && pool.cached_bytes > 0 {
+                    pool.release_all();
+                    r = unsafe { cu_sys::cuMemAlloc_v2(&mut dptr, bytes) };
+                }
+                if r != cu_sys::CUresult::CUDA_SUCCESS {
+                    return Err(anyhow!("cuMemAlloc_v2({bytes}): {r:?}"));
+                }
+                dptr as u64
+            }
+        };
+        pool.live.insert(dptr, bytes);
+        drop(pool);
+        Ok(Buf::from_parts(dev.clone(), dptr, bytes, 0, want / 4, Box::new(())))
     }
 
     fn make_ptr(&self, base: u64, offset: usize) -> u64 {
@@ -144,6 +192,14 @@ impl Backend for CudaBackend {
     }
 
     fn free_raw(&self, ptr: u64) -> Result<()> {
+        let mut pool = self.pool.lock().unwrap();
+        let bytes = pool.live.remove(&ptr);
+        if let (Some(bytes), false) = (bytes, pool.disabled) {
+            pool.free.entry(bytes).or_default().push(ptr);
+            pool.cached_bytes += bytes;
+            return Ok(());
+        }
+        drop(pool);
         unsafe {
             let r = cu_sys::cuMemFree_v2(ptr as cu_sys::CUdeviceptr);
             if r != cu_sys::CUresult::CUDA_SUCCESS {
@@ -151,6 +207,11 @@ impl Backend for CudaBackend {
             }
         }
         Ok(())
+    }
+
+    fn trim_cache(&self) {
+        self.ctx.bind_to_thread().ok();
+        self.pool.lock().unwrap().release_all();
     }
 
     fn copy_htod(&self, buf: &Buf, src: &[f32]) -> Result<()> {
@@ -231,7 +292,9 @@ impl Backend for CudaBackend {
 
     fn mem_info(&self) -> (u64, u64) {
         let (free, total) = self.ctx.mem_get_info().unwrap_or((0, 0));
-        (free as u64, total as u64)
+        // Cached free blocks are available to this process.
+        let cached = self.pool.lock().map(|p| p.cached_bytes).unwrap_or(0);
+        ((free + cached) as u64, total as u64)
     }
 
     fn launch(

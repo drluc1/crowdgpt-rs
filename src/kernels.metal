@@ -1158,6 +1158,14 @@ kernel void k_dn_add_last(device float* dgcum [[buffer(0)]], device const float*
     if (b >= bh) return;
     dgcum[((int64_t)c * bh + b) * CS + CS - 1] += vals[b];
 }
+kernel void k_dn_state_update_strided(device float* out [[buffer(0)]], device const float* gs_o [[buffer(1)]], device const float* prev [[buffer(2)]], device const float* cdecay [[buffer(3)]], constant int& batch [[buffer(4)]], constant int& hd2 [[buffer(5)]], constant int64_t& bstride [[buffer(6)]], constant int& cstride [[buffer(7)]], uint gid [[thread_position_in_grid]], uint gsz [[threads_per_grid]]) {
+    int64_t total = (int64_t)batch * hd2;
+    for (int64_t i = gid; i < total; i += gsz) {
+        int b = (int)(i / hd2);
+        int64_t p = (int64_t)b * bstride + (i - (int64_t)b * hd2);
+        out[p] = gs_o[p] + prev[p] * cdecay[(int64_t)b * cstride];
+    }
+}
 kernel void k_dn_state_update(device float* out [[buffer(0)]], device const float* gs_o [[buffer(1)]], device const float* gs_prev [[buffer(2)]], device const float* cdecay [[buffer(3)]], constant int& batch [[buffer(4)]], constant int& hd2 [[buffer(5)]], uint gid [[thread_position_in_grid]], uint gsz [[threads_per_grid]]) {
     int64_t total = (int64_t)batch * hd2;
     for (int64_t i = gid; i < total; i += gsz) {

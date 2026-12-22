@@ -732,6 +732,8 @@ fn run_bench_v17(args: Args) -> Result<()> {
     }
     eng.gpu.sync()?;
     let t0 = Instant::now();
+    let a0 = backend::ALLOC_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    let b0 = backend::ALLOC_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let mut losses = Vec::new();
     for _ in 0..args.steps {
         fill(&mut eng, &mut x, &mut y);
@@ -739,6 +741,18 @@ fn run_bench_v17(args: Args) -> Result<()> {
     }
     eng.gpu.sync()?;
     let micro = t0.elapsed().as_secs_f64() / args.steps.max(1) as f64;
+    let n_alloc = (backend::ALLOC_COUNT.load(std::sync::atomic::Ordering::Relaxed) - a0) / args.steps.max(1) as u64;
+    let alloc_mb = (backend::ALLOC_BYTES.load(std::sync::atomic::Ordering::Relaxed) - b0) as f64
+        / args.steps.max(1) as f64 / 1048576.0;
+    eprintln!("allocations per micro-step: {n_alloc} ({alloc_mb:.0} MiB)");
+    if !eng.prof.acc.is_empty() {
+        let tot: f64 = eng.prof.acc.iter().map(|e| e.1).sum();
+        eprintln!("phase times per micro-step (synced):");
+        for (n, v) in &eng.prof.acc {
+            let per = v / (args.steps + args.warmup).max(1) as f64;
+            eprintln!("  {n:24} {:8.1} ms  {:5.1}%", per * 1e3, v / tot * 100.0);
+        }
+    }
     let (end, norm, finite) = eng.window_end_scaled(0, 0)?;
     let per_step = micro + end / accum as f64;
     let tps = (args.batch * args.seq) as f64 / per_step;
@@ -796,10 +810,28 @@ pub fn run_dn_test(dir: &Path, b: usize, t: usize) -> Result<()> {
     let mut s = dn::DnScratch::new(&dev, &cfg, b, t)?;
     let out = dev.alloc(n)?;
     let tmp = dev.alloc(n)?;
-    dn::dn_forward(&dev, &mut s, &cfg, &q, &k, &v, &g, &al, &be, &onw, &out, &tmp, false)?;
     let (dq, dk, dv, dg) = (dev.alloc(n)?, dev.alloc(n)?, dev.alloc(n)?, dev.alloc(n)?);
     let (dal, dbe, don) = (dev.alloc(nhh)?, dev.alloc(nhh)?, dev.alloc(hd)?);
-    dn::dn_backward(&dev, &mut s, &cfg, &dout, &onw, &dq, &dk, &dv, &dg, &dal, &dbe, &don, false)?;
+    let reps: usize = std::env::var("CROWDGPT_DN_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let (mut tf, mut tb) = (0.0f64, 0.0f64);
+    for r in 0..reps {
+        for bf in [&dq, &dk, &dv, &dg, &dal, &dbe, &don] {
+            dev.memset_zero(bf)?;
+        }
+        dev.sync()?;
+        let t0 = Instant::now();
+        dn::dn_forward(&dev, &mut s, &cfg, &q, &k, &v, &g, &al, &be, &onw, &out, &tmp, false)?;
+        dev.sync()?;
+        let t1 = Instant::now();
+        dn::dn_backward(&dev, &mut s, &cfg, &dout, &onw, &dq, &dk, &dv, &dg, &dal, &dbe, &don, false)?;
+        dev.sync()?;
+        if r > 0 || reps == 1 {
+            tf += (t1 - t0).as_secs_f64();
+            tb += t1.elapsed().as_secs_f64();
+        }
+    }
+    let k_eff = if reps > 1 { reps - 1 } else { 1 } as f64;
+    println!("dn_forward {:.1} ms, dn_backward {:.1} ms", tf / k_eff * 1e3, tb / k_eff * 1e3);
     let mut res: Vec<f32> = Vec::new();
     for bf in [&out, &dq, &dk, &dv, &dg, &dal, &dbe, &don] {
         res.extend(dev.clone_dtoh(bf)?);

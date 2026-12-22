@@ -1107,6 +1107,8 @@ fn run_round_with_heartbeat(
         None
     };
     let seed = meta.cc_seed.unwrap_or(1).max(1) as u64;
+    // The previous round's buffers sit in the allocator cache: give them back first.
+    gpu.trim_cache();
     let built = match &v17_cfg {
         Some(cfg) => {
             log_info("Model: Crowd-v1.7 (looped DeltaNet/GQA, engram, MTP)");
