@@ -880,6 +880,14 @@ fn run_bench_v17(args: Args) -> Result<()> {
         fill(&mut eng, &mut x, &mut y);
         let l = eng.micro_step(&x, &y, ls)?;
         eprintln!("warmup micro {w}: loss {l:.6}");
+        if args.grad_report && w == 0 {
+            // Per-parameter dense gradient norms after the first micro-step.
+            let norms = eng.grad_norms()?;
+            for (i, ((p, _), g)) in eng.offs.all.iter().zip(&norms).enumerate() {
+                eprintln!("grad {i} off {} len {} {g:.9e}", p.off, p.len);
+            }
+            eprintln!("grad engram - {:.9e}", eng.engram_grad_norm());
+        }
     }
     if args.warmup > 0 {
         let (s, n, f) = eng.window_end_scaled(0, 0)?;

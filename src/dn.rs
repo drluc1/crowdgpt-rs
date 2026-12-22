@@ -132,6 +132,10 @@ impl DnScratch {
         let nh = cfg.n_heads;
         let hd = cfg.head_dim;
         let cs = cfg.deltanet_chunk.min(t.max(1)).max(16);
+        if cs > 64 {
+            // Every DeltaNet kernel runs one 64-thread block per chunk matrix.
+            anyhow::bail!("DeltaNet chunk size {cs} is not supported (at most 64)");
+        }
         let nchunk = t.div_ceil(cs);
         let bh = b * nh;
         let nt_h = bh * t * hd;
