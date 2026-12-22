@@ -570,23 +570,23 @@ impl CudaBackend {
             }
             r => r.map(|_| plan),
         };
-        if let (Some(idx), Some(e0)) = (trial, ev0) {
-            if let Some(e1) = self.tune_event() {
-                unsafe {
-                    cu_sys::cuEventRecord(e1 as cu_sys::CUevent, self.stream.cu_stream());
-                }
-                let mut plans = self.gemm_plans.lock().unwrap();
-                if let Some(TuneState::Exploring {
-                    cands,
-                    trials,
-                    screen,
-                }) = plans.get_mut(key)
-                {
-                    trials.push((idx, e0, e1));
-                    if trials.len() >= cands.len() * GEMM_TUNE_TRIALS {
-                        let chosen = self.tune_decide(key, cands, trials, screen);
-                        plans.insert(*key, TuneState::Done(chosen));
-                    }
+        if let (Some(idx), Some(e0)) = (trial, ev0)
+            && let Some(e1) = self.tune_event()
+        {
+            unsafe {
+                cu_sys::cuEventRecord(e1 as cu_sys::CUevent, self.stream.cu_stream());
+            }
+            let mut plans = self.gemm_plans.lock().unwrap();
+            if let Some(TuneState::Exploring {
+                cands,
+                trials,
+                screen,
+            }) = plans.get_mut(key)
+            {
+                trials.push((idx, e0, e1));
+                if trials.len() >= cands.len() * GEMM_TUNE_TRIALS {
+                    let chosen = self.tune_decide(key, cands, trials, screen);
+                    plans.insert(*key, TuneState::Done(chosen));
                 }
             }
         }
