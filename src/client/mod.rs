@@ -26,11 +26,14 @@ use crate::backend::{BackendKind, Device, Precision};
 use crate::http::HttpClient;
 use crate::params::{DIM, HEAD_DIM, LOSS_CHUNK, MLP_HIDDEN, N_HEADS, N_KV_HEADS, N_LAYERS, VOCAB};
 
-pub const CLIENT_VERSION: &str = "4.27";
+pub const CLIENT_VERSION: &str = "4.45";
 pub const DEFAULT_SERVER: &str = "https://server.crowdgpt.net";
 pub const DATASET_REPO_ID: &str = "Vxtzq/CrowdGPT";
 pub const HF_MODEL_REPO_ID: &str = "Vxtzq/Crowd-v1.6";
 pub const MAX_SEQ_LEN: usize = 2048;
+pub const MAX_SEQ_LEN_V17: usize = 4096;
+pub const MODEL_VERSIONS: &str = "v1.6,v1.7";
+pub const DELTANET_KERNEL: &str = "torch";
 
 pub const EXPECTED_MODEL_BYTES: usize = crate::params::EXPECTED_MODEL_NUMEL * 2;
 pub const EXPECTED_ENGRAM_BYTES: usize = crate::params::EXPECTED_ENGRAM_NUMEL * 2;
@@ -131,6 +134,7 @@ pub(crate) struct ServerCodec {
     pub codec: Option<String>,
     pub frac: Option<f64>,
     pub engram_codec: Option<String>,
+    pub control_codec: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +162,7 @@ pub(crate) struct Client {
     pub(crate) auth_backoff_s: f64,
     pub(crate) server_codec: ServerCodec,
     pub(crate) bs_declared: usize,
+    pub(crate) bs_declared_v17: usize,
     pub(crate) bs_downscales: usize,
     pub(crate) sparse_container: String,
 }
@@ -425,7 +430,61 @@ pub(crate) fn estimate_vram_bytes(bs: usize, sl: usize, u8: bool) -> u64 {
     head_bytes + block_bytes + act + loss + workspace
 }
 
+/// Conservative VRAM estimate for Crowd-v1.7 (mirrors the Python planner).
+pub(crate) fn estimate_vram_bytes_v17(bs: usize, sl: usize, u8: bool, cfg: &crate::v17::V17Config) -> u64 {
+    let dim = cfg.dim as u64;
+    let vocab = cfg.vocab as u64;
+    let d_ff = cfg.mlp_hidden as u64;
+    let n_phys = (cfg.num_entry + cfg.num_core + cfg.num_exit) as u64;
+    let n_eff = cfg.effective_layers() as u64;
+    let ce_chunk = cfg.chunked_ce_tokens.max(32) as u64;
+    let head_params = vocab * dim;
+    let per_block = dim * d_ff * 3 + dim * dim * 4;
+    let total_core = head_params + n_phys * per_block + (dim * d_ff * 3 + dim * dim * 2);
+    let opt = if u8 { 2u64 } else { 8u64 };
+    let param_bytes = total_core * (4 + 4 + opt);
+    let bs = bs as u64;
+    let sl = sl as u64;
+    let act = n_eff * bs * sl * dim * 4 + bs * sl * (dim * 14 + d_ff * 3) * 4;
+    let loss = (bs * sl).min(ce_chunk) * vocab * 4;
+    // DeltaNet chunked-WY scratch and activations.
+    let extra = (bs * cfg.n_heads as u64 * (sl / cfg.deltanet_chunk as u64)) * 64 * 64 * 4 * 3
+        + bs * sl * dim * 4 * 6;
+    let workspace = (ALLOCATOR_RESERVE_GB * 1024.0 * 1024.0 * 1024.0) as u64;
+    param_bytes + act + loss + extra + workspace
+}
+
 impl Client {
+    pub(crate) fn recommend_batch_size_v17(
+        &self,
+        sl: usize,
+        force_mode: Option<&str>,
+        cfg: &crate::v17::V17Config,
+    ) -> usize {
+        let u8 = force_mode == Some("adamw8bit");
+        let budget = (self.vram_budget_gb.max(0.0) * 1024.0 * 1024.0 * 1024.0) as u64;
+        let mut best = 1usize;
+        for &bs in ALLOWED_BATCH_SIZES {
+            if estimate_vram_bytes_v17(bs, sl, u8, cfg) <= budget {
+                best = bs;
+            } else {
+                break;
+            }
+        }
+        best
+    }
+
+    pub(crate) fn spk3_header(&self) -> String {
+        let local = std::env::var("CROWDGPT_DELTA_CODEC")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        if self.sparse_container == "sk2" && !local {
+            crate::v17::V17_SPK3_TAG.to_string()
+        } else {
+            String::new()
+        }
+    }
+
     pub(crate) fn recommend_batch_size(&self, sl: usize, force_mode: Option<&str>) -> usize {
         let u8 = force_mode == Some("adamw8bit");
         let budget = (self.vram_budget_gb.max(0.0) * 1024.0 * 1024.0 * 1024.0) as u64;
@@ -468,6 +527,13 @@ impl Client {
         } else {
             bs_est
         };
+        let v17_cfg = crate::v17::V17Config::default();
+        let bs_v17 = self.recommend_batch_size_v17(MAX_SEQ_LEN_V17, None, &v17_cfg);
+        let declared_v17 = if self.bs_declared_v17 > 0 {
+            self.bs_declared_v17
+        } else {
+            bs_v17
+        };
         let mut h = vec![
             (
                 "X-Client-Backend".into(),
@@ -475,6 +541,11 @@ impl Client {
             ),
             ("X-Client-Batch-Size".into(), bs_est.to_string()),
             ("X-Client-Batch-Size-Declared".into(), declared.to_string()),
+            ("X-Client-Batch-Size-V17".into(), bs_v17.to_string()),
+            (
+                "X-Client-Batch-Size-Declared-V17".into(),
+                declared_v17.to_string(),
+            ),
             (
                 "X-Client-Oom-Downscales".into(),
                 self.bs_downscales.to_string(),
@@ -492,6 +563,7 @@ impl Client {
                 "X-Client-Engram".into(),
                 if self.engram_active { "1" } else { "0" }.into(),
             ),
+            ("X-Client-SPK3".into(), self.spk3_header()),
             ("X-Client-Delta-Codec".into(), "sparse".into()),
             ("X-Client-Engram-Codec".into(), "q4".into()),
             ("X-Client-Target-Lr".into(), "1".into()),
@@ -500,6 +572,8 @@ impl Client {
             ("X-Client-Device".into(), self.device_id.clone()),
             ("X-Client-Compute-Cap".into(), self.compute_cap.clone()),
             ("X-Client-Version".into(), CLIENT_VERSION.into()),
+            ("X-Client-Model-Versions".into(), MODEL_VERSIONS.into()),
+            ("X-Client-DeltaNet-Kernel".into(), DELTANET_KERNEL.into()),
         ];
         if let Some(tps) = self.reported_tokens_per_sec() {
             h.push(("X-Client-Tokens-Per-Sec".into(), format!("{tps:.0}")));
@@ -515,6 +589,8 @@ impl Client {
         h.push(("X-Client-Device".into(), self.device_id.clone()));
         h.push(("X-Client-Version".into(), CLIENT_VERSION.into()));
         h.push(("X-Client-Engram-Codec".into(), "q4".into()));
+        h.push(("X-Client-Model-Versions".into(), MODEL_VERSIONS.into()));
+        h.push(("X-Client-DeltaNet-Kernel".into(), DELTANET_KERNEL.into()));
         h
     }
 }
@@ -861,6 +937,7 @@ pub fn run_client(cfg: ClientConfig) -> Result<i32> {
         auth_backoff_s: 30.0,
         server_codec: ServerCodec::default(),
         bs_declared: 0,
+        bs_declared_v17: 0,
         bs_downscales: 0,
         sparse_container,
     };

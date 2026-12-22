@@ -34,6 +34,18 @@ __device__ __forceinline__ float bf16_rne(float x) {
     return __uint_as_float(u);
 }
 
+__device__ __forceinline__ int aligned16(const void* p) {
+    return (reinterpret_cast<unsigned long long>(p) & 15ULL) == 0ULL;
+}
+__device__ __forceinline__ float4 bf16_rne4(float4 v) {
+    float4 r;
+    r.x = bf16_rne(v.x);
+    r.y = bf16_rne(v.y);
+    r.z = bf16_rne(v.z);
+    r.w = bf16_rne(v.w);
+    return r;
+}
+
 __device__ __forceinline__ int warp_lane() {
     return (int)(threadIdx.x % (unsigned int)warpSize);
 }
@@ -86,56 +98,158 @@ __device__ __forceinline__ float block_max(float v, float* sh) {
 }
 
 // ---------------------------------------------------------------------------
-// Elementwise utilities
+// Elementwise utilities (vectorized float4 when both pointers are 16B aligned)
 // ---------------------------------------------------------------------------
 extern "C" __global__ void k_zero(float* x, long long n) {
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long stride = (long long)gridDim.x * blockDim.x;
-    for (; i < n; i += stride) x[i] = 0.f;
+    if (aligned16(x)) {
+        long long nv = n >> 2;
+        float4* x4 = reinterpret_cast<float4*>(x);
+        float4 z;
+        z.x = z.y = z.z = z.w = 0.f;
+        for (long long v = i; v < nv; v += stride) x4[v] = z;
+        long long tail = n - (nv << 2);
+        if (i < tail) x[(nv << 2) + i] = 0.f;
+    } else {
+        for (long long j = i; j < n; j += stride) x[j] = 0.f;
+    }
 }
 extern "C" __global__ void k_copy(float* dst, const float* src, long long n) {
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long stride = (long long)gridDim.x * blockDim.x;
-    for (; i < n; i += stride) dst[i] = src[i];
+    if (aligned16(dst) && aligned16(src)) {
+        long long nv = n >> 2;
+        float4* d4 = reinterpret_cast<float4*>(dst);
+        const float4* s4 = reinterpret_cast<const float4*>(src);
+        for (long long v = i; v < nv; v += stride) d4[v] = s4[v];
+        long long tail = n - (nv << 2);
+        if (i < tail) dst[(nv << 2) + i] = src[(nv << 2) + i];
+    } else {
+        for (long long j = i; j < n; j += stride) dst[j] = src[j];
+    }
 }
 extern "C" __global__ void k_scale(float* x, long long n, float s) {
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long stride = (long long)gridDim.x * blockDim.x;
-    for (; i < n; i += stride) x[i] *= s;
+    if (aligned16(x)) {
+        long long nv = n >> 2;
+        float4* x4 = reinterpret_cast<float4*>(x);
+        for (long long v = i; v < nv; v += stride) {
+            float4 r = x4[v];
+            r.x *= s; r.y *= s; r.z *= s; r.w *= s;
+            x4[v] = r;
+        }
+        long long tail = n - (nv << 2);
+        if (i < tail) x[(nv << 2) + i] *= s;
+    } else {
+        for (long long j = i; j < n; j += stride) x[j] *= s;
+    }
 }
 extern "C" __global__ void k_add_inplace(float* a, const float* b, long long n) {
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long stride = (long long)gridDim.x * blockDim.x;
-    for (; i < n; i += stride) a[i] += b[i];
+    if (aligned16(a) && aligned16(b)) {
+        long long nv = n >> 2;
+        float4* a4 = reinterpret_cast<float4*>(a);
+        const float4* b4 = reinterpret_cast<const float4*>(b);
+        for (long long v = i; v < nv; v += stride) {
+            float4 x = a4[v], y = b4[v];
+            x.x += y.x; x.y += y.y; x.z += y.z; x.w += y.w;
+            a4[v] = x;
+        }
+        long long tail = n - (nv << 2);
+        if (i < tail) a[(nv << 2) + i] += b[(nv << 2) + i];
+    } else {
+        for (long long j = i; j < n; j += stride) a[j] += b[j];
+    }
 }
 extern "C" __global__ void k_add_out(float* out, const float* a, const float* b, long long n) {
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long stride = (long long)gridDim.x * blockDim.x;
-    for (; i < n; i += stride) out[i] = a[i] + b[i];
+    if (aligned16(out) && aligned16(a) && aligned16(b)) {
+        long long nv = n >> 2;
+        float4* o4 = reinterpret_cast<float4*>(out);
+        const float4* a4 = reinterpret_cast<const float4*>(a);
+        const float4* b4 = reinterpret_cast<const float4*>(b);
+        for (long long v = i; v < nv; v += stride) {
+            float4 x = a4[v], y = b4[v], r;
+            r.x = x.x + y.x; r.y = x.y + y.y; r.z = x.z + y.z; r.w = x.w + y.w;
+            o4[v] = r;
+        }
+        long long tail = n - (nv << 2);
+        if (i < tail) out[(nv << 2) + i] = a[(nv << 2) + i] + b[(nv << 2) + i];
+    } else {
+        for (long long j = i; j < n; j += stride) out[j] = a[j] + b[j];
+    }
 }
 extern "C" __global__ void k_add_scaled(float* a, const float* b, float alpha, long long n) {
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long stride = (long long)gridDim.x * blockDim.x;
-    for (; i < n; i += stride) a[i] += alpha * b[i];
+    if (aligned16(a) && aligned16(b)) {
+        long long nv = n >> 2;
+        float4* a4 = reinterpret_cast<float4*>(a);
+        const float4* b4 = reinterpret_cast<const float4*>(b);
+        for (long long v = i; v < nv; v += stride) {
+            float4 x = a4[v], y = b4[v];
+            x.x += alpha * y.x; x.y += alpha * y.y;
+            x.z += alpha * y.z; x.w += alpha * y.w;
+            a4[v] = x;
+        }
+        long long tail = n - (nv << 2);
+        if (i < tail) a[(nv << 2) + i] += alpha * b[(nv << 2) + i];
+    } else {
+        for (long long j = i; j < n; j += stride) a[j] += alpha * b[j];
+    }
 }
 
 // bf16 rounding helpers (autocast parity).
 extern "C" __global__ void k_bf16_round(float* x, long long n) {
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long stride = (long long)gridDim.x * blockDim.x;
-    for (; i < n; i += stride) x[i] = bf16_rne(x[i]);
+    if (aligned16(x)) {
+        long long nv = n >> 2;
+        float4* x4 = reinterpret_cast<float4*>(x);
+        for (long long v = i; v < nv; v += stride) x4[v] = bf16_rne4(x4[v]);
+        long long tail = n - (nv << 2);
+        if (i < tail) x[(nv << 2) + i] = bf16_rne(x[(nv << 2) + i]);
+    } else {
+        for (long long j = i; j < n; j += stride) x[j] = bf16_rne(x[j]);
+    }
 }
 extern "C" __global__ void k_copy_round_bf16(float* dst, const float* src, long long n) {
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long stride = (long long)gridDim.x * blockDim.x;
-    for (; i < n; i += stride) dst[i] = bf16_rne(src[i]);
+    if (aligned16(dst) && aligned16(src)) {
+        long long nv = n >> 2;
+        float4* d4 = reinterpret_cast<float4*>(dst);
+        const float4* s4 = reinterpret_cast<const float4*>(src);
+        for (long long v = i; v < nv; v += stride) d4[v] = bf16_rne4(s4[v]);
+        long long tail = n - (nv << 2);
+        if (i < tail) dst[(nv << 2) + i] = bf16_rne(src[(nv << 2) + i]);
+    } else {
+        for (long long j = i; j < n; j += stride) dst[j] = bf16_rne(src[j]);
+    }
 }
 // dst += bf16_rne(src): the gradient-accumulation contract of bf16 autocast
 // (each micro-batch contributes its bf16-rounded gradient to fp32 masters).
 extern "C" __global__ void k_add_round_bf16(float* dst, const float* src, long long n) {
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long stride = (long long)gridDim.x * blockDim.x;
-    for (; i < n; i += stride) dst[i] += bf16_rne(src[i]);
+    if (aligned16(dst) && aligned16(src)) {
+        long long nv = n >> 2;
+        float4* d4 = reinterpret_cast<float4*>(dst);
+        const float4* s4 = reinterpret_cast<const float4*>(src);
+        for (long long v = i; v < nv; v += stride) {
+            float4 x = d4[v], y = bf16_rne4(s4[v]);
+            x.x += y.x; x.y += y.y; x.z += y.z; x.w += y.w;
+            d4[v] = x;
+        }
+        long long tail = n - (nv << 2);
+        if (i < tail) dst[(nv << 2) + i] += bf16_rne(src[(nv << 2) + i]);
+    } else {
+        for (long long j = i; j < n; j += stride) dst[j] += bf16_rne(src[j]);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -164,96 +278,100 @@ extern "C" __global__ void k_embed_bwd(const float* dx, float* gwte, const int* 
 // ---------------------------------------------------------------------------
 // in: [B*T, H*Dh] contiguous q/k projection; out: [B, H, T, Dh] rotated.
 extern "C" __global__ void k_rope_fwd(float* out, const float* in, const float* cos_tab, const float* sin_tab,
-                                      int B, int T, int H, int Dh) {
+                                      int B, int T, int H, int Dh, int rnd) {
     int row = blockIdx.x;             // row = (b*T+t)*H + h
-    int d = threadIdx.x;
-    if (d >= Dh) return;
     int bt = row / H, h = row - bt * H;
     int b = bt / T, t = bt - b * T;
     const float* src = in + (long long)row * Dh;
-    float v = src[d];
     int half = Dh >> 1;
-    float other = (d < half) ? src[d + half] : src[d - half];
-    float rot = (d < half) ? -other : other;
-    float c = cos_tab[t * Dh + d], s = sin_tab[t * Dh + d];
-    long long o = (((long long)b * H + h) * T + t) * Dh + d;
-    out[o] = v * c + rot * s;
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+        float v = src[d];
+        float other = (d < half) ? src[d + half] : src[d - half];
+        if (rnd) { v = bf16_rne(v); other = bf16_rne(other); }
+        float rot = (d < half) ? -other : other;
+        float c = cos_tab[t * Dh + d], s = sin_tab[t * Dh + d];
+        long long o = (((long long)b * H + h) * T + t) * Dh + d;
+        float y = v * c + rot * s;
+        out[o] = rnd ? bf16_rne(y) : y;
+    }
 }
 // grad_in: [B, H, T, Dh] rotated-layout gradient; out: [B*T, H*Dh] layout gradient (R^T applied)
 extern "C" __global__ void k_rope_bwd_flat(float* out, const float* grad_in, const float* cos_tab, const float* sin_tab,
-                                           int B, int T, int H, int Dh) {
+                                           int B, int T, int H, int Dh, int rnd) {
     int row = blockIdx.x;
-    int d = threadIdx.x;
-    if (d >= Dh) return;
     int bt = row / H, h = row - bt * H;
     int b = bt / T, t = bt - b * T;
     const float* g = grad_in + (((long long)b * H + h) * T + t) * Dh;
     int half = Dh >> 1;
-    float v = g[d];
-    float other = (d < half) ? g[d + half] : g[d - half];
-    float rot = (d < half) ? -other : other;
-    float c = cos_tab[t * Dh + d], s = sin_tab[t * Dh + d];
-    out[(long long)row * Dh + d] = v * c - rot * s;
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+        float v = g[d];
+        float other = (d < half) ? g[d + half] : g[d - half];
+        if (rnd) { v = bf16_rne(v); other = bf16_rne(other); }
+        float rot = (d < half) ? -other : other;
+        float c = cos_tab[t * Dh + d], s = sin_tab[t * Dh + d];
+        out[(long long)row * Dh + d] = v * c - rot * s;
+    }
 }
 // expand [B, Nkv, T, Dh] -> [B, H, T, Dh], H = Nkv * nrep (h = kv*nrep + r)
 extern "C" __global__ void k_kv_expand(float* out, const float* in, int B, int T, int Nkv, int H, int Dh, int nrep) {
     int row = blockIdx.x;
-    int d = threadIdx.x;
-    if (d >= Dh) return;
     int bt = row / H, h = row - bt * H;
     int b = bt / T, t = bt - b * T;
     int g = h / nrep;
-    long long src = (((long long)b * Nkv + g) * T + t) * Dh + d;
-    out[(((long long)b * H + h) * T + t) * Dh + d] = in[src];
+    long long sbase = (((long long)b * Nkv + g) * T + t) * Dh;
+    long long dbase = (((long long)b * H + h) * T + t) * Dh;
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) out[dbase + d] = in[sbase + d];
 }
 // expand flat projection [B*T, Nkv*Dh] -> [B, H, T, Dh]
 extern "C" __global__ void k_expand_flat(float* out, const float* in, int B, int T, int Nkv, int H, int Dh, int nrep) {
     int row = blockIdx.x;
-    int d = threadIdx.x;
-    if (d >= Dh) return;
     int bt = row / H, h = row - bt * H;
     int b = bt / T, t = bt - b * T;
     int g = h / nrep;
-    long long src = (((long long)b * T + t) * Nkv + g) * Dh + d;
-    out[(((long long)b * H + h) * T + t) * Dh + d] = in[src];
+    long long sbase = (((long long)b * T + t) * Nkv + g) * Dh;
+    long long dbase = (((long long)b * H + h) * T + t) * Dh;
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) out[dbase + d] = in[sbase + d];
 }
 // sum gradient over the nrep query heads per kv head and apply inverse RoPE.
 extern "C" __global__ void k_k_reduce_rope_bwd_flat(float* out, const float* grad_in, const float* cos_tab, const float* sin_tab,
-                                                    int B, int T, int Nkv, int H, int Dh, int nrep) {
+                                                    int B, int T, int Nkv, int H, int Dh, int nrep, int rnd) {
     int row = blockIdx.x;
-    int d = threadIdx.x;
-    if (d >= Dh) return;
     int bt = row / Nkv, g = row - bt * Nkv;
     int b = bt / T, t = bt - b * T;
     int half = Dh >> 1;
-    int dp = (d < half) ? d + half : d - half;
-    float acc = 0.f, accp = 0.f;
-    for (int r = 0; r < nrep; r++) {
-        int h = g * nrep + r;
-        const float* p = grad_in + (((long long)b * H + h) * T + t) * Dh;
-        acc += p[d];
-        accp += p[dp];
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+        int dp = (d < half) ? d + half : d - half;
+        float acc = 0.f, accp = 0.f;
+        for (int r = 0; r < nrep; r++) {
+            int h = g * nrep + r;
+            const float* p = grad_in + (((long long)b * H + h) * T + t) * Dh;
+            float vd = p[d], vp = p[dp];
+            if (rnd) { vd = bf16_rne(vd); vp = bf16_rne(vp); }
+            acc += vd;
+            accp += vp;
+        }
+        float rot = (d < half) ? -accp : accp;
+        float c = cos_tab[t * Dh + d], s = sin_tab[t * Dh + d];
+        out[(long long)row * Dh + d] = acc * c - rot * s;
     }
-    float rot = (d < half) ? -accp : accp;
-    float c = cos_tab[t * Dh + d], s = sin_tab[t * Dh + d];
-    out[(long long)row * Dh + d] = acc * c - rot * s;
 }
 // sum gradient over nrep query heads for V.
-extern "C" __global__ void k_v_reduce_flat(float* out, const float* grad_in, int B, int T, int Nkv, int H, int Dh, int nrep) {
+extern "C" __global__ void k_v_reduce_flat(float* out, const float* grad_in, int B, int T, int Nkv, int H, int Dh, int nrep, int rnd) {
     int row = blockIdx.x;
-    int d = threadIdx.x;
-    if (d >= Dh) return;
     int bt = row / Nkv, g = row - bt * Nkv;
     int b = bt / T, t = bt - b * T;
-    float acc = 0.f;
-    for (int r = 0; r < nrep; r++) {
-        int h = g * nrep + r;
-        acc += grad_in[(((long long)b * H + h) * T + t) * Dh + d];
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+        float acc = 0.f;
+        for (int r = 0; r < nrep; r++) {
+            int h = g * nrep + r;
+            float v = grad_in[(((long long)b * H + h) * T + t) * Dh + d];
+            acc += rnd ? bf16_rne(v) : v;
+        }
+        out[(long long)row * Dh + d] = acc;
     }
-    out[(long long)row * Dh + d] = acc;
 }
 // [B,H,T,Dh] -> [B*T, H*Dh]
-extern "C" __global__ void k_oh_to_flat(float* out, const float* in, int B, int T, int H, int Dh) {
+extern "C" __global__ void k_oh_to_flat(float* out, const float* in, int B, int T, int H, int Dh, int rnd) {
     int row = blockIdx.x;
     if (row >= B * T) return;
     int b = row / T, t = row - b * T;
@@ -261,7 +379,8 @@ extern "C" __global__ void k_oh_to_flat(float* out, const float* in, int B, int 
     float* dst = out + (long long)row * W;
     for (int i = threadIdx.x; i < W; i += blockDim.x) {
         int h = i / Dh, d = i - h * Dh;
-        dst[i] = in[(((long long)b * H + h) * T + t) * Dh + d];
+        float v = in[(((long long)b * H + h) * T + t) * Dh + d];
+        dst[i] = rnd ? bf16_rne(v) : v;
     }
 }
 // [B*T, H*Dh] -> [B,H,T,Dh]
@@ -282,24 +401,61 @@ extern "C" __global__ void k_flat_to_oh(float* out, const float* in, int B, int 
 // ---------------------------------------------------------------------------
 extern "C" __global__ void k_ln_fwd(float* out, float* mean_out, float* rstd_out,
                                     const float* x, const float* gamma, const float* beta,
-                                    int rows, int D, float eps) {
+                                    int rows, int D, float eps, int rnd) {
     __shared__ float sh[32];
     int r = blockIdx.x;
     if (r >= rows) return;
     const float* xr = x + (long long)r * D;
     float* yr = out + (long long)r * D;
-    float s = 0.f;
-    for (int d = threadIdx.x; d < D; d += blockDim.x) s += xr[d];
-    float mean = block_sum(s, sh) / (float)D;
-    float v = 0.f;
-    for (int d = threadIdx.x; d < D; d += blockDim.x) {
-        float diff = xr[d] - mean;
-        v += diff * diff;
+    if (D <= 8 * (int)blockDim.x) {
+        // Cache the row in registers; read x, gamma and beta only once.
+        float xv[8];
+        float s = 0.f;
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            int d = (int)threadIdx.x + k * (int)blockDim.x;
+            if (d < D) {
+                float val = xr[d];
+                xv[k] = val;
+                s += val;
+            }
+        }
+        float mean = block_sum(s, sh) / (float)D;
+        float v = 0.f;
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            int d = (int)threadIdx.x + k * (int)blockDim.x;
+            if (d < D) {
+                float diff = xv[k] - mean;
+                v += diff * diff;
+            }
+        }
+        float rstd = rsqrtf(block_sum(v, sh) / (float)D + eps);
+        if (threadIdx.x == 0) { mean_out[r] = mean; rstd_out[r] = rstd; }
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            int d = (int)threadIdx.x + k * (int)blockDim.x;
+            if (d < D) {
+                float yv = (xv[k] - mean) * rstd * gamma[d] + beta[d];
+                yr[d] = rnd ? bf16_rne(yv) : yv;
+            }
+        }
+    } else {
+        float s = 0.f;
+        for (int d = threadIdx.x; d < D; d += blockDim.x) s += xr[d];
+        float mean = block_sum(s, sh) / (float)D;
+        float v = 0.f;
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            float diff = xr[d] - mean;
+            v += diff * diff;
+        }
+        float rstd = rsqrtf(block_sum(v, sh) / (float)D + eps);
+        if (threadIdx.x == 0) { mean_out[r] = mean; rstd_out[r] = rstd; }
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            float yv = (xr[d] - mean) * rstd * gamma[d] + beta[d];
+            yr[d] = rnd ? bf16_rne(yv) : yv;
+        }
     }
-    float rstd = rsqrtf(block_sum(v, sh) / (float)D + eps);
-    if (threadIdx.x == 0) { mean_out[r] = mean; rstd_out[r] = rstd; }
-    for (int d = threadIdx.x; d < D; d += blockDim.x)
-        yr[d] = (xr[d] - mean) * rstd * gamma[d] + beta[d];
 }
 extern "C" __global__ void k_ln_bwd_dx(float* dx, const float* dout, const float* x,
                                        const float* mean, const float* rstd, const float* gamma,
@@ -311,20 +467,50 @@ extern "C" __global__ void k_ln_bwd_dx(float* dx, const float* dout, const float
     const float* xr = x + (long long)r * D;
     float* orow = dx + (long long)r * D;
     float mu = mean[r], rs = rstd[r];
-    float su = 0.f, sx = 0.f;
-    for (int d = threadIdx.x; d < D; d += blockDim.x) {
-        float u = dr[d] * gamma[d];
-        float xh = (xr[d] - mu) * rs;
-        su += u;
-        sx += u * xh;
-    }
-    float mu_u = block_sum(su, sh) / (float)D;
-    float mu_x = block_sum(sx, sh) / (float)D;
-    for (int d = threadIdx.x; d < D; d += blockDim.x) {
-        float u = dr[d] * gamma[d];
-        float xh = (xr[d] - mu) * rs;
-        float g = rs * (u - mu_u - xh * mu_x);
-        if (accum) orow[d] += g; else orow[d] = g;
+    if (D <= 8 * (int)blockDim.x) {
+        float drv[8], xrv[8], gav[8];
+        float su = 0.f, sx = 0.f;
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            int d = (int)threadIdx.x + k * (int)blockDim.x;
+            if (d < D) {
+                drv[k] = dr[d];
+                xrv[k] = xr[d];
+                gav[k] = gamma[d];
+                float u = drv[k] * gav[k];
+                float xh = (xrv[k] - mu) * rs;
+                su += u;
+                sx += u * xh;
+            }
+        }
+        float mu_u = block_sum(su, sh) / (float)D;
+        float mu_x = block_sum(sx, sh) / (float)D;
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            int d = (int)threadIdx.x + k * (int)blockDim.x;
+            if (d < D) {
+                float u = drv[k] * gav[k];
+                float xh = (xrv[k] - mu) * rs;
+                float g = rs * (u - mu_u - xh * mu_x);
+                if (accum) orow[d] += g; else orow[d] = g;
+            }
+        }
+    } else {
+        float su = 0.f, sx = 0.f;
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            float u = dr[d] * gamma[d];
+            float xh = (xr[d] - mu) * rs;
+            su += u;
+            sx += u * xh;
+        }
+        float mu_u = block_sum(su, sh) / (float)D;
+        float mu_x = block_sum(sx, sh) / (float)D;
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            float u = dr[d] * gamma[d];
+            float xh = (xr[d] - mu) * rs;
+            float g = rs * (u - mu_u - xh * mu_x);
+            if (accum) orow[d] += g; else orow[d] = g;
+        }
     }
 }
 // dgamma[d] += sum_r dout[r,d]*xhat[r,d]; dbeta[d] += sum_r dout[r,d]
@@ -363,15 +549,50 @@ extern "C" __global__ void k_softmax_causal(float* s, int BH, int QS, int T, int
     int allowed = q0 + i;
     if (allowed >= T) allowed = T - 1;
     float* r = s + (long long)row * T;
-    float mx = -1e38f;
-    for (int j = threadIdx.x; j <= allowed; j += blockDim.x) mx = fmaxf(mx, r[j]);
-    mx = block_max(mx, sh);
-    float sum = 0.f;
-    for (int j = threadIdx.x; j <= allowed; j += blockDim.x) sum += expf(r[j] - mx);
-    sum = block_sum(sum, sh);
-    float inv = 1.f / sum;
-    for (int j = threadIdx.x; j <= allowed; j += blockDim.x) r[j] = expf(r[j] - mx) * inv;
-    for (int j = allowed + 1 + threadIdx.x; j < T; j += blockDim.x) r[j] = 0.f;
+    if (T <= 8 * (int)blockDim.x) {
+        // Keep the row in registers: one global read and one expf per element
+        // instead of three reads / two expf.
+        float vv[8];
+        float mx = -1e38f;
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            int j = (int)threadIdx.x + k * (int)blockDim.x;
+            if (j <= allowed) {
+                float v = r[j];
+                vv[k] = v;
+                mx = fmaxf(mx, v);
+            }
+        }
+        mx = block_max(mx, sh);
+        float sum = 0.f;
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            int j = (int)threadIdx.x + k * (int)blockDim.x;
+            if (j <= allowed) {
+                float e = expf(vv[k] - mx);
+                vv[k] = e;
+                sum += e;
+            }
+        }
+        sum = block_sum(sum, sh);
+        float inv = 1.f / sum;
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            int j = (int)threadIdx.x + k * (int)blockDim.x;
+            if (j <= allowed) r[j] = vv[k] * inv;
+        }
+        for (int j = allowed + 1 + threadIdx.x; j < T; j += blockDim.x) r[j] = 0.f;
+    } else {
+        float mx = -1e38f;
+        for (int j = threadIdx.x; j <= allowed; j += blockDim.x) mx = fmaxf(mx, r[j]);
+        mx = block_max(mx, sh);
+        float sum = 0.f;
+        for (int j = threadIdx.x; j <= allowed; j += blockDim.x) sum += expf(r[j] - mx);
+        sum = block_sum(sum, sh);
+        float inv = 1.f / sum;
+        for (int j = threadIdx.x; j <= allowed; j += blockDim.x) r[j] = expf(r[j] - mx) * inv;
+        for (int j = allowed + 1 + threadIdx.x; j < T; j += blockDim.x) r[j] = 0.f;
+    }
 }
 extern "C" __global__ void k_softmax_causal_bwd(float* dp, const float* p, int BH, int QS, int T, int q0, float scale) {
     __shared__ float sh[32];
@@ -382,12 +603,35 @@ extern "C" __global__ void k_softmax_causal_bwd(float* dp, const float* p, int B
     if (allowed >= T) allowed = T - 1;
     float* dpr = dp + (long long)row * T;
     const float* pr = p + (long long)row * T;
-    float dot = 0.f;
-    for (int j = threadIdx.x; j <= allowed; j += blockDim.x) dot += dpr[j] * pr[j];
-    dot = block_sum(dot, sh);
-    for (int j = threadIdx.x; j <= allowed; j += blockDim.x)
-        dpr[j] = pr[j] * (dpr[j] - dot) * scale;
-    for (int j = allowed + 1 + threadIdx.x; j < T; j += blockDim.x) dpr[j] = 0.f;
+    if (T <= 8 * (int)blockDim.x) {
+        // Keep the row in registers: read dp and p once, write dp once.
+        float dv[8], pv[8];
+        float dot = 0.f;
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            int j = (int)threadIdx.x + k * (int)blockDim.x;
+            if (j <= allowed) {
+                float a = dpr[j], b = pr[j];
+                dv[k] = a;
+                pv[k] = b;
+                dot += a * b;
+            }
+        }
+        dot = block_sum(dot, sh);
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            int j = (int)threadIdx.x + k * (int)blockDim.x;
+            if (j <= allowed) dpr[j] = pv[k] * (dv[k] - dot) * scale;
+        }
+        for (int j = allowed + 1 + threadIdx.x; j < T; j += blockDim.x) dpr[j] = 0.f;
+    } else {
+        float dot = 0.f;
+        for (int j = threadIdx.x; j <= allowed; j += blockDim.x) dot += dpr[j] * pr[j];
+        dot = block_sum(dot, sh);
+        for (int j = threadIdx.x; j <= allowed; j += blockDim.x)
+            dpr[j] = pr[j] * (dpr[j] - dot) * scale;
+        for (int j = allowed + 1 + threadIdx.x; j < T; j += blockDim.x) dpr[j] = 0.f;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -396,28 +640,99 @@ extern "C" __global__ void k_softmax_causal_bwd(float* dp, const float* p, int B
 extern "C" __global__ void k_swiglu_fwd(float* out, const float* w1, const float* w2, long long n, int bf16) {
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long stride = (long long)gridDim.x * blockDim.x;
-    for (; i < n; i += stride) {
-        float a = w1[i];
-        float s = a / (1.f + expf(-a));
-        if (bf16) { s = bf16_rne(s); out[i] = bf16_rne(s * w2[i]); }
-        else out[i] = s * w2[i];
+    if (aligned16(out) && aligned16(w1) && aligned16(w2)) {
+        long long nv = n >> 2;
+        float4* o4 = reinterpret_cast<float4*>(out);
+        const float4* a4 = reinterpret_cast<const float4*>(w1);
+        const float4* b4 = reinterpret_cast<const float4*>(w2);
+        for (long long v = i; v < nv; v += stride) {
+            float4 a = a4[v], b = b4[v], r;
+            float s0 = a.x / (1.f + expf(-a.x));
+            float s1 = a.y / (1.f + expf(-a.y));
+            float s2 = a.z / (1.f + expf(-a.z));
+            float s3 = a.w / (1.f + expf(-a.w));
+            if (bf16) {
+                s0 = bf16_rne(s0); r.x = bf16_rne(s0 * b.x);
+                s1 = bf16_rne(s1); r.y = bf16_rne(s1 * b.y);
+                s2 = bf16_rne(s2); r.z = bf16_rne(s2 * b.z);
+                s3 = bf16_rne(s3); r.w = bf16_rne(s3 * b.w);
+            } else {
+                r.x = s0 * b.x; r.y = s1 * b.y; r.z = s2 * b.z; r.w = s3 * b.w;
+            }
+            o4[v] = r;
+        }
+        long long tail = n - (nv << 2);
+        if (i < tail) {
+            long long j = (nv << 2) + i;
+            float a = w1[j];
+            float s = a / (1.f + expf(-a));
+            if (bf16) { s = bf16_rne(s); out[j] = bf16_rne(s * w2[j]); }
+            else out[j] = s * w2[j];
+        }
+    } else {
+        for (long long j = i; j < n; j += stride) {
+            float a = w1[j];
+            float s = a / (1.f + expf(-a));
+            if (bf16) { s = bf16_rne(s); out[j] = bf16_rne(s * w2[j]); }
+            else out[j] = s * w2[j];
+        }
     }
 }
 extern "C" __global__ void k_swiglu_bwd(float* w1_io, float* w2_io, const float* da, long long n, int bf16) {
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long stride = (long long)gridDim.x * blockDim.x;
-    for (; i < n; i += stride) {
-        float x = w1_io[i], y = w2_io[i], g = da[i];
-        float sig = 1.f / (1.f + expf(-x));
-        float s = x * sig;
-        float ds = sig * (1.f + x * (1.f - sig));
-        if (bf16) {
-            float s_bf = bf16_rne(s);
-            w1_io[i] = bf16_rne(g * y * ds);
-            w2_io[i] = bf16_rne(g * s_bf);
-        } else {
-            w1_io[i] = g * y * ds;
-            w2_io[i] = g * s;
+    if (aligned16(w1_io) && aligned16(w2_io) && aligned16(da)) {
+        long long nv = n >> 2;
+        float4* x4 = reinterpret_cast<float4*>(w1_io);
+        float4* y4 = reinterpret_cast<float4*>(w2_io);
+        const float4* g4 = reinterpret_cast<const float4*>(da);
+        for (long long v = i; v < nv; v += stride) {
+            float4 x = x4[v], y = y4[v], g = g4[v], rx, ry;
+            float sig, s, ds;
+            sig = 1.f / (1.f + expf(-x.x)); s = x.x * sig; ds = sig * (1.f + x.x * (1.f - sig));
+            if (bf16) { float sb = bf16_rne(s); rx.x = bf16_rne(g.x * y.x * ds); ry.x = bf16_rne(g.x * sb); }
+            else { rx.x = g.x * y.x * ds; ry.x = g.x * s; }
+            sig = 1.f / (1.f + expf(-x.y)); s = x.y * sig; ds = sig * (1.f + x.y * (1.f - sig));
+            if (bf16) { float sb = bf16_rne(s); rx.y = bf16_rne(g.y * y.y * ds); ry.y = bf16_rne(g.y * sb); }
+            else { rx.y = g.y * y.y * ds; ry.y = g.y * s; }
+            sig = 1.f / (1.f + expf(-x.z)); s = x.z * sig; ds = sig * (1.f + x.z * (1.f - sig));
+            if (bf16) { float sb = bf16_rne(s); rx.z = bf16_rne(g.z * y.z * ds); ry.z = bf16_rne(g.z * sb); }
+            else { rx.z = g.z * y.z * ds; ry.z = g.z * s; }
+            sig = 1.f / (1.f + expf(-x.w)); s = x.w * sig; ds = sig * (1.f + x.w * (1.f - sig));
+            if (bf16) { float sb = bf16_rne(s); rx.w = bf16_rne(g.w * y.w * ds); ry.w = bf16_rne(g.w * sb); }
+            else { rx.w = g.w * y.w * ds; ry.w = g.w * s; }
+            x4[v] = rx; y4[v] = ry;
+        }
+        long long tail = n - (nv << 2);
+        if (i < tail) {
+            long long j = (nv << 2) + i;
+            float x = w1_io[j], y = w2_io[j], g = da[j];
+            float sig = 1.f / (1.f + expf(-x));
+            float s = x * sig;
+            float ds = sig * (1.f + x * (1.f - sig));
+            if (bf16) {
+                float s_bf = bf16_rne(s);
+                w1_io[j] = bf16_rne(g * y * ds);
+                w2_io[j] = bf16_rne(g * s_bf);
+            } else {
+                w1_io[j] = g * y * ds;
+                w2_io[j] = g * s;
+            }
+        }
+    } else {
+        for (long long j = i; j < n; j += stride) {
+            float x = w1_io[j], y = w2_io[j], g = da[j];
+            float sig = 1.f / (1.f + expf(-x));
+            float s = x * sig;
+            float ds = sig * (1.f + x * (1.f - sig));
+            if (bf16) {
+                float s_bf = bf16_rne(s);
+                w1_io[j] = bf16_rne(g * y * ds);
+                w2_io[j] = bf16_rne(g * s_bf);
+            } else {
+                w1_io[j] = g * y * ds;
+                w2_io[j] = g * s;
+            }
         }
     }
 }
@@ -425,7 +740,7 @@ extern "C" __global__ void k_swiglu_bwd(float* w1_io, float* w2_io, const float*
 // ---------------------------------------------------------------------------
 // Fused head cross-entropy
 // ---------------------------------------------------------------------------
-extern "C" __global__ void k_ce_grad(float* logits, const int* tgt, int rows, int V, float scale, float* loss) {
+extern "C" __global__ void k_ce_grad(float* logits, const int* tgt, int rows, int V, float scale, float* loss, int bf16) {
     __shared__ float sh[32];
     int r = blockIdx.x;
     if (r >= rows) return;
@@ -435,19 +750,29 @@ extern "C" __global__ void k_ce_grad(float* logits, const int* tgt, int rows, in
         for (int j = threadIdx.x; j < V; j += blockDim.x) lr[j] = 0.f;
         return;
     }
-    float tlog = lr[t];
+    // In bf16 autocast mode the logits and their gradient are bf16-rounded;
+    // apply the round-to-nearest-even cast on the fly instead of making two
+    // extra full passes over this large buffer.
+    float tlog = bf16 ? bf16_rne(lr[t]) : lr[t];
     float mx = -1e38f;
-    for (int j = threadIdx.x; j < V; j += blockDim.x) mx = fmaxf(mx, lr[j]);
+    for (int j = threadIdx.x; j < V; j += blockDim.x) {
+        float v = bf16 ? bf16_rne(lr[j]) : lr[j];
+        mx = fmaxf(mx, v);
+    }
     mx = block_max(mx, sh);
     float sum = 0.f;
-    for (int j = threadIdx.x; j < V; j += blockDim.x) sum += expf(lr[j] - mx);
+    for (int j = threadIdx.x; j < V; j += blockDim.x) {
+        float v = bf16 ? bf16_rne(lr[j]) : lr[j];
+        sum += expf(v - mx);
+    }
     sum = block_sum(sum, sh);
     if (threadIdx.x == 0) atomicAdd(loss, (mx + logf(sum) - tlog) * scale);
     float inv = scale / sum;
     for (int j = threadIdx.x; j < V; j += blockDim.x) {
-        float g = expf(lr[j] - mx) * inv;
+        float v = bf16 ? bf16_rne(lr[j]) : lr[j];
+        float g = expf(v - mx) * inv;
         if (j == t) g -= scale;
-        lr[j] = g;
+        lr[j] = bf16 ? bf16_rne(g) : g;
     }
 }
 
@@ -482,4 +807,1339 @@ extern "C" __global__ void k_unpack_rows(float* out, const float* in, int B, int
     float* dst = out + ((long long)b * T + t0 + i) * D;
     const float* src = in + (long long)row * D;
     for (int d = threadIdx.x; d < D; d += blockDim.x) dst[d] = src[d];
+}
+
+// ---------------------------------------------------------------------------
+// v1.7: RMSNorm (optional FiLM scale), interleaved RoPE, L2 norm, activations
+// ---------------------------------------------------------------------------
+extern "C" __global__ void k_mul_out(float* out, const float* a, const float* b, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (long long j = i; j < n; j += stride) out[j] = a[j] * b[j];
+}
+extern "C" __global__ void k_mul_inplace(float* a, const float* b, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (long long j = i; j < n; j += stride) a[j] *= b[j];
+}
+extern "C" __global__ void k_exp_vec(float* out, const float* in, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (long long j = i; j < n; j += stride) out[j] = expf(in[j]);
+}
+// out = w * (1 + mod) when has_mod else w
+extern "C" __global__ void k_rmsnorm_fwd(float* out, float* rstd_out, const float* x,
+                                         const float* w, const float* mod, int has_mod,
+                                         int rows, int D, float eps, int rnd) {
+    __shared__ float sh[32];
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    const float* xr = x + (long long)r * D;
+    float* yr = out + (long long)r * D;
+    float s = 0.f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float v = xr[d];
+        s += v * v;
+    }
+    float ms = block_sum(s, sh) / (float)D;
+    float rs = rsqrtf(ms + eps);
+    if (threadIdx.x == 0) rstd_out[r] = rs;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float we = has_mod ? w[d] * (1.f + mod[d]) : w[d];
+        float yv;
+        if (rnd == 2) {
+            float wn = bf16_rne(we);
+            float an = bf16_rne(xr[d] * rs);
+            yv = bf16_rne(an * wn);
+        } else {
+            yv = xr[d] * rs * we;
+            if (rnd == 1) yv = bf16_rne(yv);
+        }
+        yr[d] = yv;
+    }
+}
+extern "C" __global__ void k_rmsnorm_bwd_dx(float* dx, const float* dout, const float* x,
+                                            const float* rstd, const float* w, const float* mod,
+                                            int has_mod, int rows, int D, int accum, int rnd) {
+    __shared__ float sh[32];
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    const float* dr = dout + (long long)r * D;
+    const float* xr = x + (long long)r * D;
+    float* orow = dx + (long long)r * D;
+    float rs = rstd[r];
+    float dot = 0.f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float we = has_mod ? w[d] * (1.f + mod[d]) : w[d];
+        dot += dr[d] * we * xr[d];
+    }
+    float dot_s = block_sum(dot, sh);
+    float coef = rs * rs * rs * dot_s / (float)D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float we = has_mod ? w[d] * (1.f + mod[d]) : w[d];
+        float g = rs * we * dr[d] - coef * xr[d];
+        if (rnd) g = bf16_rne(g);
+        if (accum) orow[d] += g; else orow[d] = g;
+    }
+}
+// dw[col] += sum_r dy * wfactor; dmod[col] += sum_r dy * w[col]
+extern "C" __global__ void k_rmsnorm_bwd_w(float* dw, float* dmod, const float* dout, const float* x,
+                                           const float* rstd, const float* w, const float* mod,
+                                           int has_mod, int rows, int D) {
+    __shared__ float sh[8][32];
+    int tx = threadIdx.x & 31, ty = threadIdx.x >> 5;
+    int col = blockIdx.x * 32 + tx;
+    if (col >= D) return;
+    float acc = 0.f;
+    for (int r = ty; r < rows; r += 8) {
+        acc += dout[(long long)r * D + col] * x[(long long)r * D + col] * rstd[r];
+    }
+    sh[ty][tx] = acc;
+    __syncthreads();
+    if (ty == 0) {
+        float s = 0.f;
+        for (int k = 0; k < 8; k++) s += sh[k][tx];
+        float wf = has_mod ? (1.f + mod[col]) : 1.f;
+        dw[col] += s * wf;
+        if (has_mod) dmod[col] += s * w[col];
+    }
+}
+// Head-major [B, H, T, Dh] RoPE (interleaved even/odd pairs); cos_tab [T, Dh/2].
+extern "C" __global__ void k_rope_interleaved_fwd(float* out, const float* in,
+                                                  const float* cos_tab, const float* sin_tab,
+                                                  int B, int T, int H, int Dh, int rnd) {
+    int row = blockIdx.x;             // row = (b*H+h)*T + t
+    int bt = row / H, h = row - bt * H;
+    int b = bt / T, t = bt - b * T;
+    (void)b;
+    int half = Dh >> 1;
+    long long base = (((long long)b * H + h) * T + t) * Dh;
+    const float* src = in + base;
+    float* dst = out + base;
+    for (int j = threadIdx.x; j < half; j += blockDim.x) {
+        float x1 = src[2 * j], x2 = src[2 * j + 1];
+        if (rnd) { x1 = bf16_rne(x1); x2 = bf16_rne(x2); }
+        float c = cos_tab[t * half + j], s = sin_tab[t * half + j];
+        if (rnd) { c = bf16_rne(c); s = bf16_rne(s); }
+        float y1 = x1 * c - x2 * s;
+        float y2 = x1 * s + x2 * c;
+        dst[2 * j] = rnd ? bf16_rne(y1) : y1;
+        dst[2 * j + 1] = rnd ? bf16_rne(y2) : y2;
+    }
+}
+// Head-major inverse RoPE: out [B,H,T,Dh] from grad_in [B,H,T,Dh].
+extern "C" __global__ void k_rope_interleaved_bwd_flat(float* out, const float* grad_in,
+                                                       const float* cos_tab, const float* sin_tab,
+                                                       int B, int T, int H, int Dh, int rnd) {
+    int row = blockIdx.x;
+    int bt = row / H, h = row - bt * H;
+    int b = bt / T, t = bt - b * T;
+    (void)b;
+    int half = Dh >> 1;
+    long long base = (((long long)b * H + h) * T + t) * Dh;
+    const float* g = grad_in + base;
+    float* dst = out + base;
+    for (int j = threadIdx.x; j < half; j += blockDim.x) {
+        float g1 = g[2 * j], g2 = g[2 * j + 1];
+        if (rnd) { g1 = bf16_rne(g1); g2 = bf16_rne(g2); }
+        float c = cos_tab[t * half + j], s = sin_tab[t * half + j];
+        if (rnd) { c = bf16_rne(c); s = bf16_rne(s); }
+        dst[2 * j] = g1 * c + g2 * s;
+        dst[2 * j + 1] = -g1 * s + g2 * c;
+    }
+}
+// Sum query-head grads [B,H,T,Dh] -> [B,Nkv,T,Dh] (head-major); optionally round each grad.
+extern "C" __global__ void k_reduce_heads_hm(float* out, const float* grad_in,
+                                             int B, int T, int Nkv, int H, int Dh, int nrep, int rnd) {
+    int row = blockIdx.x;             // (b*Nkv+g)*T + t
+    int bt = row / Nkv, g = row - bt * Nkv;
+    int b = bt / T, t = bt - b * T;
+    (void)b; (void)t;
+    long long obase = (((long long)b * Nkv + g) * T + t) * Dh;
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+        float acc = 0.f;
+        for (int r = 0; r < nrep; r++) {
+            int h = g * nrep + r;
+            float v = grad_in[(((long long)b * H + h) * T + t) * Dh + d];
+            if (rnd) v = bf16_rne(v);
+            acc += v;
+        }
+        out[obase + d] = acc;
+    }
+}
+// Generate v17 interleaved rope tables [T, Dh/2] (fp32 cos/sin).
+extern "C" __global__ void k_make_rope_tables(float* cos_tab, float* sin_tab, int T, int Dh, float base) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int half = Dh >> 1;
+    int total = T * half;
+    if (idx >= total) return;
+    int t = idx / half, j = idx - t * half;
+    float inv = 1.f / powf(base, (float)(2 * j) / (float)Dh);
+    float e = (float)t * inv;
+    cos_tab[idx] = cosf(e);
+    sin_tab[idx] = sinf(e);
+}
+// Tiled heads transpositions; working on [B,H,T,Dh] <-> [B*T,H*Dh] already exists
+// (k_flat_to_oh / k_oh_to_flat). Additional DeltaNet helpers follow.
+// L2 normalize each row, storing the true L2 norm (not clamped) for backward.
+extern "C" __global__ void k_l2norm_fwd(float* out, float* norm_out, const float* x,
+                                        int rows, int D, float eps) {
+    __shared__ float sh[32];
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    const float* xr = x + (long long)r * D;
+    float* yr = out + (long long)r * D;
+    float s = 0.f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) s += xr[d] * xr[d];
+    float norm = sqrtf(block_sum(s, sh));
+    if (threadIdx.x == 0) norm_out[r] = norm;
+    float denom = fmaxf(norm, eps);
+    float inv = 1.f / denom;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) yr[d] = xr[d] * inv;
+}
+extern "C" __global__ void k_l2norm_bwd_dx(float* dx, const float* dout, const float* x,
+                                           const float* norm_in, int rows, int D, int accum,
+                                           float eps) {
+    __shared__ float sh[32];
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    const float* dr = dout + (long long)r * D;
+    const float* xr = x + (long long)r * D;
+    float* orow = dx + (long long)r * D;
+    float norm = norm_in[r];
+    if (norm <= eps) {
+        float inv = 1.f / eps;
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            if (accum) orow[d] += dr[d] * inv; else orow[d] = dr[d] * inv;
+        }
+        return;
+    }
+    float dot = 0.f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) dot += dr[d] * xr[d];
+    float ds = block_sum(dot, sh);
+    float inv = 1.f / norm;
+    float coef = inv * inv * inv * ds;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float g = inv * dr[d] - coef * xr[d];
+        if (accum) orow[d] += g; else orow[d] = g;
+    }
+}
+// Invert a unit lower-triangular matrix (n <= 64). One block per matrix, one
+// thread per column (independent forward substitution).
+extern "C" __global__ void k_unit_lower_inv(float* out, const float* a, int nbatch, int n) {
+    __shared__ float sh[64 * 64];
+    int b = blockIdx.x;
+    if (b >= nbatch) return;
+    const float* ab = a + (long long)b * n * n;
+    float* ob = out + (long long)b * n * n;
+    int j = threadIdx.x;
+    if (j < n) {
+        for (int i = 0; i < n; i++) {
+            if (i < j) {
+                sh[i * 64 + j] = 0.f;
+            } else if (i == j) {
+                sh[i * 64 + j] = 1.f;
+            } else {
+                float s = 0.f;
+                for (int k = j; k < i; k++) s -= ab[i * n + k] * sh[k * 64 + j];
+                sh[i * 64 + j] = s;
+            }
+        }
+        for (int i = 0; i < n; i++) ob[i * n + j] = sh[i * 64 + j];
+    }
+}
+extern "C" __global__ void k_silu_fwd(float* out, const float* x, long long n, int rnd) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (long long j = i; j < n; j += stride) {
+        float v = x[j];
+        float y = v / (1.f + expf(-v));
+        out[j] = rnd ? bf16_rne(y) : y;
+    }
+}
+extern "C" __global__ void k_silu_bwd(float* dx, const float* x, const float* dy, long long n, int rnd) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (long long j = i; j < n; j += stride) {
+        float v = x[j];
+        float sig = 1.f / (1.f + expf(-v));
+        float g = dy[j] * sig * (1.f + v * (1.f - sig));
+        dx[j] = rnd ? bf16_rne(g) : g;
+    }
+}
+extern "C" __global__ void k_sigmoid_fwd(float* out, const float* x, long long n, int rnd) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (long long j = i; j < n; j += stride) {
+        float y = 1.f / (1.f + expf(-x[j]));
+        out[j] = rnd ? bf16_rne(y) : y;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v1.7 extra elementwise / reduction helpers
+// ---------------------------------------------------------------------------
+// out = sa * a + sb * b
+extern "C" __global__ void k_lincomb(float* out, const float* a, const float* b,
+                                     float sa, float sb, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (long long j = i; j < n; j += stride) out[j] = sa * a[j] + sb * b[j];
+}
+// out = (1-lam)*raw + lam*v0 (v0 optional when has_v0=0), lam rounded when rnd
+extern "C" __global__ void k_vres_mix_fwd(float* out, const float* raw, const float* v0,
+                                          float lam, int has_v0, int rnd, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    float l = rnd ? bf16_rne(lam) : lam;
+    float om = rnd ? bf16_rne(1.f - l) : (1.f - l);
+    for (long long j = i; j < n; j += stride) {
+        float a = raw[j];
+        if (rnd) a = bf16_rne(a);
+        float t1 = om * a;
+        if (rnd) t1 = bf16_rne(t1);
+        if (has_v0) {
+            float b = rnd ? bf16_rne(v0[j]) : v0[j];
+            float t2 = l * b;
+            if (rnd) t2 = bf16_rne(t2);
+            float s = t1 + t2;
+            out[j] = rnd ? bf16_rne(s) : s;
+        } else {
+            out[j] = t1;
+        }
+    }
+}
+// grad raw/v0 and d_alpha_accum (scalar buffer) for the mix above.
+extern "C" __global__ void k_vres_mix_bwd(float* draw, float* dv0, float* dalpha_accum,
+                                          const float* dout, const float* raw, const float* v0,
+                                          float lam, int has_v0, int rnd, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    float l = rnd ? bf16_rne(lam) : lam;
+    float om = rnd ? bf16_rne(1.f - l) : (1.f - l);
+    float sigder = l * (1.f - l);
+    float local_dl = 0.f;
+    for (long long j = i; j < n; j += stride) {
+        float g = rnd ? bf16_rne(dout[j]) : dout[j];
+        float a = raw[j];
+        if (rnd) a = bf16_rne(a);
+        float d0 = has_v0 ? (rnd ? bf16_rne(v0[j]) : v0[j]) : 0.f;
+        float gr = om * g;
+        if (rnd) gr = bf16_rne(gr);
+        draw[j] += gr;
+        if (has_v0) {
+            float gv = l * g;
+            if (rnd) gv = bf16_rne(gv);
+            dv0[j] += gv;
+            local_dl += dout[j] * (d0 - a);
+        }
+    }
+    // reduce local_dl within the block via shared memory
+    __shared__ float sh[32];
+    float v = local_dl;
+    for (int o = warpSize / 2; o > 0; o >>= 1) v += WARP_SHFL_DOWN(v, o);
+    int lane = (int)(threadIdx.x % (unsigned int)warpSize);
+    int wid = (int)(threadIdx.x / (unsigned int)warpSize);
+    if (lane == 0) sh[wid] = v;
+    __syncthreads();
+    if (wid == 0) {
+        int nw = (int)(blockDim.x / (unsigned int)warpSize);
+        v = (lane < nw) ? sh[lane] : 0.f;
+        for (int o = warpSize / 2; o > 0; o >>= 1) v += WARP_SHFL_DOWN(v, o);
+        if (lane == 0 && has_v0) atomicAdd(dalpha_accum, v * sigder);
+    }
+}
+extern "C" __global__ void k_bias_add_round(float* y, const float* bias, int rows, int n, int rnd) {
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    float* yr = y + (long long)r * n;
+    for (int d = threadIdx.x; d < n; d += blockDim.x) {
+        float v = yr[d] + bias[d];
+        yr[d] = rnd ? bf16_rne(v) : v;
+    }
+}
+// db[col] += sum_r dy[r,col]
+extern "C" __global__ void k_sum_rows(float* db, const float* dy, int rows, int n) {
+    __shared__ float sh[8][32];
+    int tx = threadIdx.x & 31, ty = threadIdx.x >> 5;
+    int col = blockIdx.x * 32 + tx;
+    if (col >= n) return;
+    float acc = 0.f;
+    for (int r = ty; r < rows; r += 8) acc += dy[(long long)r * n + col];
+    sh[ty][tx] = acc;
+    __syncthreads();
+    if (ty == 0) {
+        float s = 0.f;
+        for (int k = 0; k < 8; k++) s += sh[k][tx];
+        db[col] += s;
+    }
+}
+extern "C" __global__ void k_tanh1(float* out, const float* x) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) out[0] = tanhf(x[0]);
+}
+extern "C" __global__ void k_scale_vec(float* x, const float* s, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    float sv = s[0];
+    for (long long j = i; j < n; j += stride) x[j] *= sv;
+}
+extern "C" __global__ void k_dot(const float* a, const float* b, long long n, float* out) {
+    __shared__ float sh[32];
+    float s = 0.f;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) s += a[i] * b[i];
+    s = block_sum(s, sh);
+    if (threadIdx.x == 0) atomicAdd(out, s);
+}
+extern "C" __global__ void k_gate_bwd(float* gate_grad, const float* dot, const float* tanh_val) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        float t = tanh_val[0];
+        gate_grad[0] += dot[0] * (1.f - t * t);
+    }
+}
+extern "C" __global__ void k_emb_gather(float* out, const float* wte, const int* idx, int ntok, int D) {
+    int t = blockIdx.x;
+    if (t >= ntok) return;
+    long long row = (long long)idx[t] * D;
+    float* dst = out + (long long)t * D;
+    const float* wr = wte + row;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) dst[d] = wr[d];
+}
+extern "C" __global__ void k_scale_flat_scalar(float* x, float s, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (long long j = i; j < n; j += stride) x[j] *= s;
+}
+// sparse engram gradient scatter: add 0.5 * dout[t] into gw row idx[t]
+extern "C" __global__ void k_engram_grad_scatter(float* gw, const float* dout, const int* idx,
+                                                 int ntok, int D, float scale) {
+    int t = blockIdx.x;
+    if (t >= ntok) return;
+    long long row = (long long)idx[t] * D;
+    const float* src = dout + (long long)t * D;
+    float* dst = gw + row;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) atomicAdd(dst + d, src[d] * scale);
+}
+
+// ---------------------------------------------------------------------------
+// v1.7 DeltaNet chunk helpers
+// ---------------------------------------------------------------------------
+// Pack [B,NH,T,HD] -> [NCHUNK,B,NH,CS,HD] zero padded. One block per (c,b,h,pos)? use threads over hd.
+extern "C" __global__ void k_dn_pack_hd(float* dst, const float* src,
+                                        int B, int NH, int T, int HD, int CS, int NCHUNK) {
+    int gid = blockIdx.x;
+    int total = NCHUNK * B * NH * CS;
+    if (gid >= total) return;
+    int pos = gid % CS;
+    int q = gid / CS;
+    int h = q % NH;
+    int q2 = q / NH;
+    int b = q2 % B;
+    int c = q2 / B;
+    int t = c * CS + pos;
+    long long dbase = ((long long)gid) * HD;
+    float* d = dst + dbase;
+    if (t < T) {
+        long long sbase = (((long long)b * NH + h) * T + t) * HD;
+        const float* s = src + sbase;
+        for (int i = threadIdx.x; i < HD; i += blockDim.x) d[i] = s[i];
+    } else {
+        for (int i = threadIdx.x; i < HD; i += blockDim.x) d[i] = 0.f;
+    }
+}
+// Pack scalar [B,NH,T] -> [NCHUNK,B,NH,CS] zero padded.
+extern "C" __global__ void k_dn_pack_s(float* dst, const float* src,
+                                       int B, int NH, int T, int CS, int NCHUNK) {
+    int gid = blockIdx.x;
+    int total = NCHUNK * B * NH * CS;
+    if (gid >= total || threadIdx.x != 0) return;
+    int pos = gid % CS;
+    int q = gid / CS;
+    int h = q % NH;
+    int q2 = q / NH;
+    int b = q2 % B;
+    int c = q2 / B;
+    int t = c * CS + pos;
+    if (t < T) dst[gid] = src[((long long)b * NH + h) * T + t];
+    else dst[gid] = 0.f;
+}
+// Unpack chunk c [B,NH,CS,HD] -> [B,NH,T,HD] (only t<T).
+extern "C" __global__ void k_dn_unpack_hd(float* dst, const float* src_chunk,
+                                          int c, int B, int NH, int T, int HD, int CS) {
+    int gid = blockIdx.x;
+    int total = B * NH * CS;
+    if (gid >= total) return;
+    int pos = gid % CS;
+    int q = gid / CS;
+    int h = q % NH;
+    int b = q / NH;
+    int t = c * CS + pos;
+    if (t >= T) return;
+    long long sbase = ((long long)c * B * NH + (long long)b * NH + h) * CS * HD + (long long)pos * HD;
+    long long dbase = (((long long)b * NH + h) * T + t) * HD;
+    const float* s = src_chunk + sbase;
+    float* d = dst + dbase;
+    for (int i = threadIdx.x; i < HD; i += blockDim.x) d[i] = s[i];
+}
+// g_cum = cumsum(la) along cs; row layout [M, CS].
+extern "C" __global__ void k_dn_cumsum(float* g_cum, const float* la, int M, int CS) {
+    int m = blockIdx.x;
+    if (m >= M || threadIdx.x != 0) return;
+    float s = 0.f;
+    for (int i = 0; i < CS; i++) {
+        s += la[(long long)m * CS + i];
+        g_cum[(long long)m * CS + i] = s;
+    }
+}
+// decay matrices: strict = exp(clamp(g_cum[i]-g_cum[j])) for i>j; causal for i>=j;
+// flag[i,j] = 1 when clamp is active (-20 < raw diff < 20), else 0.
+extern "C" __global__ void k_dn_decay(float* decay_strict, float* decay_causal, float* flag,
+                                      const float* g_cum, int M, int CS) {
+    long long total = (long long)M * CS * CS;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < total; i += stride) {
+        int j = (int)(i % CS);
+        long long q = i / CS;
+        int r = (int)(q % CS);
+        int m = (int)(q / CS);
+        float raw = g_cum[(long long)m * CS + r] - g_cum[(long long)m * CS + j];
+        float cl = fminf(fmaxf(raw, -20.f), 20.f);
+        float e = expf(cl);
+        decay_strict[i] = (r > j) ? e : 0.f;
+        decay_causal[i] = (r >= j) ? e : 0.f;
+        flag[i] = (raw > -20.f && raw < 20.f) ? 1.f : 0.f;
+    }
+}
+// Build A = I + beta_i * decay_strict * kk.
+extern "C" __global__ void k_dn_build_a(float* a, const float* kk, const float* decay_strict,
+                                        const float* beta, int M, int CS) {
+    long long total = (long long)M * CS * CS;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < total; i += stride) {
+        int j = (int)(i % CS);
+        long long q = i / CS;
+        int r = (int)(q % CS);
+        int m = (int)(q / CS);
+        float v = beta[(long long)m * CS + r] * decay_strict[i] * kk[i];
+        a[i] = (r == j) ? 1.f : v;
+    }
+}
+// rhs_w[i,:] = (beta_i * exp(g_cum_i)) * k[i,:]; rhs_u[i,:] = beta_i * v[i,:]
+extern "C" __global__ void k_dn_rhs(float* rhs_w, float* rhs_u, const float* k_c, const float* v_c,
+                                    const float* g_cum, const float* beta, int M, int CS, int HD) {
+    long long total = (long long)M * CS * HD;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < total; i += stride) {
+        int d = (int)(i % HD);
+        long long q = i / HD;
+        int r = (int)(q % CS);
+        int m = (int)(q / CS);
+        float b = beta[(long long)m * CS + r];
+        rhs_w[i] = b * expf(g_cum[(long long)m * CS + r]) * k_c[i];
+        rhs_u[i] = b * v_c[i];
+        (void)d;
+    }
+}
+// out[i,:] = src[i,:] * exp(g_cum[i]); also qk_causal *= decay_causal.
+extern "C" __global__ void k_dn_mul_decay_mat(float* mat, const float* decay, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) mat[i] *= decay[i];
+}
+extern "C" __global__ void k_dn_scale_rows(float* out, const float* src, const float* g_cum,
+                                           int M, int CS, int HD) {
+    long long total = (long long)M * CS * HD;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < total; i += stride) {
+        long long q = i / HD;
+        int r = (int)(q % CS);
+        int m = (int)(q / CS);
+        out[i] = src[i] * expf(g_cum[(long long)m * CS + r]);
+    }
+}
+// k_decay_end[i,:] = k[i,:] * exp(clamp(g_end-g_cum[i], -20,20)).
+extern "C" __global__ void k_dn_kdecay(float* k_decay, const float* k_c, const float* g_cum,
+                                       float* chunk_decay, int M, int CS, int HD) {
+    long long total = (long long)M * CS * HD;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    (void)chunk_decay;
+    for (; i < total; i += stride) {
+        long long q = i / HD;
+        int r = (int)(q % CS);
+        int m = (int)(q / CS);
+        float g_end = g_cum[(long long)m * CS + CS - 1];
+        float diff = g_end - g_cum[(long long)m * CS + r];
+        float cl = fminf(fmaxf(diff, -20.f), 20.f);
+        k_decay[i] = k_c[i] * expf(cl);
+    }
+}
+extern "C" __global__ void k_dn_chunk_decay(float* chunk_decay, const float* g_cum, int M, int CS) {
+    int m = blockIdx.x;
+    if (m >= M || threadIdx.x != 0) return;
+    chunk_decay[m] = expf(g_cum[(long long)m * CS + CS - 1]);
+}
+// out = U - W @ state (done via gemm into raw then kernel); this kernel does u_adj = U - prod.
+extern "C" __global__ void k_dn_sub(float* out, const float* a, const float* b, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) out[i] = a[i] - b[i];
+}
+// state = state * decay + kd^T @ u_adj is done with gemm into temp then lincomb; no kernel.
+// q_norm/beta/la forward helpers.
+extern "C" __global__ void k_logsigmoid_clamp8(float* out, const float* x, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) {
+        float v = x[i];
+        // stable logsigmoid: min(v,0) - log1p(exp(-|v|))
+        float m = fminf(v, 0.f);
+        float l = m - log1pf(expf(-fabsf(v)));
+        out[i] = fmaxf(l, -8.f);
+    }
+}
+// backprop logsigmoid_clamp8: dx = dout * (1 - sigmoid(x)) where raw > threshold else 0.
+extern "C" __global__ void k_logsigmoid_clamp8_bwd(float* dx, const float* x, const float* dout, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) {
+        float v = x[i];
+        float m = fminf(v, 0.f);
+        float l = m - log1pf(expf(-fabsf(v)));
+        if (l < -8.f) { dx[i] = 0.f; continue; }
+        float sig = 1.f / (1.f + expf(-v));
+        dx[i] = dout[i] * (1.f - sig);
+    }
+}
+// Copy/transpose [B,T,NH] -> [B,NH,T] for alpha/beta scalars.
+extern "C" __global__ void k_bt_to_bht(float* dst, const float* src, int B, int T, int NH) {
+    long long total = (long long)B * T * NH;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < total; i += stride) {
+        int h = (int)(i % NH);
+        long long q = i / NH;
+        int t = (int)(q % T);
+        int b = (int)(q / T);
+        dst[((long long)b * NH + h) * T + t] = src[i];
+    }
+}
+// Accumulate [B,NH,T] grad into [B,T,NH] layout.
+extern "C" __global__ void k_bht_to_bt(float* dst, const float* src, int B, int T, int NH, int accum, int rnd) {
+    long long total = (long long)B * T * NH;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < total; i += stride) {
+        int h = (int)(i % NH);
+        long long q = i / NH;
+        int t = (int)(q % T);
+        int b = (int)(q / T);
+        float v = src[((long long)b * NH + h) * T + t];
+        if (rnd) v = bf16_rne(v);
+        if (accum) dst[i] += v; else dst[i] = v;
+    }
+}
+// Scatter per-token grads from chunk [NCHUNK,B,NH,CS,HD] into [B,NH,T,HD] adding.
+extern "C" __global__ void k_dn_scatter_add_hd(float* dst, const float* src_chunk,
+                                               int c, int B, int NH, int T, int HD, int CS) {
+    int gid = blockIdx.x;
+    int total = B * NH * CS;
+    if (gid >= total) return;
+    int pos = gid % CS;
+    int q = gid / CS;
+    int h = q % NH;
+    int b = q / NH;
+    int t = c * CS + pos;
+    if (t >= T) return;
+    long long sbase = ((long long)c * B * NH + (long long)b * NH + h) * CS * HD + (long long)pos * HD;
+    long long dbase = (((long long)b * NH + h) * T + t) * HD;
+    const float* s = src_chunk + sbase;
+    float* d = dst + dbase;
+    for (int i = threadIdx.x; i < HD; i += blockDim.x) d[i] += s[i];
+}
+
+// Pack one chunk c of [B,NH,T,HD] into [B*NH*CS, HD] (zero padded).
+extern "C" __global__ void k_dn_pack_chunk_hd(float* dst, const float* src, int c,
+                                              int B, int NH, int T, int HD, int CS) {
+    int gid = blockIdx.x;             // (b*NH+h)*CS + pos
+    int total = B * NH * CS;
+    if (gid >= total) return;
+    int pos = gid % CS;
+    int q = gid / CS;
+    int h = q % NH;
+    int b = q / NH;
+    int t = c * CS + pos;
+    float* d = dst + (long long)gid * HD;
+    if (t < T) {
+        const float* s = src + (((long long)b * NH + h) * T + t) * HD;
+        for (int i = threadIdx.x; i < HD; i += blockDim.x) d[i] = s[i];
+    } else {
+        for (int i = threadIdx.x; i < HD; i += blockDim.x) d[i] = 0.f;
+    }
+}
+extern "C" __global__ void k_dn_pack_chunk_s(float* dst, const float* src, int c,
+                                             int B, int NH, int T, int CS) {
+    int gid = blockIdx.x;
+    int total = B * NH * CS;
+    if (gid >= total || threadIdx.x != 0) return;
+    int pos = gid % CS;
+    int q = gid / CS;
+    int h = q % NH;
+    int b = q / NH;
+    int t = c * CS + pos;
+    dst[gid] = (t < T) ? src[((long long)b * NH + h) * T + t] : 0.f;
+}
+// Scatter-add a chunk [B*NH*CS, HD] into [B,NH,T,HD].
+extern "C" __global__ void k_dn_scatter_chunk_hd_add(float* dst, const float* src, int c,
+                                                     int B, int NH, int T, int HD, int CS) {
+    int gid = blockIdx.x;
+    int total = B * NH * CS;
+    if (gid >= total) return;
+    int pos = gid % CS;
+    int q = gid / CS;
+    int h = q % NH;
+    int b = q / NH;
+    int t = c * CS + pos;
+    if (t >= T) return;
+    const float* s = src + (long long)gid * HD;
+    float* d = dst + (((long long)b * NH + h) * T + t) * HD;
+    for (int i = threadIdx.x; i < HD; i += blockDim.x) d[i] += s[i];
+}
+// Scatter a chunk scalar [B*NH*CS] into [B,NH,T] (accumulate).
+extern "C" __global__ void k_dn_scatter_chunk_s_add(float* dst, const float* src, int c,
+                                                    int B, int NH, int T, int CS, int accum) {
+    int gid = blockIdx.x;
+    int total = B * NH * CS;
+    if (gid >= total || threadIdx.x != 0) return;
+    int pos = gid % CS;
+    int q = gid / CS;
+    int h = q % NH;
+    int b = q / NH;
+    int t = c * CS + pos;
+    if (t >= T) return;
+    long long di = ((long long)b * NH + h) * T + t;
+    if (accum) dst[di] += src[gid]; else dst[di] = src[gid];
+}
+// Reverse cumsum of [M, CS] along CS: out[m,i] = sum_{j>=i} in[m,j].
+extern "C" __global__ void k_dn_revcumsum(float* out, const float* in, int M, int CS) {
+    int m = blockIdx.x;
+    if (m >= M || threadIdx.x != 0) return;
+    float s = 0.f;
+    for (int i = CS - 1; i >= 0; i--) {
+        s += in[(long long)m * CS + i];
+        out[(long long)m * CS + i] = s;
+    }
+}
+// Copy a [M, N] slice from src offset rows -> dst (for Ainv^T etc).
+extern "C" __global__ void k_sigmoid_bwd(float* dx, const float* x, const float* dy, long long n, int rnd) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) {
+        float v = x[i];
+        float y = 1.f / (1.f + expf(-v));
+        float g = dy[i] * y * (1.f - y);
+        dx[i] = rnd ? bf16_rne(g) : g;
+    }
+}
+
+extern "C" __global__ void k_add_row_broadcast(float* x, const float* row, int rows, int D) {
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    float* xr = x + (long long)r * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) xr[d] += row[d];
+}
+// Copy rows t=0..T-2 of [B,T,D] into [B*(T-1), D].
+extern "C" __global__ void k_pack_mtp_rows(float* dst, const float* src, int B, int T, int D) {
+    int row = blockIdx.x;
+    int Tm = T - 1;
+    if (row >= B * Tm) return;
+    int b = row / Tm, t = row - b * Tm;
+    const float* s = src + ((long long)b * T + t) * D;
+    float* d = dst + (long long)row * D;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) d[i] = s[i];
+}
+// Add grad rows [B*(T-1),D] into [B,T,D] at t=0..T-2.
+extern "C" __global__ void k_unpack_mtp_add(float* dst, const float* src, int B, int T, int D) {
+    int row = blockIdx.x;
+    int Tm = T - 1;
+    if (row >= B * Tm) return;
+    int b = row / Tm, t = row - b * Tm;
+    float* d = dst + ((long long)b * T + t) * D;
+    const float* s = src + (long long)row * D;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) d[i] += s[i];
+}
+extern "C" __global__ void k_ce_z_grad(float* logits, const int* tgt, int rows, int V, float scale,
+                                       float z_weight, float* loss, float* ce, int bf16) {
+    __shared__ float sh[32];
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    int t = tgt[r];
+    float* lr = logits + (long long)r * V;
+    if (t < 0) {
+        for (int j = threadIdx.x; j < V; j += blockDim.x) lr[j] = 0.f;
+        return;
+    }
+    float tlog = bf16 ? bf16_rne(lr[t]) : lr[t];
+    float mx = -1e38f;
+    for (int j = threadIdx.x; j < V; j += blockDim.x) {
+        float v = bf16 ? bf16_rne(lr[j]) : lr[j];
+        mx = fmaxf(mx, v);
+    }
+    mx = block_max(mx, sh);
+    float sum = 0.f;
+    for (int j = threadIdx.x; j < V; j += blockDim.x) {
+        float v = bf16 ? bf16_rne(lr[j]) : lr[j];
+        sum += expf(v - mx);
+    }
+    sum = block_sum(sum, sh);
+    float logz = mx + logf(sum);
+    float loss_v = (logz - tlog) + z_weight * logz * logz;
+    if (threadIdx.x == 0) {
+        atomicAdd(loss, loss_v * scale);
+        atomicAdd(ce, (logz - tlog) * scale);
+    }
+    float pm = 1.f + 2.f * z_weight * logz;
+    float inv = scale / sum;
+    for (int j = threadIdx.x; j < V; j += blockDim.x) {
+        float v = bf16 ? bf16_rne(lr[j]) : lr[j];
+        float g = expf(v - mx) * inv * pm;
+        if (j == t) g -= scale;
+        lr[j] = bf16 ? bf16_rne(g) : g;
+    }
+}
+
+// out[b, i] = gs_o[b,i] + gs_prev[b,i] * cdecay[b]
+extern "C" __global__ void k_dn_state_update(float* out, const float* gs_o, const float* gs_prev,
+                                             const float* cdecay, int batch, int hd2) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)batch * hd2;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < total; i += stride) {
+        int b = (int)(i / hd2);
+        out[i] = gs_o[i] + gs_prev[i] * cdecay[b];
+    }
+}
+// dst += src * exp(gcum) row-wise (chunk layout, gcum is [M, CS], rows of HD).
+extern "C" __global__ void k_dn_scale_rows_add(float* dst, const float* src, const float* gcum,
+                                               int M, int CS, int HD) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)M * CS * HD;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < total; i += stride) {
+        long long q = i / HD;
+        int r = (int)(q % CS);
+        int m = (int)(q / CS);
+        dst[i] += src[i] * expf(gcum[(long long)m * CS + r]);
+    }
+}
+// out[m,r] = sum_d a[m,r,d] * b[m,r,d]
+extern "C" __global__ void k_dn_rowdot(float* out, const float* a, const float* b, int M, int CS, int HD) {
+    int row = blockIdx.x;             // m*CS + r
+    int total = M * CS;
+    if (row >= total) return;
+    const float* pa = a + (long long)row * HD;
+    const float* pb = b + (long long)row * HD;
+    float s = 0.f;
+    for (int d = threadIdx.x; d < HD; d += blockDim.x) s += pa[d] * pb[d];
+    __shared__ float sh[32];
+    s = block_sum(s, sh);
+    if (threadIdx.x == 0) out[row] += s;
+}
+// dG[m,r] += sum_j t_{rj}; dG[m,j] -= sum_i t_{ij}, where
+// t_{ij} = dX_ij * scale_i * mult_ij * decay_ij * flag_ij  (only i>j when strict=1,
+// i>=j when strict=0). Used for A (dX=dA, scale=bt, mult=kk, decay=decay_strict,
+// strict=1) and QKcausal (dX=dQKc, scale=1, mult=qk, decay=decay_causal, strict=0).
+extern "C" __global__ void k_dn_decay_grad(float* dG, const float* dX, const float* scale_i,
+                                           const float* mult, const float* decay, const float* flag,
+                                           int M, int CS, int strict) {
+    int m = blockIdx.x;
+    if (m >= M) return;
+    long long base = (long long)m * CS * CS;
+    long long gbase = (long long)m * CS;
+    // one thread per (row r) loops over j or i using shared accumulation
+    __shared__ float row_acc[64];
+    __shared__ float col_acc[64];
+    if (threadIdx.x < CS) { row_acc[threadIdx.x] = 0.f; col_acc[threadIdx.x] = 0.f; }
+    __syncthreads();
+    for (int idx = threadIdx.x; idx < CS * CS; idx += blockDim.x) {
+        int i = idx / CS, j = idx - i * CS;
+        int ok = strict ? (i > j) : (i >= j);
+        if (!ok) continue;
+        long long p = base + idx;
+        float t = dX[p] * (scale_i ? scale_i[gbase + i] : 1.f) * mult[p] * decay[p] * flag[p];
+        atomicAdd(&row_acc[i], t);
+        atomicAdd(&col_acc[j], t);
+    }
+    __syncthreads();
+    if (threadIdx.x < CS) {
+        dG[gbase + threadIdx.x] += row_acc[threadIdx.x] - col_acc[threadIdx.x];
+    }
+}
+// dkk_ij = dA_ij * bt_i * decay_strict_ij (only i>j).
+extern "C" __global__ void k_dn_dkk_from_da(float* dkk, const float* dA, const float* beta,
+                                            const float* decay_strict, int M, int CS) {
+    long long total = (long long)M * CS * CS;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < total; i += stride) {
+        int j = (int)(i % CS);
+        long long q = i / CS;
+        int r = (int)(q % CS);
+        int m = (int)(q / CS);
+        dkk[i] = (r > j) ? dA[i] * beta[(long long)m * CS + r] * decay_strict[i] : 0.f;
+    }
+}
+// From d_rhsw, d_rhsu into dk, dv, dbeta, dG:
+// rhsw_i = bt_i*exp(G_i)*k_i ; rhsu_i = bt_i*v_i
+extern "C" __global__ void k_dn_rhs_grad(float* dk, float* dv, float* dbeta_add, float* dG_add,
+                                         const float* d_rhsw, const float* d_rhsu,
+                                         const float* k_c, const float* v_c, const float* g_cum,
+                                         const float* beta, int M, int CS, int HD) {
+    int m = blockIdx.x;
+    if (m >= M) return;
+    long long base = (long long)m * CS * HD;
+    __shared__ float sh[32];
+    for (int r = 0; r < CS; r++) {
+        float b = beta[(long long)m * CS + r];
+        float eg = expf(g_cum[(long long)m * CS + r]);
+        float s_k = 0.f, s_v = 0.f, s_g = 0.f, s_bk = 0.f;
+        for (int d = threadIdx.x; d < HD; d += blockDim.x) {
+            long long p = base + (long long)r * HD + d;
+            float drw = d_rhsw[p], dru = d_rhsu[p];
+            float kv = k_c[p], vv = v_c[p];
+            dk[p] += drw * b * eg;
+            dv[p] += dru * b;
+            s_k += drw * eg * kv;
+            s_v += dru * vv;
+            s_g += drw * (b * eg * kv);
+        }
+        s_bk = s_k + s_v;
+        s_g = block_sum(s_g, sh);
+        s_bk = block_sum(s_bk, sh);
+        if (threadIdx.x == 0) {
+            dbeta_add[(long long)m * CS + r] += s_bk;
+            dG_add[(long long)m * CS + r] += s_g;
+        }
+    }
+}
+// kdecay_i = k_i * exp(clamp(gend-G_i)); backward into dk, dG.
+extern "C" __global__ void k_dn_kdecay_grad(float* dk, float* dG_add, const float* dKd,
+                                            const float* k_c, const float* kdecay,
+                                            const float* kd_exp, const float* kd_flag,
+                                            int M, int CS, int HD) {
+    int m = blockIdx.x;
+    if (m >= M) return;
+    long long base = (long long)m * CS * HD;
+    __shared__ float sh[32];
+    for (int r = 0; r < CS; r++) {
+        float eg = kd_exp[(long long)m * CS + r];
+        float flag = kd_flag[(long long)m * CS + r];
+        float dot = 0.f;
+        for (int d = threadIdx.x; d < HD; d += blockDim.x) {
+            long long p = base + (long long)r * HD + d;
+            dk[p] += dKd[p] * eg;
+            dot += dKd[p] * kdecay[p];
+        }
+        dot = block_sum(dot, sh);
+        if (threadIdx.x == 0) {
+            float d_raw = dot * flag;
+            dG_add[(long long)m * CS + r] -= d_raw;
+            atomicAdd(&dG_add[(long long)m * CS + CS - 1], d_raw);
+        }
+    }
+}
+
+
+// Simple (no shared atomics): thread t computes row/col sums for dG.
+extern "C" __global__ void k_dn_gdiff_grad(float* dG, const float* tmat, const float* flag, int M, int CS) {
+    int m = blockIdx.x;
+    int tid = threadIdx.x;
+    if (m >= M || tid >= CS) return;
+    long long base = (long long)m * CS * CS;
+    long long gbase = (long long)m * CS;
+    // row sum for row tid
+    float rsum = 0.f;
+    for (int j = 0; j < CS; j++) {
+        long long p = base + (long long)tid * CS + j;
+        rsum += tmat[p] * flag[p];
+    }
+    // col sum for col tid
+    float csum = 0.f;
+    for (int i = 0; i < CS; i++) {
+        long long p = base + (long long)i * CS + tid;
+        csum += tmat[p] * flag[p];
+    }
+    dG[gbase + tid] += rsum - csum;
+}
+// tA_ij = dA_ij * beta_i * decay_strict_ij * kk_ij (for decay_strict grad)
+
+extern "C" __global__ void k_dn_decay_from_da(float* out, const float* dA, const float* beta,
+                                              const float* kk, const float* decay_strict, int M, int CS) {
+    long long total = (long long)M * CS * CS;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < total; i += stride) {
+        long long q = i / CS;
+        int r = (int)(q % CS);
+        int m = (int)(q / CS);
+        out[i] = dA[i] * beta[(long long)m * CS + r] * kk[i] * decay_strict[i];
+    }
+}
+extern "C" __global__ void k_dn_beta_from_da(float* dbeta, const float* dA, const float* kk,
+                                             const float* decay_strict, int M, int CS) {
+    int m = blockIdx.x;
+    int r = threadIdx.x;
+    if (m >= M || r >= CS) return;
+    long long base = (long long)m * CS * CS;
+    float s = 0.f;
+    for (int j = 0; j < CS; j++) {
+        long long p = base + (long long)r * CS + j;
+        s += dA[p] * kk[p] * decay_strict[p];
+    }
+    dbeta[(long long)m * CS + r] += s;
+}
+// out = -in
+extern "C" __global__ void k_neg(float* x, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) x[i] = -x[i];
+}
+// d_qk = d_qkc * decay_causal (elementwise)
+extern "C" __global__ void k_dn_mul(float* out, const float* a, const float* b, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) out[i] = a[i] * b[i];
+}
+// dgcum_i += sum_d q_scaled_grad_d * q_norm_d ; dq_norm_d += dq_scaled_d * exp(gcum_i)
+extern "C" __global__ void k_dn_qscaled_grad(float* dqn, float* dgcum, const float* dqscaled,
+                                             const float* qn, const float* gcum, int M, int CS, int HD) {
+    int m = blockIdx.x;
+    int r = threadIdx.x;
+    if (m >= M || r >= CS) return;
+    long long base = (long long)m * CS * HD + (long long)r * HD;
+    float eg = expf(gcum[(long long)m * CS + r]);
+    float dot = 0.f;
+    for (int d = 0; d < HD; d++) {
+        float ds = dqscaled[base + d];
+        dqn[base + d] += ds * eg;
+        dot += ds * qn[base + d];
+    }
+    dgcum[(long long)m * CS + r] += dot * eg;
+}
+// dk from qk/dkk sums: dst += src @ k ; and src^T @ q; use gemm instead. Aggregate dk matrix add kernel:
+extern "C" __global__ void k_add_out(float* out, const float* a, const float* b, long long n);
+
+// dst += src * exp(gcum) row-wise (same as k_dn_scale_rows_add signature)
+extern "C" __global__ void k_dn_kdecay_grad_rows(float* dk, float* dG_add, const float* dKd,
+                                                 const float* k_c, const float* g_cum,
+                                                 const float* kd_exp, const float* kd_flag,
+                                                 int M, int CS, int HD) {
+    int m = blockIdx.x;
+    __shared__ float sh[32];
+    long long mbase = (long long)m * CS * HD;
+    for (int r = 0; r < CS; r++) {
+        float eg = kd_exp[(long long)m * CS + r];
+        float flag = kd_flag[(long long)m * CS + r];
+        float dot = 0.f;
+        for (int d = threadIdx.x; d < HD; d += blockDim.x) {
+            long long p = mbase + (long long)r * HD + d;
+            dk[p] += dKd[p] * eg;
+            dot += dKd[p] * k_c[p] * eg;
+        }
+        dot = block_sum(dot, sh);
+        if (threadIdx.x == 0) {
+            float d_raw = dot * flag;
+            dG_add[(long long)m * CS + r] -= d_raw;
+            atomicAdd(&dG_add[(long long)m * CS + CS - 1], d_raw);
+        }
+    }
+}
+extern "C" __global__ void k_dn_kdecay_grad_plain(float* dk, const float* dKd, const float* g_cum,
+                                                  const float* kd_exp, const float* kd_flag,
+                                                  float* dG_add, int M, int CS, int HD) {
+    int m = blockIdx.x;
+    __shared__ float sh[32];
+    long long mbase = (long long)m * CS * HD;
+    for (int r = 0; r < CS; r++) {
+        float eg = kd_exp[(long long)m * CS + r];
+        float flag = kd_flag[(long long)m * CS + r];
+        float dot = 0.f;
+        for (int d = threadIdx.x; d < HD; d += blockDim.x) {
+            long long p = mbase + (long long)r * HD + d;
+            dk[p] += dKd[p] * eg;
+            dot += dKd[p] * g_cum[mbase + (long long)r * HD + d] * eg;
+        }
+        dot = block_sum(dot, sh);
+        if (threadIdx.x == 0) {
+            dG_add[(long long)m * CS + r] -= dot * flag;
+            atomicAdd(&dG_add[(long long)m * CS + CS - 1], dot * flag);
+        }
+    }
+}
+// Similar for qk_causal decay_causal (non-strict):
+// dG contributions: row r: sum_{j<=r} T[r,j], col j: -sum_{i>=j} T[i,j] where T = dQK*qk*flag
+extern "C" __global__ void k_dn_gdiff_nonstrict_grad(float* dG, const float* dX,
+                                                     const float* mult, const float* decc,
+                                                     const float* flag, int M, int CS) {
+    int m = blockIdx.x;
+    int tid = threadIdx.x;
+    if (m >= M || tid >= CS) return;
+    long long base = (long long)m * CS * CS;
+    long long gbase = (long long)m * CS;
+    float rsum = 0.f;
+    for (int j = 0; j < CS; j++) {
+        long long p = base + (long long)tid * CS + j;
+        rsum += dX[p] * mult[p] * decc[p] * flag[p];
+    }
+    float csum = 0.f;
+    for (int i = 0; i < CS; i++) {
+        long long p = base + (long long)i * CS + tid;
+        csum += dX[p] * mult[p] * decc[p] * flag[p];
+    }
+    dG[gbase + tid] += rsum - csum;
+}
+// d(kdec)_i from g_end - g_cum_i where g_end is g_cum at last position.
+// dG[r] -= dot_r; dG[last] += sum_r dot_r (implemented with atomics).
+extern "C" __global__ void k_dn_gend_grad(float* dG, const float* dKd, const float* k_c,
+                                          const float* kd_exp, const float* kd_flag,
+                                          int M, int CS, int HD) {
+    int m = blockIdx.x;
+    __shared__ float sh[32];
+    __shared__ float addl;
+    if (threadIdx.x == 0) addl = 0.f;
+    __syncthreads();
+    long long mbase = (long long)m * CS * HD;
+    for (int r = 0; r < CS; r++) {
+        float eg = kd_exp[(long long)m * CS + r];
+        float flag = kd_flag[(long long)m * CS + r];
+        float dot = 0.f;
+        for (int d = threadIdx.x; d < HD; d += blockDim.x) {
+            long long p = mbase + (long long)r * HD + d;
+            dot += dKd[p] * k_c[p] * eg;
+        }
+        dot = block_sum(dot, sh);
+        if (threadIdx.x == 0 && r < CS - 1) {
+            float v = dot * flag;
+            dG[(long long)m * CS + r] -= v;
+            addl += v;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) dG[(long long)m * CS + CS - 1] += addl;
+}
+
+// out[b] = sum_{ij} a[b,ij] * b[b,ij]
+// For A = I + beta_i*decs*kk (strict lower):
+//   dbeta_i += sum_j dA_ij*decs_ij*kk_ij
+//   t_ij = dA_ij*beta_i*decs_ij*kk_ij*flag_ij; dG_i += rowsum_i; dG_j -= colsum_j
+//   dkk_ij = dA_ij*beta_i*decs_ij (i>j, enforced by decs=0 elsewhere)
+extern "C" __global__ void k_dn_a_decay_grad(float* dG, float* dbeta_add, float* dkk,
+                                             const float* dA, const float* beta,
+                                             const float* kk, const float* decs,
+                                             const float* flag, int M, int CS) {
+    int m = blockIdx.x;
+    int i = threadIdx.x;
+    if (m >= M || i >= CS) return;
+    long long base = (long long)m * CS * CS;
+    long long gb = (long long)m * CS;
+    float bi = beta[gb + i];
+    float db = 0.f;
+    float rsum = 0.f;
+    for (int j = 0; j < CS; j++) {
+        long long p = base + (long long)i * CS + j;
+        float da = dA[p];
+        float ds = decs[p];
+        float kv = kk[p];
+        if (i > j) {
+            db += da * ds * kv;
+            dkk[p] = da * bi * ds;
+        } else {
+            dkk[p] = 0.f;
+        }
+        rsum += da * bi * ds * kv * flag[p];
+    }
+    // col sum for column i
+    float csum = 0.f;
+    for (int r = 0; r < CS; r++) {
+        long long p = base + (long long)r * CS + i;
+        if (r > i) csum += dA[p] * beta[gb + r] * decs[p] * kk[p] * flag[p];
+    }
+    dbeta_add[gb + i] += db;
+    dG[gb + i] += rsum - csum;
+}
+
+// Mask entries of mat: keep only strict lower (i>j) or lower (i>=j) by mode.
+extern "C" __global__ void k_dn_mask_mat(float* mat, int M, int CS, int strict) {
+    long long total = (long long)M * CS * CS;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < total; i += stride) {
+        int j = (int)(i % CS);
+        long long q = i / CS;
+        int r = (int)(q % CS);
+        int ok = strict ? (r > j) : (r >= j);
+        if (!ok) mat[i] = 0.f;
+    }
+}
+
+// out[b] = sum_{ij} a[b,ij] * b[b,ij]
+extern "C" __global__ void k_dn_cdec_dot(float* out, const float* a, const float* b, int batch, int hd2) {
+    __shared__ float sh[32];
+    int bb = blockIdx.x;
+    if (bb >= batch) return;
+    const float* pa = a + (long long)bb * hd2;
+    const float* pb = b + (long long)bb * hd2;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < hd2; i += blockDim.x) s += pa[i] * pb[i];
+    s = block_sum(s, sh);
+    if (threadIdx.x == 0) out[bb] = s;
+}
+// dgcum[(c*bh+b)*CS + CS-1] += vals[b]
+extern "C" __global__ void k_dn_add_last(float* dgcum, const float* vals, int c, int nchunk, int bh, int CS) {
+    int b = blockIdx.x;
+    if (b >= bh) return;
+    dgcum[((long long)c * bh + b) * CS + CS - 1] += vals[b];
+}
+// out = -src
+extern "C" __global__ void k_neg_copy(float* out, const float* src, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) out[i] = -src[i];
+}
+// pad token [B,NH,T] (T not multiple of CS) gradient rows: zero dgcum and dbeta computed after
+// and scatter must ignore padded rows; the chunk kernels naturally only map t<T.
+// out[gid] = value of src at [B,NH,T] if t<T else 0 is done by pack. reverse pack helpers:
+// add d_la/d_bt chunk [M,CS] into token [B,NH,T] (accumulate, ignoring padding).
+extern "C" __global__ void k_dn_unpack_s_add(float* dst, const float* chunk, int c,
+                                             int B, int NH, int T, int CS, int accum) {
+    int gid = blockIdx.x;
+    int total = B * NH * CS;
+    if (gid >= total || threadIdx.x != 0) return;
+    int pos = gid % CS;
+    int q = gid / CS;
+    int h = q % NH;
+    int b = q / NH;
+    int t = c * CS + pos;
+    if (t >= T) return;
+    long long di = ((long long)b * NH + h) * T + t;
+    if (accum) dst[di] += chunk[gid]; else dst[di] = chunk[gid];
+}
+// Reverse cumsum input layout [M, CS] -> out [M, CS].
+// out[gid] = chunk[gid] * scale for final element etc: helper to zero last entry of dgcum
+// per chunk before adding g_end contributions:
+extern "C" __global__ void k_zero_chunk_tail(float* dgcum, int M, int CS) {
+    int m = blockIdx.x;
+    if (m >= M || threadIdx.x != 0) return;
+    dgcum[(long long)m * CS + CS - 1] = 0.f;
+}
+
+// rhs gemm grads: for each batch m and position r:
+//   dk += d_rhsw * bt * exp(gcum)  (plus separately kk grad already in dk)
+//   dv += d_rhsu * bt
+//   dbeta += dot(d_rhsw, exp(gcum)*k) + dot(d_rhsu, v)
+//   dgcum += dot(d_rhsw, bt*exp(gcum)*k)
+extern "C" __global__ void k_dn_rhs_bwd(float* dk, float* dv, float* dbeta, float* dgcum,
+                                        const float* d_rhsw, const float* d_rhsu,
+                                        const float* k_c, const float* v_c, const float* gcum,
+                                        const float* bt, int B, int CS, int HD) {
+    int b = blockIdx.x;
+    __shared__ float sh[32];
+    if (b >= B) return;
+    long long base = (long long)b * CS * HD;
+    long long rb = (long long)b * CS;
+    for (int r = 0; r < CS; r++) {
+        float btv = bt[rb + r];
+        float eg = expf(gcum[rb + r]);
+        float sb = 0.f, sg = 0.f;
+        for (int d = threadIdx.x; d < HD; d += blockDim.x) {
+            long long p = base + (long long)r * HD + d;
+            float kw = k_c[p], vv = v_c[p];
+            float drw = d_rhsw[p], dru = d_rhsu[p];
+            dv[p] += dru * btv;
+            dk[p] += drw * btv * eg;
+            sb += drw * eg * kw + dru * vv;
+            sg += drw * btv * eg * kw;
+        }
+        sb = block_sum(sb, sh);
+        sg = block_sum(sg, sh);
+        if (threadIdx.x == 0) {
+            dbeta[rb + r] += sb;
+            dgcum[rb + r] += sg;
+        }
+    }
+}
+// per-row kdecay factors: kd_exp = exp(clamp(g_end - gcum_r, -20,20)), kd_flag = in range
+extern "C" __global__ void k_dn_kd_ef(float* kd_exp, float* kd_flag, const float* gcum,
+                                      int M, int CS) {
+    int m = blockIdx.x;
+    if (m >= M || threadIdx.x != 0) return;
+    long long b = (long long)m * CS;
+    float g_end = gcum[b + CS - 1];
+    for (int r = 0; r < CS; r++) {
+        float raw = g_end - gcum[b + r];
+        float cl = fminf(fmaxf(raw, -20.f), 20.f);
+        kd_exp[b + r] = expf(cl);
+        kd_flag[b + r] = (raw > -20.f && raw < 20.f) ? 1.f : 0.f;
+    }
+}
+// dk += d_kdec * kd_exp
+extern "C" __global__ void k_dn_kd_add_dk(float* dk, const float* d_kdec, const float* kd_exp,
+                                          int M, int CS, int HD) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)M * CS * HD;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < total; i += stride) {
+        long long q = i / HD;
+        int r = (int)(q % CS);
+        int m = (int)(q / CS);
+        dk[i] += d_kdec[i] * kd_exp[(long long)m * CS + r];
+    }
+}
+
+extern "C" __global__ void k_dn_kdec_grad_final(float* dk, float* dgcum, const float* dKd,
+                                               const float* k_c, const float* kd_exp,
+                                               const float* kd_flag, int M, int CS, int HD) {
+    int m = blockIdx.x;
+    __shared__ float sh[32];
+    long long mbase = (long long)m * CS * HD;
+    long long rb = (long long)m * CS;
+    float addl = 0.f;
+    for (int r = 0; r < CS; r++) {
+        float eg = kd_exp[rb + r];
+        float fl = kd_flag[rb + r];
+        float dot = 0.f;
+        for (int d = threadIdx.x; d < HD; d += blockDim.x) {
+            long long p = mbase + (long long)r * HD + d;
+            dk[p] += dKd[p] * eg;
+            dot += dKd[p] * k_c[p];
+        }
+        dot = block_sum(dot, sh);
+        if (threadIdx.x == 0) {
+            float v = dot * eg * fl;
+            if (r < CS - 1) { dgcum[rb + r] -= v; addl += v; }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) dgcum[rb + CS - 1] += addl;
+}
+
+extern "C" __global__ void k_dn_unpack_chunk_hd(float* dst, const float* src_chunk, int c,
+                                                int B, int NH, int T, int HD, int CS) {
+    int gid = blockIdx.x;
+    int total = B * NH * CS;
+    if (gid >= total) return;
+    int pos = gid % CS;
+    int q = gid / CS;
+    int h = q % NH;
+    int b = q / NH;
+    int t = c * CS + pos;
+    if (t >= T) return;
+    const float* s = src_chunk + (long long)gid * HD;
+    float* d = dst + (((long long)b * NH + h) * T + t) * HD;
+    for (int i = threadIdx.x; i < HD; i += blockDim.x) d[i] = s[i];
 }

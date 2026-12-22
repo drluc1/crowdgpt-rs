@@ -24,6 +24,7 @@ pub struct StreamingShardDataset {
     pub ci: u64,
     pub sub_size: usize,
     pub tps: usize,
+    pub token_bytes: usize,
     auth_token: Option<String>,
     pub slot: u32,
     pub cohort_mode: bool,
@@ -40,6 +41,7 @@ pub struct StreamingShardDataset {
 }
 
 impl StreamingShardDataset {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         repo_id: &str,
         ci: u64,
@@ -50,17 +52,25 @@ impl StreamingShardDataset {
         cohort_mode: bool,
         steps: u64,
         bs: u64,
+        token_bytes: usize,
     ) -> Result<Self> {
         if tps < 2 {
             bail!("tokensPerSample must be >= 2, got {tps}");
         }
+        let token_bytes = if token_bytes == 2 { 2 } else { 4 };
         let http = HttpClient::new();
         let mut fmt = "chunk_{:04d}.bin".to_string();
         let chunk_size = Self::discover(&http, repo_id, ci, &mut fmt)?;
         let mut sub_size = ss.max(1);
         if cohort_mode {
-            sub_size =
-                Self::cohort_slice_bytes(ss as u64, chunk_size, tps as u64, steps, bs) as usize;
+            sub_size = Self::cohort_slice_bytes(
+                ss as u64,
+                chunk_size,
+                tps as u64,
+                steps,
+                bs,
+                token_bytes,
+            ) as usize;
         }
         let n_slices = (chunk_size / sub_size as u64).max(1);
         let off = (slot as u64 % n_slices) * sub_size as u64;
@@ -69,6 +79,7 @@ impl StreamingShardDataset {
             ci,
             sub_size,
             tps,
+            token_bytes,
             auth_token,
             slot,
             cohort_mode,
@@ -92,12 +103,20 @@ impl StreamingShardDataset {
     /// rounded up to a whole MiB, clamped between the server's slice, 64 MiB,
     /// and the chunk size. Every input comes from the task metadata so every
     /// cohort member computes the same slice.
-    pub fn cohort_slice_bytes(ss: u64, chunk: u64, tps: u64, steps: u64, bs: u64) -> u64 {
+    pub fn cohort_slice_bytes(
+        ss: u64,
+        chunk: u64,
+        tps: u64,
+        steps: u64,
+        bs: u64,
+        token_bytes: usize,
+    ) -> u64 {
         let mib = 1024u64 * 1024;
+        let tb = if token_bytes == 2 { 2u64 } else { 4u64 };
         let raw = steps
             .saturating_mul(bs)
             .saturating_mul(tps)
-            .saturating_mul(4);
+            .saturating_mul(tb);
         let need = raw.div_ceil(mib).saturating_mul(mib);
         chunk.min(ss.max(need.min(COHORT_MAX_SLICE as u64))).max(1)
     }
@@ -178,12 +197,18 @@ impl StreamingShardDataset {
     }
 
     fn set_raw(&mut self, raw: Vec<u8>) -> Result<()> {
-        if raw.len() % 4 != 0 {
-            bail!("data slice length {} is not a multiple of 4", raw.len());
-        }
-        let mut tk = Vec::with_capacity(raw.len() / 4);
-        for c in raw.chunks_exact(4) {
-            tk.push(u32::from_le_bytes(c.try_into().unwrap()));
+        let tb = self.token_bytes;
+        let usable = (raw.len() / tb) * tb;
+        let raw = &raw[..usable];
+        let mut tk = Vec::with_capacity(usable / tb);
+        if tb == 2 {
+            for c in raw.chunks_exact(2) {
+                tk.push(u16::from_le_bytes(c.try_into().unwrap()) as u32);
+            }
+        } else {
+            for c in raw.chunks_exact(4) {
+                tk.push(u32::from_le_bytes(c.try_into().unwrap()));
+            }
         }
         self.n = tk.len() / self.tps;
         self.data = tk;
@@ -422,19 +447,24 @@ mod tests {
     fn cohort_slice_matches_reference() {
         let mib = 1024 * 1024u64;
         assert_eq!(
-            StreamingShardDataset::cohort_slice_bytes(10 * mib, 353_000_000, 2049, 566, 2),
+            StreamingShardDataset::cohort_slice_bytes(10 * mib, 353_000_000, 2049, 566, 2, 4),
             10 * mib
         );
         // 1000 steps x bs 4 x 2049 x 4 bytes = ~32.8 MB -> rounded to 32 MiB
-        let s = StreamingShardDataset::cohort_slice_bytes(10 * mib, 353_000_000, 2049, 1000, 4);
+        let s = StreamingShardDataset::cohort_slice_bytes(10 * mib, 353_000_000, 2049, 1000, 4, 4);
         assert_eq!(s, 32 * mib);
         assert_eq!(
-            StreamingShardDataset::cohort_slice_bytes(10 * mib, 353_000_000, 2049, 200_000, 8),
+            StreamingShardDataset::cohort_slice_bytes(10 * mib, 353_000_000, 2049, 200_000, 8, 4),
             COHORT_MAX_SLICE as u64
         );
         assert_eq!(
-            StreamingShardDataset::cohort_slice_bytes(10 * mib, 5 * mib, 2049, 100_000, 8),
+            StreamingShardDataset::cohort_slice_bytes(10 * mib, 5 * mib, 2049, 100_000, 8, 4),
             5 * mib
+        );
+        // v1.7 uint16 tokens halve the byte need.
+        assert_eq!(
+            StreamingShardDataset::cohort_slice_bytes(10 * mib, 353_000_000, 4097, 144, 2, 2),
+            10 * mib
         );
     }
 }

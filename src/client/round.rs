@@ -13,19 +13,110 @@ use crate::client::net::{Heartbeat, fetch_task, fetch_task_metadata, wait_for_ro
 use crate::client::upload::upload_delta_file;
 use crate::client::{
     CAL_MAX_MICRO_HARD, CAL_MIN_MICRO, CAL_TIME_BUDGET, Client, ClientError, DATASET_REPO_ID,
-    DEFAULT_CLIENT_LR, EXPECTED_ENGRAM_BYTES, EXPECTED_MODEL_BYTES, MAX_TARGET_LR,
+    DEFAULT_CLIENT_LR, MAX_TARGET_LR,
     MAX_TARGET_WARMUP_STEPS, NONFINITE_STEP_LIMIT, ServerCodec, THROUGHPUT_MIN_TRAIN_S,
     UPLOAD_BUFFER_MIN, err_cohort_abort, err_coordinator, hash_seed, log_info, log_warn,
     record_throughput, round_to,
 };
 use crate::data::StreamingShardDataset;
 use crate::delta::{
-    SparseConfig, SparseStats, build_spk1_block, build_spk2_block, engram_q4_encode_rows,
+    SparseConfig, SparseStats, build_spk1_block, build_spk2_block, build_spk3_block,
+    engram_q4_encode_rows,
     f32_to_bf16, round_ties_even, select_rows_by_mass, write_delta_file, write_dense_delta_file,
     write_ngd1,
 };
 use crate::engine::Engine;
-use crate::params::{DIM, EXPECTED_ENGRAM_NUMEL, EXPECTED_MODEL_NUMEL, FlatSafetensors};
+use crate::params::{DIM, EXPECTED_ENGRAM_NUMEL, EXPECTED_MODEL_NUMEL, FlatSafetensors, P};
+use crate::v17::{V17_SPK3_TAG, V17Config, task_is_v17, v17_sizes};
+use crate::v17_engine::V17Engine;
+
+/// The training engine of a round: the v1.6 dense model or Crowd-v1.7.
+enum TrainEngine {
+    V16(Box<Engine>),
+    /// `rows` > 1: the engine is built for one row and each micro-step runs the
+    /// batch's rows one after another, each with `ls / rows`, as the official
+    /// client's `_serial_v17_backward` does when a cohort batch exceeds the local
+    /// estimate. Full equal-length windows give every row the same CE/MTP
+    /// denominator, so the accumulated gradient is the full-batch gradient.
+    V17 { eng: Box<V17Engine>, rows: usize },
+}
+
+impl TrainEngine {
+    fn configure_lr(&mut self, lr: f32, eng_lr: f32, warmup: u64, emb_beta: f32) {
+        match self {
+            TrainEngine::V16(e) => e.configure_lr(lr, eng_lr, warmup, emb_beta),
+            TrainEngine::V17 { eng: e, .. } => e.configure_lr(lr, eng_lr, warmup, emb_beta),
+        }
+    }
+    fn zero_grads(&mut self) -> Result<()> {
+        match self {
+            TrainEngine::V16(e) => e.zero_grads(),
+            TrainEngine::V17 { eng: e, .. } => e.zero_grads(),
+        }
+    }
+    /// One micro-step. Returns the loss the round reports: the training loss for
+    /// v1.6, the next-token CE (without z-loss and MTP) for v1.7, as the
+    /// official client reports it.
+    fn micro_step(&mut self, x: &[i32], y: &[i32], ls: f32) -> Result<f32> {
+        match self {
+            TrainEngine::V16(e) => e.micro_step(x, y, ls),
+            TrainEngine::V17 { eng: e, rows } => {
+                let rows = (*rows).max(1);
+                if rows == 1 {
+                    e.micro_step(x, y, ls)?;
+                    return Ok(e.last_ce);
+                }
+                if x.len() % rows != 0 || y.len() != x.len() {
+                    bail!("batch of {} tokens does not split into {rows} rows", x.len());
+                }
+                let n = x.len() / rows;
+                let mut ce = 0.0f64;
+                for r in 0..rows {
+                    e.micro_step(&x[r * n..(r + 1) * n], &y[r * n..(r + 1) * n], ls / rows as f32)?;
+                    ce += e.last_ce as f64;
+                }
+                Ok((ce / rows as f64) as f32)
+            }
+        }
+    }
+    fn window_end_scaled(&mut self, accum_count: usize, accum_target: usize) -> Result<(f64, f32, bool)> {
+        match self {
+            TrainEngine::V16(e) => e.window_end_scaled(accum_count, accum_target),
+            TrainEngine::V17 { eng: e, .. } => e.window_end_scaled(accum_count, accum_target),
+        }
+    }
+    fn w_host(&self) -> &[f32] {
+        match self {
+            TrainEngine::V16(e) => &e.w_host,
+            TrainEngine::V17 { eng: e, .. } => &e.w_host,
+        }
+    }
+    fn engram_table(&self) -> Option<&[f32]> {
+        match self {
+            TrainEngine::V16(e) => e.use_engram.then_some(&e.engram_table[..]),
+            TrainEngine::V17 { eng: e, .. } => e.use_engram.then_some(&e.engram_table[..]),
+        }
+    }
+    fn engram_dim(&self) -> usize {
+        match self {
+            TrainEngine::V16(_) => DIM,
+            TrainEngine::V17 { eng: e, .. } => e.cfg.engram_dim,
+        }
+    }
+    /// Server parameters in flat order, with their weight-decay flag.
+    fn params(&self) -> &[(P, bool)] {
+        match self {
+            TrainEngine::V16(e) => &e.params.offs.all,
+            TrainEngine::V17 { eng: e, .. } => &e.offs.all,
+        }
+    }
+    fn spk3_ranges(&self) -> Option<Vec<(u32, u32)>> {
+        match self {
+            TrainEngine::V16(_) => None,
+            TrainEngine::V17 { eng: e, .. } => Some(e.offs.spk3_ranges()),
+        }
+    }
+}
 
 struct TaskMeta {
     tid: String,
@@ -139,16 +230,22 @@ fn update_server_codec(client: &mut Client, md: &Value) {
     let cross = md.get("crossCheck").and_then(|v| v.as_object());
     let srv_codec = value_string_lower(cross.and_then(|o| o.get("targetDeltaCodec")));
     let srv_engram = value_string_lower(cross.and_then(|o| o.get("targetEngramCodec")));
+    let srv_control = value_string_lower(cross.and_then(|o| o.get("controlCodec")));
     let srv_frac = cross.and_then(|o| o.get("targetSparseFrac")).and_then(|v| {
         v.as_f64()
             .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
     });
     let old = client.server_codec.clone();
-    if old.codec != srv_codec || old.frac != srv_frac || old.engram_codec != srv_engram {
+    if old.codec != srv_codec
+        || old.frac != srv_frac
+        || old.engram_codec != srv_engram
+        || old.control_codec != srv_control
+    {
         client.server_codec = ServerCodec {
             codec: srv_codec.clone(),
             frac: srv_frac,
             engram_codec: srv_engram.clone(),
+            control_codec: srv_control.clone(),
         };
         if srv_codec.is_some() || srv_engram.is_some() {
             let mut msg = format!(
@@ -262,6 +359,17 @@ fn parse_task_meta(md: &Value) -> TaskMeta {
         Value::String(s) => s.trim().parse::<f64>().ok(),
         _ => None,
     });
+    let sl = md
+        .get("modelConfig")
+        .and_then(|mc| mc.get("maxSeqLen"))
+        .and_then(value_as_i64)
+        .filter(|v| *v > 0)
+        .map(|v| v as usize)
+        .unwrap_or(if crate::v17::task_is_v17(md) {
+            crate::v17::V17Config::from_meta(md).max_seq
+        } else {
+            crate::params::MAX_SEQ
+        });
     TaskMeta {
         tid: md
             .get("taskId")
@@ -271,7 +379,7 @@ fn parse_task_meta(md: &Value) -> TaskMeta {
                     .unwrap_or_else(|| v.to_string())
             })
             .unwrap_or_default(),
-        sl: 2048,
+        sl,
         cohort_mode,
         cc_seed,
         cc_steps,
@@ -512,12 +620,13 @@ fn load_task_and_weights(
             return Ok(None);
         }
         optim_mode = cohort_optimizer(&meta.cc_optim)?;
-        let needed = EXPECTED_MODEL_BYTES
-            + if engram_active {
-                EXPECTED_ENGRAM_BYTES
-            } else {
-                0
-            };
+        let (model_numel, engram_numel) = if task_is_v17(&md) {
+            v17_sizes(&md)
+        } else {
+            (EXPECTED_MODEL_NUMEL, EXPECTED_ENGRAM_NUMEL)
+        };
+        let (model_bytes, engram_bytes) = (model_numel * 2, engram_numel * 2);
+        let needed = model_bytes + if engram_active { engram_bytes } else { 0 };
         if wb.len() < needed {
             bail!(
                 "Incomplete coordinator payload: got {}, expected {needed}",
@@ -526,17 +635,14 @@ fn load_task_and_weights(
         }
         let mut wb = wb;
         let eng = if engram_active {
-            let mut rest = wb.split_off(EXPECTED_MODEL_BYTES);
-            rest.truncate(EXPECTED_ENGRAM_BYTES);
-            Some(FlatSafetensors::from_bf16_le_bytes(
-                rest,
-                EXPECTED_ENGRAM_NUMEL,
-            )?)
+            let mut rest = wb.split_off(model_bytes);
+            rest.truncate(engram_bytes);
+            Some(FlatSafetensors::from_bf16_le_bytes(rest, engram_numel)?)
         } else {
             None
         };
-        wb.truncate(EXPECTED_MODEL_BYTES);
-        let mb = FlatSafetensors::from_bf16_le_bytes(wb, EXPECTED_MODEL_NUMEL)?;
+        wb.truncate(model_bytes);
+        let mb = FlatSafetensors::from_bf16_le_bytes(wb, model_numel)?;
         model_base = Some(mb);
         engram_base = eng;
     }
@@ -584,16 +690,19 @@ fn round_precision(client: &Client, meta: &TaskMeta) -> Option<Precision> {
 /// Select the engram rows that carry most of the update mass and encode their
 /// deltas with `engram_codec` (`q4` or `bf16`). Returns (row indices, bytes).
 fn encode_engram_delta(
-    engine: &Engine,
+    engine: &TrainEngine,
     engram_base: Option<&FlatSafetensors>,
     engram_codec: &str,
 ) -> Result<(Vec<u32>, Vec<u8>)> {
     let mut engram_idx: Vec<u32> = Vec::new();
     let mut engram_vals: Vec<u8> = Vec::new();
     {
-        if let Some(eb) = engram_base {
-            let dim = DIM;
-            let nrows = EXPECTED_ENGRAM_NUMEL / dim;
+        if let (Some(eb), Some(table)) = (engram_base, engine.engram_table()) {
+            let dim = engine.engram_dim();
+            let nrows = table.len() / dim;
+            if eb.numel() != table.len() {
+                bail!("engram base has {} values, table {}", eb.numel(), table.len());
+            }
             let max_frac = parse_sparse_env_float("CROWDGPT_ENGRAM_DELTA_MAX_FRAC", 0.10);
             let mass_frac = parse_sparse_env_float("CROWDGPT_ENGRAM_DELTA_MASS", 0.995);
             let mut masses = vec![0.0f64; nrows];
@@ -603,7 +712,7 @@ fn encode_engram_delta(
             while r0 < nrows {
                 let cnt = chunk_rows.min(nrows - r0);
                 eb.read_f32(r0 * dim, &mut base_buf[..cnt * dim])?;
-                let trows = &engine.engram_table[r0 * dim..(r0 + cnt) * dim];
+                let trows = &table[r0 * dim..(r0 + cnt) * dim];
                 masses[r0..r0 + cnt]
                     .par_iter_mut()
                     .zip(trows.par_chunks(dim))
@@ -644,7 +753,7 @@ fn encode_engram_delta(
                 let mut b = vec![0f32; dim];
                 for (k, &row) in selected.iter().enumerate() {
                     eb.read_f32(row * dim, &mut b)?;
-                    let trow = &engine.engram_table[row * dim..(row + 1) * dim];
+                    let trow = &table[row * dim..(row + 1) * dim];
                     for d in 0..dim {
                         rows_f32[k * dim + d] = trow[d] - b[d];
                     }
@@ -682,11 +791,42 @@ struct BaseDelta {
 /// sparse block when that is the one chosen. NGD1 cannot carry engram rows.
 fn encode_base_delta(
     client: &Client,
-    engine: &Engine,
+    engine: &TrainEngine,
     model_base: &FlatSafetensors,
     has_engram: bool,
+    control_codec: Option<&str>,
 ) -> Result<BaseDelta> {
     let codec_want = effective_codec(client);
+    if let Some(cc) = control_codec {
+        // Crowd-v1.7 protected controls: only SPK3 at 1/16 over SK2 is defined.
+        let frac = sparse_fraction(client);
+        let ranges = engine.spk3_ranges();
+        let local_codec = std::env::var("CROWDGPT_DELTA_CODEC").map(|v| !v.is_empty()).unwrap_or(false);
+        if cc != V17_SPK3_TAG
+            || codec_want != "sparse"
+            || (frac - 0.0625).abs() > 1e-12
+            || client.sparse_container != "sk2"
+            || local_codec
+            || ranges.is_none()
+        {
+            bail!(
+                "unsupported control codec or sparse configuration (controlCodec {cc}, codec {codec_want}, frac {frac}, container {})",
+                client.sparse_container
+            );
+        }
+        let (block, st) = build_spk3_block(engine.w_host(), model_base, &ranges.unwrap(), frac)?;
+        let mut base_meta = Map::new();
+        base_meta.insert("baseCodec".into(), json!("sparse"));
+        base_meta.insert("baseBytes".into(), json!(block.len()));
+        base_meta.insert("baseCount".into(), json!(st.emitted));
+        return Ok(BaseDelta {
+            codec: "sparse",
+            block,
+            meta: base_meta,
+            sparse_stats: Some(st),
+            sparse_frac: frac,
+        });
+    }
     let codec: &'static str;
     let mut block: Vec<u8> = Vec::new();
     let mut base_meta = Map::new();
@@ -698,11 +838,11 @@ fn encode_base_delta(
         let cfg = SparseConfig::new(sparse_frac_used, sparse_min_entries(), true)
             .unwrap_or_else(|_| SparseConfig::default());
         if client.sparse_container == "sk1" {
-            let (b, st) = build_spk1_block(&engine.w_host, model_base, &engine.params.offs, &cfg)?;
+            let (b, st) = build_spk1_block(engine.w_host(), model_base, engine.params(), &cfg)?;
             block = b;
             sparse_stats = Some(st);
         } else {
-            let (b, st) = build_spk2_block(&engine.w_host, model_base, &cfg)?;
+            let (b, st) = build_spk2_block(engine.w_host(), model_base, &cfg)?;
             block = b;
             sparse_stats = Some(st);
         }
@@ -731,7 +871,7 @@ fn write_delta(
     tmp_path: &std::path::Path,
     header_bytes: &[u8],
     base: &BaseDelta,
-    engine: &Engine,
+    engine: &TrainEngine,
     model_base: &FlatSafetensors,
     engram_idx: &[u32],
     engram_vals: &[u8],
@@ -750,14 +890,14 @@ fn write_delta(
             use std::io::Write;
             let mut f = std::fs::File::create(tmp_path)?;
             f.write_all(header_bytes)?;
-            write_ngd1(&mut f, &engine.w_host, model_base)?;
+            write_ngd1(&mut f, engine.w_host(), model_base)?;
             f.flush()?;
             Ok(std::fs::metadata(tmp_path)?.len())
         }
         _ => write_dense_delta_file(
             tmp_path,
             header_bytes,
-            &engine.w_host,
+            engine.w_host(),
             model_base,
             engram_idx,
             engram_vals,
@@ -891,6 +1031,17 @@ fn run_round_with_heartbeat(
         meta.cohort_mode,
         meta.cc_steps.unwrap_or(0),
         meta.cc_bs.unwrap_or(0) as u64,
+        if crate::v17::task_is_v17(&md) {
+            dc.get("tokenBytes")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(2)
+        } else {
+            dc.get("tokenBytes")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(4)
+        },
     )?;
     if meta.cohort_mode {
         log_info(&format!(
@@ -907,7 +1058,15 @@ fn run_round_with_heartbeat(
         ));
     }
 
-    let bs_est = client.recommend_batch_size(sl, optim_mode.as_deref());
+    let is_v17 = task_is_v17(&md);
+    let v17_cfg = is_v17.then(|| V17Config::from_meta(&md));
+    let bs_est = match &v17_cfg {
+        Some(cfg) => client.recommend_batch_size_v17(sl, optim_mode.as_deref(), cfg),
+        None => client.recommend_batch_size(sl, optim_mode.as_deref()),
+    };
+    if is_v17 {
+        client.bs_declared_v17 = bs_est;
+    }
     client.bs_declared = bs_est;
     client.bs_downscales = 0;
     let bs = if meta.cohort_mode {
@@ -947,15 +1106,24 @@ fn run_round_with_heartbeat(
     } else {
         None
     };
-    let mut engine = match Engine::from_flat(
-        gpu,
-        &model_base,
-        engram_arg,
-        bs,
-        sl,
-        meta.cc_seed.unwrap_or(1).max(1) as u64,
-        precision,
-    ) {
+    let seed = meta.cc_seed.unwrap_or(1).max(1) as u64;
+    let built = match &v17_cfg {
+        Some(cfg) => {
+            log_info("Model: Crowd-v1.7 (looped DeltaNet/GQA, engram, MTP)");
+            // A cohort batch above the local estimate runs its rows serially.
+            let rows = if meta.cohort_mode && bs > bs_est && bs > 1 { bs } else { 1 };
+            if rows > 1 {
+                log_info(&format!(
+                    "[COHORT] bs={bs} exceeds the local estimate (bs={bs_est}): running the {rows} rows of each batch one after another"
+                ));
+            }
+            V17Engine::new(gpu, cfg.clone(), &model_base, engram_arg, bs / rows, sl, seed, precision)
+                .map(|e| TrainEngine::V17 { eng: Box::new(e), rows })
+        }
+        None => Engine::from_flat(gpu, &model_base, engram_arg, bs, sl, seed, precision)
+            .map(|e| TrainEngine::V16(Box::new(e))),
+    };
+    let mut engine = match built {
         Ok(e) => e,
         Err(e) => {
             if meta.cohort_mode {
@@ -999,7 +1167,7 @@ fn run_round_with_heartbeat(
     let hw_headers = client.hardware_headers();
     let server = client.cfg.server.clone();
 
-    let step_window_end = |engine: &mut Engine,
+    let step_window_end = |engine: &mut TrainEngine,
                            accum_count: usize,
                            accum_target: usize,
                            applied: &mut usize,
@@ -1219,8 +1387,8 @@ fn run_round_with_heartbeat(
             "   {skipped} optimizer step(s) skipped for non-finite gradients"
         ));
     }
-    let weights_finite = engine.w_host.par_iter().all(|v| v.is_finite())
-        && (!engine.use_engram || engine.engram_table.par_iter().all(|v| v.is_finite()));
+    let weights_finite = engine.w_host().par_iter().all(|v| v.is_finite())
+        && engine.engram_table().is_none_or(|t| t.par_iter().all(|v| v.is_finite()));
     if !weights_finite {
         log_warn(
             "The trained weights contain NaN/Inf; discarding this task without uploading (the coordinator bans the whole subnet for 24 h on a non-finite delta).",
@@ -1239,7 +1407,13 @@ fn run_round_with_heartbeat(
     let engram_sparse_count = engram_idx.len();
 
     // ---- Base delta codec ----
-    let base = encode_base_delta(client, &engine, &model_base, has_engram)?;
+    let control_codec = md
+        .get("crossCheck")
+        .and_then(|c| c.get("controlCodec"))
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let base = encode_base_delta(client, &engine, &model_base, has_engram, control_codec.as_deref())?;
     let codec = base.codec;
 
     // ---- Submit metadata ----
@@ -1249,6 +1423,7 @@ fn run_round_with_heartbeat(
         .unwrap_or(0);
     let mut obj = Map::new();
     obj.insert("taskId".into(), json!(meta.tid));
+    let control_meta = control_codec.clone();
     obj.insert("loss".into(), json!(fl));
     obj.insert("localSteps".into(), json!(micro_step));
     obj.insert("tokensProcessed".into(), json!(tt));
@@ -1261,6 +1436,9 @@ fn run_round_with_heartbeat(
     obj.insert("deltaCodec".into(), json!(codec));
     for (k, v) in base.meta.clone() {
         obj.insert(k, v);
+    }
+    if let Some(cc) = control_meta {
+        obj.insert("controlCodec".into(), json!(cc));
     }
     obj.insert("paradigm".into(), json!("backprop"));
     obj.insert(

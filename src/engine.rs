@@ -84,6 +84,14 @@ fn k_add_inplace(dev: &Device, a: &Buf, b: &Buf, n: usize) -> Result<()> {
         &[Arg::buf(a), Arg::buf(b), Arg::I64(n as i64)],
     )
 }
+fn k_add_round_bf16(dev: &Device, dst: &Buf, src: &Buf, n: usize) -> Result<()> {
+    dev.launch(
+        "k_add_round_bf16",
+        (grid_for(n), 1, 1),
+        (256, 1, 1),
+        &[Arg::buf(dst), Arg::buf(src), Arg::I64(n as i64)],
+    )
+}
 
 fn op_swiglu_fwd(dev: &Device, out: &Buf, w1: &Buf, w2: &Buf, n: usize, bf16: bool) -> Result<()> {
     dev.launch(
@@ -124,6 +132,7 @@ fn op_ln_fwd(
     gamma: &Buf,
     beta: &Buf,
     rows: usize,
+    bf16: bool,
 ) -> Result<()> {
     dev.launch(
         "k_ln_fwd",
@@ -139,6 +148,7 @@ fn op_ln_fwd(
             Arg::I32(rows as i32),
             Arg::I32(DIM as i32),
             Arg::F32(LN_EPS),
+            Arg::I32(bf16 as i32),
         ],
     )
 }
@@ -248,6 +258,10 @@ pub struct Scratch {
     pub tmp_x: Buf,
     /// Reusable bf16-rounded weight / weight-gradient scratch.
     pub tmp_w: Buf,
+    /// Cached bf16-rounded wte table (optional, bf16 mode), reused across
+    /// head chunks and micro-steps until the next optimizer step.
+    pub wte_bf16: Option<Buf>,
+    pub wte_bf16_valid: bool,
 }
 
 impl Scratch {
@@ -305,6 +319,8 @@ impl Scratch {
             tmp_g: dev.alloc(nt * MLP_HIDDEN)?,
             tmp_x: dev.alloc(nt * MLP_HIDDEN)?,
             tmp_w: dev.alloc(tmp_w_len)?,
+            wte_bf16: None,
+            wte_bf16_valid: false,
         })
     }
 }
@@ -506,12 +522,23 @@ impl Engine {
     ) -> Result<Self> {
         let offs = ModelOffsets::new();
         let g = dev.alloc(offs.total)?;
-        let scratch = Scratch::new(&dev, batch, seq)?;
+        let mut scratch = Scratch::new(&dev, batch, seq)?;
         let nt = batch * seq;
         let grad_a = dev.alloc(nt * DIM)?;
         let grad_b = dev.alloc(nt * DIM)?;
         let eng_buf = vec![0f32; nt * DIM];
         dev.sync()?;
+        if precision == Precision::Bf16 {
+            // Reuse a single bf16-rounded copy of wte across head chunks and
+            // micro-steps when there is comfortable VRAM headroom.
+            let need_gb = (VOCAB * DIM * 4) as f64 / 1024.0f64.powi(3);
+            let (free_gb, _) = dev.mem_info_gb();
+            if free_gb > need_gb + 0.75 {
+                if let Ok(b) = dev.alloc(VOCAB * DIM) {
+                    scratch.wte_bf16 = Some(b);
+                }
+            }
+        }
         Ok(Self {
             gpu: dev,
             params: Params { w, g, offs },
@@ -653,6 +680,7 @@ impl Engine {
             &offs.lnf_w.slice(w),
             &offs.lnf_b.slice(w),
             nt,
+            bf16,
         )?;
         head_forward(&dev, w, g, offs, scratch, y, b, t, ls, grad_a, bf16)?;
 
@@ -888,6 +916,7 @@ impl Engine {
             {
                 let wv = self.params.w.slice(0..total);
                 dev.memcpy_htod(&self.w_host[..], &wv)?;
+                self.scratch.wte_bf16_valid = false;
             }
             let et = self.engram_t + 1;
             engram_step(
@@ -1101,19 +1130,31 @@ fn linear_fwd(
     tmp_g: &Buf,
     tmp_w: &Buf,
     bf16: bool,
+    x_bf16: bool,
+    round_y: bool,
 ) -> Result<()> {
     if bf16 {
-        let xr = tmp_g.slice(0..m * k);
-        k_copy_round(dev, &xr, x, m * k)?;
+        // x_bf16: x already holds bf16-rounded values (LayerNorm output,
+        // SwiGLU output, or attention output), so casting it is a no-op.
+        let xr_tmp = tmp_g.slice(0..m * k);
+        let xr: &Buf = if x_bf16 {
+            x
+        } else {
+            k_copy_round(dev, &xr_tmp, x, m * k)?;
+            &xr_tmp
+        };
         let wr = tmp_w.slice(0..n * k);
         k_copy_round(dev, &wr, w, n * k)?;
-        dev.gemm_ld(false, true, m, n, k, 1.0, &xr, k, &wr, k, 0.0, y, ldy)?;
-        if ldy == n {
-            k_round(dev, y, m * n)?;
-        } else {
-            for r in 0..m {
-                let seg = y.slice(r * ldy..r * ldy + n);
-                k_round(dev, &seg, n)?;
+        dev.gemm_ld(false, true, m, n, k, 1.0, xr, k, &wr, k, 0.0, y, ldy)?;
+        // round_y=false: the consumer kernel fuses the bf16 output round.
+        if round_y {
+            if ldy == n {
+                k_round(dev, y, m * n)?;
+            } else {
+                for r in 0..m {
+                    let seg = y.slice(r * ldy..r * ldy + n);
+                    k_round(dev, &seg, n)?;
+                }
             }
         }
         Ok(())
@@ -1142,27 +1183,41 @@ fn linear_bwd(
     tmp_x: &Buf,
     tmp_w: &Buf,
     bf16: bool,
+    grad_y_bf16: bool,
+    x_bf16: bool,
 ) -> Result<()> {
     if bf16 {
-        let gy = tmp_g.slice(0..m * n);
-        k_copy_round(dev, &gy, grad_y, m * n)?;
-        let xr = tmp_x.slice(0..m * k);
-        k_copy_round(dev, &xr, x, m * k)?;
+        // grad_y_bf16 / x_bf16: the operand already holds bf16-rounded values
+        // (SwiGLU backward output, SwiGLU forward output or attention output),
+        // so the autocast cast is the identity and can be skipped.
+        let gy_tmp = tmp_g.slice(0..m * n);
+        let gy: &Buf = if grad_y_bf16 {
+            grad_y
+        } else {
+            k_copy_round(dev, &gy_tmp, grad_y, m * n)?;
+            &gy_tmp
+        };
+        let xr_tmp = tmp_x.slice(0..m * k);
+        let xr: &Buf = if x_bf16 {
+            x
+        } else {
+            k_copy_round(dev, &xr_tmp, x, m * k)?;
+            &xr_tmp
+        };
         let wr = tmp_w.slice(0..n * k);
         k_copy_round(dev, &wr, w, n * k)?;
         let dw = tmp_w.slice(n * k..2 * n * k);
-        dev.gemm_ld(true, false, n, k, m, 1.0, &gy, 0, &xr, 0, 0.0, &dw, k)?;
-        k_round(dev, &dw, n * k)?;
-        k_add_inplace(dev, grad_w, &dw, n * k)?;
+        dev.gemm_ld(true, false, n, k, m, 1.0, gy, 0, xr, 0, 0.0, &dw, k)?;
+        // round(dw) then add into grad_w, fused into one pass.
+        k_add_round_bf16(dev, grad_w, &dw, n * k)?;
         // dX contribution is rounded to bf16 before being added to any
         // accumulated dx, matching autocast's per-op gradient rounding.
         let dxc = tmp_x.slice(0..m * k);
-        dev.gemm_ld(false, false, m, k, n, 1.0, &gy, 0, &wr, 0, 0.0, &dxc, k)?;
-        k_round(dev, &dxc, m * k)?;
+        dev.gemm_ld(false, false, m, k, n, 1.0, gy, 0, &wr, 0, 0.0, &dxc, k)?;
         if dx_accumulate {
-            k_add_inplace(dev, dx_buf, &dxc, m * k)?;
+            k_add_round_bf16(dev, dx_buf, &dxc, m * k)?;
         } else {
-            k_copy(dev, dx_buf, &dxc, m * k)?;
+            k_copy_round(dev, dx_buf, &dxc, m * k)?;
         }
     } else {
         dev.gemm_ld(true, false, n, k, m, 1.0, grad_y, 0, x, 0, 1.0, grad_w, k)?;
@@ -1228,6 +1283,7 @@ fn block_forward(
         &bo.ln1_w.slice(w),
         &bo.ln1_b.slice(w),
         nt,
+        bf16,
     )?;
 
     // q = rope(wq ln_a)
@@ -1243,6 +1299,8 @@ fn block_forward(
         tmp_g,
         tmp_w,
         bf16,
+        true,
+        false,
     )?;
     rope_fwd(
         dev,
@@ -1253,10 +1311,8 @@ fn block_forward(
         b,
         t,
         N_HEADS,
+        bf16,
     )?;
-    if bf16 {
-        k_round(dev, &q_rot.slice(0..nt * DIM), nt * DIM)?;
-    }
 
     // k = expand(rope(wk ln_a))
     linear_fwd(
@@ -1271,6 +1327,8 @@ fn block_forward(
         tmp_g,
         tmp_w,
         bf16,
+        true,
+        false,
     )?;
     rope_fwd(
         dev,
@@ -1281,10 +1339,8 @@ fn block_forward(
         b,
         t,
         N_KV_HEADS,
+        bf16,
     )?;
-    if bf16 {
-        k_round(dev, &k_rot.slice(0..nt * KV_DIM), nt * KV_DIM)?;
-    }
     expand_heads(
         dev,
         &k_exp.slice(0..nt * DIM),
@@ -1307,6 +1363,8 @@ fn block_forward(
         tmp_g,
         tmp_w,
         bf16,
+        true,
+        true,
     )?;
     expand_heads(
         dev,
@@ -1339,6 +1397,7 @@ fn block_forward(
             shader_arg_i32(t as i32),
             shader_arg_i32(N_HEADS as i32),
             shader_arg_i32(HEAD_DIM as i32),
+            shader_arg_i32(bf16 as i32),
         ],
     )?;
 
@@ -1355,6 +1414,8 @@ fn block_forward(
         tmp_g,
         tmp_w,
         bf16,
+        true,
+        true,
     )?;
     k_add_inplace(dev, &x1.slice(0..nt * DIM), &h_in, nt * DIM)?;
 
@@ -1368,6 +1429,7 @@ fn block_forward(
         &bo.ln2_w.slice(w),
         &bo.ln2_b.slice(w),
         nt,
+        bf16,
     )?;
     linear_fwd(
         dev,
@@ -1381,6 +1443,8 @@ fn block_forward(
         tmp_g,
         tmp_w,
         bf16,
+        true,
+        true,
     )?;
     linear_fwd(
         dev,
@@ -1394,6 +1458,8 @@ fn block_forward(
         tmp_g,
         tmp_w,
         bf16,
+        true,
+        true,
     )?;
     op_swiglu_fwd(
         dev,
@@ -1415,6 +1481,8 @@ fn block_forward(
         tmp_g,
         tmp_w,
         bf16,
+        true,
+        true,
     )?;
     k_add_inplace(dev, &h_out, &x1.slice(0..nt * DIM), nt * DIM)?;
     Ok(())
@@ -1430,6 +1498,7 @@ fn rope_fwd(
     b: usize,
     t: usize,
     heads: usize,
+    rnd: bool,
 ) -> Result<()> {
     dev.launch(
         "k_rope_fwd",
@@ -1444,6 +1513,7 @@ fn rope_fwd(
             shader_arg_i32(t as i32),
             shader_arg_i32(heads as i32),
             shader_arg_i32(HEAD_DIM as i32),
+            shader_arg_i32(rnd as i32),
         ],
     )
 }
@@ -1485,7 +1555,7 @@ fn attention_forward(
     s: &Buf,
     b: usize,
     t: usize,
-    bf16: bool,
+    _bf16: bool,
 ) -> Result<()> {
     let bh = b * N_HEADS;
     let scale = 1.0f32 / (HEAD_DIM as f32).sqrt();
@@ -1548,11 +1618,6 @@ fn attention_forward(
         }
         i0 += ATTN_QS;
     }
-    if bf16 {
-        // SDPA outputs bf16 on autocast; round the full head-major tensor once.
-        k_round(dev, &o.slice(0..bh * t * HEAD_DIM), bh * t * HEAD_DIM)?;
-    }
-
     Ok(())
 }
 
@@ -1570,7 +1635,7 @@ fn attention_backward(
     dp: &Buf,
     b: usize,
     t: usize,
-    bf16: bool,
+    _bf16: bool,
 ) -> Result<()> {
     let bh = b * N_HEADS;
     let scale = 1.0f32 / (HEAD_DIM as f32).sqrt();
@@ -1708,12 +1773,8 @@ fn attention_backward(
         i0 += ATTN_QS;
     }
     // In [B,H,T,D] layout the strides above are head-major; the buffers are
-    // sized nt*DIM and store dq in that same head-major layout.
-    if bf16 {
-        k_round(dev, &dq.slice(0..nt * DIM), nt * DIM)?;
-        k_round(dev, &dk.slice(0..nt * DIM), nt * DIM)?;
-        k_round(dev, &dv.slice(0..nt * DIM), nt * DIM)?;
-    }
+    // sized nt*DIM and store dq in that same head-major layout. The bf16
+    // rounding of these gradients is fused into the reduce kernels below.
     Ok(())
 }
 
@@ -1741,12 +1802,24 @@ fn head_forward(
         y_chunk,
         loss_val,
         tmp_w,
+        wte_bf16,
+        wte_bf16_valid,
         ..
     } = scratch;
     let xe = ln_b;
     k_zero(dev, loss_val, 1)?;
     let wte = offs.wte.slice(w);
     let gwte = g.slice(0..VOCAB * DIM);
+    let use_wte_cache = if bf16 && wte_bf16.is_some() {
+        if !*wte_bf16_valid {
+            let cache = wte_bf16.as_ref().unwrap();
+            k_copy_round(dev, cache, &wte, VOCAB * DIM)?;
+            *wte_bf16_valid = true;
+        }
+        true
+    } else {
+        false
+    };
     let nc = t.div_ceil(LOSS_CHUNK);
     let max_rows = b * LOSS_CHUNK.min(t);
     let mut y_host_chunk = vec![0i32; max_rows];
@@ -1769,9 +1842,6 @@ fn head_forward(
                 shader_arg_i32(len as i32),
             ],
         )?;
-        if bf16 {
-            k_round(dev, &x_chunk.slice(0..rows * DIM), rows * DIM)?;
-        }
         for bi in 0..b {
             for i in 0..len {
                 y_host_chunk[bi * len + i] = y_host[bi * t + t0 + i];
@@ -1787,32 +1857,28 @@ fn head_forward(
         let mut v0 = 0usize;
         while v0 < VOCAB {
             let vlen = HEAD_VOCAB_CHUNK.min(VOCAB - v0);
-            let wr = tmp_w.slice(0..vlen * DIM);
-            if bf16 {
+            let wr = if use_wte_cache {
+                wte_bf16
+                    .as_ref()
+                    .unwrap()
+                    .slice(v0 * DIM..(v0 + vlen) * DIM)
+            } else if bf16 {
+                let wr = tmp_w.slice(0..vlen * DIM);
                 k_copy_round(
                     dev,
                     &wr,
                     &wte.slice(v0 * DIM..(v0 + vlen) * DIM),
                     vlen * DIM,
                 )?;
+                wr
             } else {
-                k_copy(
-                    dev,
-                    &wr,
-                    &wte.slice(v0 * DIM..(v0 + vlen) * DIM),
-                    vlen * DIM,
-                )?;
-            }
+                wte.slice(v0 * DIM..(v0 + vlen) * DIM)
+            };
             let c_slice = logits.slice(v0..(rows - 1) * VOCAB + v0 + vlen);
             dev.gemm_ld(
                 false, true, rows, vlen, DIM, 1.0, &xv, DIM, &wr, DIM, 0.0, &c_slice, VOCAB,
             )?;
             v0 += vlen;
-        }
-        if bf16 {
-            // Round all logits once (elementwise, matches autocast's bf16
-            // F.linear output before the fp32 log_softmax).
-            k_round(dev, &logv_full, rows * VOCAB)?;
         }
         dev.launch(
             "k_ce_grad",
@@ -1825,33 +1891,32 @@ fn head_forward(
                 shader_arg_i32(VOCAB as i32),
                 Arg::F32(scale),
                 Arg::buf(loss_val),
+                shader_arg_i32(bf16 as i32),
             ],
         )?;
-        if bf16 {
-            k_round(dev, &logv_full, rows * VOCAB)?;
-        }
         // dX = grad @ wte (accumulate over vocab slices in fp32, round once).
         let dxv = dx_chunk.slice(0..rows * DIM);
         k_zero(dev, &dxv, rows * DIM)?;
         let mut v0 = 0usize;
         while v0 < VOCAB {
             let vlen = HEAD_VOCAB_CHUNK.min(VOCAB - v0);
-            let wr = tmp_w.slice(0..vlen * DIM);
-            if bf16 {
+            let wr = if use_wte_cache {
+                wte_bf16
+                    .as_ref()
+                    .unwrap()
+                    .slice(v0 * DIM..(v0 + vlen) * DIM)
+            } else if bf16 {
+                let wr = tmp_w.slice(0..vlen * DIM);
                 k_copy_round(
                     dev,
                     &wr,
                     &wte.slice(v0 * DIM..(v0 + vlen) * DIM),
                     vlen * DIM,
                 )?;
+                wr
             } else {
-                k_copy(
-                    dev,
-                    &wr,
-                    &wte.slice(v0 * DIM..(v0 + vlen) * DIM),
-                    vlen * DIM,
-                )?;
-            }
+                wte.slice(v0 * DIM..(v0 + vlen) * DIM)
+            };
             let g_slice = logits.slice(v0..(rows - 1) * VOCAB + v0 + vlen);
             dev.gemm_ld(
                 false, false, rows, DIM, vlen, 1.0, &g_slice, VOCAB, &wr, DIM, 1.0, &dxv, DIM,
@@ -1871,14 +1936,20 @@ fn head_forward(
                 true, false, vlen, DIM, rows, 1.0, &g_slice, VOCAB, &xv, DIM, 0.0, &dw, DIM,
             )?;
             if bf16 {
-                k_round(dev, &dw, vlen * DIM)?;
+                k_add_round_bf16(
+                    dev,
+                    &gwte.slice(v0 * DIM..(v0 + vlen) * DIM),
+                    &dw,
+                    vlen * DIM,
+                )?;
+            } else {
+                k_add_inplace(
+                    dev,
+                    &gwte.slice(v0 * DIM..(v0 + vlen) * DIM),
+                    &dw,
+                    vlen * DIM,
+                )?;
             }
-            k_add_inplace(
-                dev,
-                &gwte.slice(v0 * DIM..(v0 + vlen) * DIM),
-                &dw,
-                vlen * DIM,
-            )?;
             v0 += vlen;
         }
         dev.launch(
@@ -1975,6 +2046,8 @@ fn block_backward(
         tmp_x,
         tmp_w,
         bf16,
+        false,
+        true,
     )?;
     // NOTE: linear_bwd overwrote z with dZ (it is also the input x for dW3,
     // which is read first inside linear_bwd). Because x is consumed before
@@ -2004,6 +2077,8 @@ fn block_backward(
         tmp_x,
         tmp_w,
         bf16,
+        true,
+        true,
     )?;
     linear_bwd(
         dev,
@@ -2020,6 +2095,8 @@ fn block_backward(
         tmp_x,
         tmp_w,
         bf16,
+        true,
+        true,
     )?;
 
     // LN2 backward: dgamma/dbeta, dx2 -> t2, then add residual grad_in.
@@ -2063,6 +2140,8 @@ fn block_backward(
         tmp_x,
         tmp_w,
         bf16,
+        false,
+        true,
     )?;
     // Attention backward: expects dO in [B,H,T,D] head-major layout.
     dev.launch(
@@ -2109,6 +2188,7 @@ fn block_backward(
             shader_arg_i32(t as i32),
             shader_arg_i32(N_HEADS as i32),
             shader_arg_i32(HEAD_DIM as i32),
+            shader_arg_i32(bf16 as i32),
         ],
     )?;
     dev.launch(
@@ -2126,6 +2206,7 @@ fn block_backward(
             shader_arg_i32(N_HEADS as i32),
             shader_arg_i32(HEAD_DIM as i32),
             shader_arg_i32(N_REP as i32),
+            shader_arg_i32(bf16 as i32),
         ],
     )?;
     dev.launch(
@@ -2141,6 +2222,7 @@ fn block_backward(
             shader_arg_i32(N_HEADS as i32),
             shader_arg_i32(HEAD_DIM as i32),
             shader_arg_i32(N_REP as i32),
+            shader_arg_i32(bf16 as i32),
         ],
     )?;
 
@@ -2161,6 +2243,8 @@ fn block_backward(
         tmp_x,
         tmp_w,
         bf16,
+        false,
+        true,
     )?;
     linear_bwd(
         dev,
@@ -2177,6 +2261,8 @@ fn block_backward(
         tmp_x,
         tmp_w,
         bf16,
+        false,
+        true,
     )?;
     linear_bwd(
         dev,
@@ -2193,6 +2279,8 @@ fn block_backward(
         tmp_x,
         tmp_w,
         bf16,
+        false,
+        true,
     )?;
 
     // LN1 backward params and dx: grad_out = grad x1 + ln1 backward.

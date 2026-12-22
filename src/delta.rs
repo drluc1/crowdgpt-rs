@@ -13,7 +13,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::io::Write;
 
-use crate::params::{FlatSafetensors, ModelOffsets};
+use crate::params::FlatSafetensors;
 
 pub const SPK2_CHUNK: usize = 4096;
 pub const SPK2_LEVELS: usize = 4;
@@ -292,6 +292,9 @@ pub struct SPK2Writer {
     carry_off: usize,
     expected: usize,
     parts: Vec<u8>,
+    /// Flat fp16 error-feedback residual (SPK2/SPK3). Read into every chunk
+    /// before selection and rewritten as `d - dequantized` afterwards.
+    residual: Option<Vec<f16>>,
     pub n_chunks: usize,
     pub entries: usize,
     pub mass_in: f64,
@@ -312,6 +315,7 @@ impl SPK2Writer {
             carry_off: 0,
             expected: 0,
             parts: Vec::new(),
+            residual: None,
             n_chunks: 0,
             entries: 0,
             mass_in: 0.0,
@@ -321,6 +325,14 @@ impl SPK2Writer {
             m_full: spk2_chunk_entries(SPK2_CHUNK, frac) as u32,
             m_last: 0,
         }
+    }
+
+    /// Writer with a zeroed fp16 error-feedback residual buffer of `total`
+    /// elements (matching the official client's flat residual).
+    pub fn new_with_residual(total: usize, frac: f64) -> Self {
+        let mut w = Self::new(total, frac);
+        w.residual = Some(vec![f16::from_f32(0.0); total]);
+        w
     }
 
     pub fn feed(&mut self, v: &[f32]) -> Result<()> {
@@ -358,11 +370,19 @@ impl SPK2Writer {
         Ok(())
     }
 
-    fn emit_chunk(&mut self, start: usize, d: &[f32]) {
-        let n = d.len();
+    fn emit_chunk(&mut self, start: usize, d_in: &[f32]) {
+        let n = d_in.len();
         if n == 0 {
             return;
         }
+        let mut d = d_in.to_vec();
+        if let Some(res) = self.residual.as_ref() {
+            for i in 0..n {
+                d[i] += res[start + i].to_f32();
+            }
+        }
+        let d = &d[..];
+        let _ = &start;
         self.mass_in += d.iter().map(|&x| (x as f64).abs()).sum::<f64>();
         let m = spk2_chunk_entries(n, self.frac);
         let mut idx: Vec<u32>;
@@ -389,6 +409,15 @@ impl SPK2Writer {
             f16::from_f32(cents[3]),
         ];
         let deq = dequantise_2bit_f16(&codes, &cents_f16);
+        if let Some(res) = self.residual.as_mut() {
+            // Rewrite the whole chunk as `d - dequantized(selected)`, stored fp16.
+            for i in 0..n {
+                res[start + i] = f16::from_f32(d[i]);
+            }
+            for (k, &i) in idx.iter().enumerate() {
+                res[start + i as usize] = f16::from_f32(d[i as usize] - deq[k]);
+            }
+        }
         for (i, &v) in selected.iter().enumerate() {
             let dv = v as f64;
             let err = v - deq[i];
@@ -448,6 +477,196 @@ impl SPK2Writer {
             sq_err: self.sq_err,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// SPK3 wire format (Crowd-v1.7: raw fp32 controls + SPK2 over the rest)
+// ---------------------------------------------------------------------------
+
+pub const SPK3_MAGIC: &[u8; 4] = b"SPK3";
+pub const SPK3_META_BYTES: usize = 8; // <4s f4
+pub const SPK3_MODEL: usize = crate::v17::V17_MODEL_NUMEL;
+pub const SPK3_CONTROLS: usize = crate::v17::V17_CONTROLS_NUMEL;
+pub const SPK3_COMPACT: usize = crate::v17::V17_SPK3_COMPACT;
+pub const SPK3_MAX_CONTROL_SIZE: usize = crate::v17::V17_SPK3_MAX_CONTROL_SIZE;
+pub const SPK3_LAYOUT: &str = crate::v17::V17_SPK3_LAYOUT;
+pub const SPK3_SPAN_BYTES: usize = 124 * 8;
+pub const SPK3_PREFIX: usize = SPK3_META_BYTES + SPK3_SPAN_BYTES + 4 * SPK3_CONTROLS;
+
+/// Exact byte length of a full SPK3 block (prefix + SPK2 header + chunks at
+/// 1/16 density).
+pub fn spk3_block_bytes() -> usize {
+    let chunks = SPK3_COMPACT / SPK2_CHUNK;
+    assert_eq!(SPK3_COMPACT % SPK2_CHUNK, 0);
+    SPK3_PREFIX + 24 + chunks * (256 * 2 + 64 + 8)
+}
+
+/// Yield `(full_start, full_end, source_start, is_control)` in model order.
+pub fn spk3_segments(ranges: &[(u32, u32)]) -> Vec<(usize, usize, usize, bool)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut removed = 0usize;
+    for &(start, size) in ranges {
+        let start = start as usize;
+        let size = size as usize;
+        if start > pos {
+            out.push((pos, start, pos - removed, false));
+        }
+        out.push((start, start + size, removed, true));
+        removed += size;
+        pos = start + size;
+    }
+    if pos < SPK3_MODEL {
+        out.push((pos, SPK3_MODEL, pos - removed, false));
+    }
+    out
+}
+
+pub fn spk3_layout_bytes(ranges: &[(u32, u32)]) -> Result<Vec<u8>> {
+    let mut raw = Vec::with_capacity(ranges.len() * 8);
+    for &(start, size) in ranges {
+        raw.extend_from_slice(&start.to_le_bytes());
+        raw.extend_from_slice(&size.to_le_bytes());
+    }
+    if raw.len() != SPK3_SPAN_BYTES || crate::v17::sha256_hex(&raw) != SPK3_LAYOUT {
+        bail!("unrecognized SPK3 control layout");
+    }
+    Ok(raw)
+}
+
+pub fn spk3_pack(ranges: &[(u32, u32)], controls: &[f32], compact: &[u8]) -> Result<Vec<u8>> {
+    let spans = spk3_layout_bytes(ranges)?;
+    let want: usize = ranges.iter().map(|&(_, n)| n as usize).sum();
+    if controls.len() != want {
+        bail!("wrong SPK3 control size: {} != {want}", controls.len());
+    }
+    if controls.iter().any(|v| !v.is_finite()) {
+        bail!("nonfinite SPK3 controls");
+    }
+    let mut out = Vec::with_capacity(SPK3_PREFIX + compact.len());
+    out.extend_from_slice(SPK3_MAGIC);
+    out.extend_from_slice(&1.0f32.to_le_bytes());
+    out.extend_from_slice(&spans);
+    for &v in controls {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(compact);
+    Ok(out)
+}
+
+/// Parse an SPK3 block: `(ranges, controls, scale, compact_slice)`.
+pub fn spk3_unpack<'a>(
+    raw: &'a [u8],
+    model_size: usize,
+) -> Result<(Vec<(u32, u32)>, Vec<f32>, f32, &'a [u8])> {
+    if model_size != SPK3_MODEL || raw.len() < SPK3_PREFIX {
+        bail!("wrong SPK3 model or short prefix");
+    }
+    if &raw[..4] != SPK3_MAGIC {
+        bail!("bad SPK3 header");
+    }
+    let scale = f32::from_le_bytes(raw[4..8].try_into().unwrap());
+    if !(scale > 0.0 && scale <= 1.0) {
+        bail!("bad SPK3 scale");
+    }
+    let spans = &raw[SPK3_META_BYTES..SPK3_META_BYTES + SPK3_SPAN_BYTES];
+    if crate::v17::sha256_hex(spans) != SPK3_LAYOUT {
+        bail!("SPK3 layout mismatch");
+    }
+    let mut ranges = Vec::with_capacity(124);
+    for c in spans.chunks_exact(8) {
+        ranges.push((
+            u32::from_le_bytes(c[0..4].try_into().unwrap()),
+            u32::from_le_bytes(c[4..8].try_into().unwrap()),
+        ));
+    }
+    let cstart = SPK3_META_BYTES + SPK3_SPAN_BYTES;
+    let controls: Vec<f32> = raw[cstart..SPK3_PREFIX]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    if controls.iter().any(|v| !v.is_finite()) {
+        bail!("nonfinite SPK3 controls");
+    }
+    Ok((ranges, controls, scale, &raw[SPK3_PREFIX..]))
+}
+
+/// Build the SPK3 block from the flat delta, split into fp32 controls
+/// (`len <= 6144`) and SPK2 over the remaining coordinates at `frac` (must be
+/// 0.0625 for the standard v1.7 layout).
+pub fn build_spk3_block(
+    w_host: &[f32],
+    base: &FlatSafetensors,
+    ranges: &[(u32, u32)],
+    frac: f64,
+) -> Result<(Vec<u8>, SparseStats)> {
+    if w_host.len() != SPK3_MODEL || base.numel() != SPK3_MODEL {
+        bail!(
+            "SPK3 size mismatch: model {}, base {}",
+            w_host.len(),
+            base.numel()
+        );
+    }
+    if spk3_layout_bytes(ranges)?.len() != SPK3_SPAN_BYTES {
+        unreachable!();
+    }
+    let mut w = SPK2Writer::new_with_residual(SPK3_COMPACT, frac);
+    let mut controls: Vec<f32> = Vec::with_capacity(SPK3_CONTROLS);
+    let mut all_abs = 0.0f64;
+    let mut controls_abs = 0.0f64;
+    let mut base_buf: Vec<f32> = Vec::new();
+    for &(start, size) in ranges {
+        let start = start as usize;
+        let size = size as usize;
+        base_buf.resize(size, 0.0);
+        base.read_f32(start, &mut base_buf)?;
+        let delta: Vec<f32> = (0..size)
+            .map(|i| w_host[start + i] - base_buf[i])
+            .collect();
+        all_abs += delta.iter().map(|&v| (v as f64).abs()).sum::<f64>();
+        controls_abs += delta.iter().map(|&v| (v as f64).abs()).sum::<f64>();
+        controls.extend_from_slice(&delta);
+    }
+    // Feed the remaining coordinates in model order as one stream.
+    let segs = spk3_segments(ranges);
+    let mut piece = vec![0f32; 1 << 20];
+    let mut base_piece = vec![0f32; 1 << 20];
+    for &(fs, fe, _, is_control) in &segs {
+        if is_control {
+            continue;
+        }
+        let mut off = fs;
+        while off < fe {
+            let n = (fe - off).min(piece.len());
+            base.read_f32(off, &mut base_piece[..n])?;
+            for i in 0..n {
+                piece[i] = w_host[off + i] - base_piece[i];
+            }
+            w.feed(&piece[..n])?;
+            off += n;
+        }
+    }
+    let mut stats = SparseStats {
+        emitted: w.entries,
+        coords: SPK3_MODEL,
+        chunks: w.n_chunks,
+        mass: w.mass_in + controls_abs,
+        mass_sent: w.mass_sent + controls_abs,
+        sq_sel: w.sq_sel,
+        sq_err: w.sq_err,
+    };
+    let _ = all_abs;
+    let compact = w.finish()?;
+    let block = spk3_pack(ranges, &controls, &compact)?;
+    if block.len() != spk3_block_bytes() {
+        bail!(
+            "unexpected SPK3 block size: {} != {}",
+            block.len(),
+            spk3_block_bytes()
+        );
+    }
+    stats.emitted += SPK3_CONTROLS;
+    Ok((block, stats))
 }
 
 // ---------------------------------------------------------------------------
@@ -604,19 +823,19 @@ pub fn build_spk2_block(
 pub fn build_spk1_block(
     w_host: &[f32],
     base: &FlatSafetensors,
-    offs: &ModelOffsets,
+    params: &[(crate::params::P, bool)],
     cfg: &SparseConfig,
 ) -> Result<(Vec<u8>, SparseStats)> {
     let total = base.numel();
     if w_host.len() != total {
         bail!("model size {} != base {}", w_host.len(), total);
     }
-    let mut pairs: Vec<(Vec<u32>, Vec<u16>)> = Vec::with_capacity(offs.all.len());
+    let mut pairs: Vec<(Vec<u32>, Vec<u16>)> = Vec::with_capacity(params.len());
     let mut stats = SparseStats {
         coords: total,
         ..Default::default()
     };
-    for &(p, _) in &offs.all {
+    for &(p, _) in params {
         let delta = if p.len <= (1 << 22) {
             let mut d = vec![0f32; p.len];
             base.read_f32(p.off, &mut d)?;
@@ -984,6 +1203,34 @@ mod tests {
         let (idx, _, _) = select_rows_by_mass(&[1.0, 1.0, 1.0, 1.0], 1.0, 0.5);
         assert_eq!(idx, vec![0, 1]);
         assert!(select_rows_by_mass(&[0.0; 16], 0.1, 0.995).0.is_empty());
+    }
+
+    #[test]
+    fn spk3_block_size_matches_reference() {
+        assert_eq!(SPK3_PREFIX, 606_764);
+        assert_eq!(spk3_block_bytes(), 606_764 + 24 + 161_352 * (256 * 2 + 64 + 8));
+    }
+
+    #[test]
+    fn spk3_segments_cover_model_in_order() {
+        let offs = crate::v17::V17Offsets::new(crate::v17::V17Config::default());
+        let ranges = offs.spk3_ranges();
+        let segs = spk3_segments(&ranges);
+        let mut compact = 0usize;
+        let mut controls = 0usize;
+        for (fs, fe, src, is_control) in segs {
+            let len = fe - fs;
+            assert!(src + len <= SPK3_COMPACT);
+            if is_control {
+                controls += len;
+                assert_eq!(len, ranges.iter().find(|(s, _)| *s as usize == fs).unwrap().1 as usize);
+            } else {
+                assert_eq!(src, compact);
+                compact += len;
+            }
+        }
+        assert_eq!(controls, SPK3_CONTROLS);
+        assert_eq!(compact, SPK3_COMPACT);
     }
 
     #[test]

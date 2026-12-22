@@ -2,10 +2,13 @@ mod backend;
 mod client;
 mod data;
 mod delta;
+mod dn;
 mod engine;
 mod http;
 mod params;
 mod rng;
+mod v17;
+mod v17_engine;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
@@ -123,6 +126,13 @@ struct Args {
     /// Print per-parameter dense gradient norms after the first warm-up micro-step
     #[arg(long)]
     grad_report: bool,
+    /// Benchmark the Crowd-v1.7 model (CrowdV17) instead of v1.6
+    #[arg(long)]
+    v17: bool,
+    /// v1.7: compare one micro-step (ls = 1) against a PyTorch reference JSON
+    /// (loss, per-parameter gradient norms, sampled gradient values)
+    #[arg(long)]
+    ref_json: Option<PathBuf>,
 }
 
 fn expand_tilde(p: PathBuf) -> PathBuf {
@@ -160,6 +170,9 @@ fn main() -> Result<()> {
     let args = Args::parse();
     if !args.bench {
         return run_volunteer_client(args);
+    }
+    if args.v17 || args.ref_json.is_some() {
+        return run_bench_v17(args);
     }
     run_bench(args)
 }
@@ -463,5 +476,336 @@ fn run_bench(args: Args) -> Result<()> {
             .map_err(|e| anyhow!("write {}: {e}", out.display()))?;
     }
     let _ = std::io::stdout().flush();
+    Ok(())
+}
+
+fn pick_blob(dir: &Path, prefix: &str, numel: usize) -> Result<PathBuf> {
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with(prefix) && name.ends_with(".safetensors") {
+            let mt = entry.metadata()?.modified().unwrap_or(std::time::UNIX_EPOCH);
+            found.push((mt, entry.path()));
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, p) in found {
+        if params::FlatSafetensors::open(&p, numel).is_ok() {
+            return Ok(p);
+        }
+    }
+    bail!("no {prefix}*.safetensors with {numel} parameters in {}", dir.display())
+}
+
+fn run_bench_v17(args: Args) -> Result<()> {
+    if let Some(dir) = std::env::var_os("CROWDGPT_DN_TEST") {
+        return run_dn_test(Path::new(&dir), args.batch, args.seq);
+    }
+    use v17::{V17_MODEL_NUMEL, V17Config};
+    use v17_engine::V17Engine;
+    let cfg = V17Config::default();
+    let default_blobs = expand_tilde(PathBuf::from("~/.local/share/crowdgpt/checkpoints/hf_weights/blobs"));
+    let blobs_dir = args.blobs_dir.as_deref().unwrap_or(&default_blobs);
+    let model_path = match &args.model {
+        Some(p) => expand_tilde(p.clone()),
+        None => pick_blob(blobs_dir, "model__", V17_MODEL_NUMEL)?,
+    };
+    let engram_path = if args.no_engram {
+        None
+    } else {
+        Some(match &args.engram {
+            Some(p) => expand_tilde(p.clone()),
+            None => pick_blob(blobs_dir, "engram__", cfg.engram_numel())?,
+        })
+    };
+    let precision = match args.dtype.as_deref().unwrap_or("fp32").trim().to_ascii_lowercase().as_str() {
+        "bf16" | "bfloat16" => backend::Precision::Bf16,
+        "fp32" | "float32" | "" => backend::Precision::Fp32,
+        other => bail!("unknown --dtype {other} (expected fp32|bf16)"),
+    };
+    let gpu = backend::Device::new()?;
+    eprintln!("GPU: {} | precision {} | model {}", gpu.info(), precision.label(), model_path.display());
+    let mb = params::FlatSafetensors::open(&model_path, V17_MODEL_NUMEL)?;
+    let eb = match &engram_path {
+        Some(p) => Some(params::FlatSafetensors::open(p, cfg.engram_numel())?),
+        None => None,
+    };
+    let t0 = Instant::now();
+    // Debug: CROWDGPT_V17_SERIAL=1 builds a one-row engine and runs the batch row by row.
+    let serial = std::env::var_os("CROWDGPT_V17_SERIAL").is_some() && args.batch > 1;
+    let phys_batch = if serial { 1 } else { args.batch };
+    let mut eng = V17Engine::new(gpu, cfg.clone(), &mb, eb.as_ref(), phys_batch, args.seq, args.seed, precision)
+        .context("v1.7 engine init")?;
+    drop(mb);
+    drop(eb);
+    eprintln!("loaded in {:.1}s", t0.elapsed().as_secs_f64());
+    let nt = args.batch * args.seq;
+    let fixed = match (&args.x_file, &args.y_file) {
+        (Some(xp), Some(yp)) => Some((
+            read_tokens(&expand_tilde(xp.clone()), nt)?,
+            read_tokens(&expand_tilde(yp.clone()), nt)?,
+        )),
+        (None, None) => None,
+        _ => bail!("--x-file and --y-file must be given together"),
+    };
+
+    if let Some(rp) = &args.ref_json {
+        let rj: serde_json::Value = serde_json::from_slice(&std::fs::read(expand_tilde(rp.clone()))?)?;
+        let (x, y) = fixed.clone().ok_or_else(|| anyhow!("--ref-json needs --x-file and --y-file"))?;
+        eng.zero_grads()?;
+        let ts = Instant::now();
+        let loss = if serial {
+            let n = args.seq;
+            let (mut l, mut ce) = (0.0f32, 0.0f32);
+            for r in 0..args.batch {
+                l += eng.micro_step(&x[r * n..(r + 1) * n], &y[r * n..(r + 1) * n], 1.0 / args.batch as f32)?;
+                ce += eng.last_ce;
+            }
+            eng.last_ce = ce / args.batch as f32;
+            l / args.batch as f32
+        } else {
+            eng.micro_step(&x, &y, 1.0)?
+        };
+        eng.gpu.sync()?;
+        let step_s = ts.elapsed().as_secs_f64();
+        let ref_loss = rj["loss"].as_f64().unwrap_or(f64::NAN);
+        println!("next-token ce rust {:.8} ref {:.8}", eng.last_ce, rj["ce"].as_f64().unwrap_or(f64::NAN));
+        if let Some(dd) = std::env::var_os("CROWDGPT_V17_DUMP") {
+            eng.dump_block0(Path::new(&dd))?;
+        }
+        if let Some(bi) = rj["block_in"].as_array() {
+            let (an, xe) = eng.activation_norms()?;
+            println!("block inputs (eff idx: rust / ref / rel err):");
+            for (k, r) in bi.iter().enumerate() {
+                let r = r.as_f64().unwrap_or(f64::NAN);
+                let a = an.get(k).copied().unwrap_or(f64::NAN);
+                println!("  {k:2}: {a:.6e} / {r:.6e} / {:.2e}", (a - r).abs() / r.abs().max(1e-30));
+            }
+            if let Some(gi) = rj["grad_in"].as_array() {
+                println!("d(block input) (eff idx: rust / ref / rel err):");
+                for (k, r) in gi.iter().enumerate() {
+                    let r = r.as_f64().unwrap_or(f64::NAN);
+                    let a = eng.grad_in_norms.get(k).copied().unwrap_or(f64::NAN);
+                    println!("  g{k:2}: {a:.6e} / {r:.6e} / {:.2e}", (a - r).abs() / r.abs().max(1e-30));
+                }
+            }
+            let r = rj["xe_norm"].as_f64().unwrap_or(f64::NAN);
+            println!("  xe: {xe:.6e} / {r:.6e} / {:.2e}", (xe - r).abs() / r.abs().max(1e-30));
+        }
+        println!("loss rust {loss:.8} ref {ref_loss:.8} diff {:.3e} ({step_s:.2}s)", loss as f64 - ref_loss);
+        let names: Vec<String> = rj["names"].as_array().map(|a| a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
+        let ref_norms: Vec<f64> = rj["norms"].as_array().map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect()).unwrap_or_default();
+        let norms = eng.grad_norms()?;
+        if norms.len() != ref_norms.len() {
+            bail!("parameter count {} != reference {}", norms.len(), ref_norms.len());
+        }
+        let mut rows: Vec<(f64, usize)> = norms
+            .iter()
+            .zip(&ref_norms)
+            .enumerate()
+            .map(|(i, (a, r))| (((a - r).abs() / r.abs().max(1e-12)), i))
+            .collect();
+        let tot_rust = norms.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let tot_ref = ref_norms.iter().map(|v| v * v).sum::<f64>().sqrt();
+        println!("total grad norm rust {tot_rust:.8} ref {tot_ref:.8}");
+        if let Some(en) = rj["engram_norm"].as_f64() {
+            println!("engram grad norm rust {:.8} ref {en:.8}", eng.engram_grad_norm());
+        }
+        rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let show = if args.debug { rows.len() } else { 25 };
+        println!("worst relative norm errors:");
+        for &(rel, i) in rows.iter().take(show) {
+            println!("  {rel:10.3e}  {:<48} rust {:.6e} ref {:.6e}", names.get(i).map(|s| s.as_str()).unwrap_or("?"), norms[i], ref_norms[i]);
+        }
+        if std::env::var_os("CROWDGPT_V17_LAYOUT").is_some() {
+            println!("by layout order:");
+            for (i, n) in names.iter().enumerate() {
+                let rel = (norms[i] - ref_norms[i]).abs() / ref_norms[i].abs().max(1e-12);
+                println!("  {i:3} {rel:9.2e} {n:<48} {:.4e} {:.4e}", norms[i], ref_norms[i]);
+            }
+        }
+        let bad = rows.iter().filter(|r| r.0 > 1e-3).count();
+        println!("{bad} of {} parameters differ by more than 1e-3 (relative)", rows.len());
+        // Sampled element values.
+        if let Some(samples) = rj["samples"].as_object() {
+            let mut worst = (0.0f64, String::new());
+            for (i, (p, _)) in eng.offs.all.iter().enumerate() {
+                let Some(name) = names.get(i) else { continue };
+                let Some(list) = samples.get(name).and_then(|v| v.as_array()) else { continue };
+                let idx: Vec<usize> = list.iter().map(|e| p.off + e[0].as_u64().unwrap_or(0) as usize).collect();
+                let vals = eng.grad_at(&idx)?;
+                for (e, v) in list.iter().zip(vals) {
+                    let r = e[1].as_f64().unwrap_or(0.0);
+                    let err = (v as f64 - r).abs() / (ref_norms[i] / (p.len as f64).sqrt()).max(1e-20);
+                    if err > worst.0 {
+                        worst = (err, format!("{name}[{}] rust {v:.6e} ref {r:.6e}", e[0]));
+                    }
+                }
+            }
+            println!("worst sampled element (error / rms grad): {:.3e} {}", worst.0, worst.1);
+        }
+        // One optimizer step, compared as per-parameter ||dw|| when the reference has one.
+        if let (Some(lr), Some(dn)) = (rj["step_lr"].as_f64(), rj["dnorms"].as_array()) {
+            let w0 = eng.w_host.clone();
+            let rows: Vec<u32> = eng.engram_grads.keys().copied().collect();
+            let ed = eng.cfg.engram_dim;
+            let e0: Vec<f32> = rows
+                .iter()
+                .flat_map(|&r| eng.engram_table[r as usize * ed..(r as usize + 1) * ed].to_vec())
+                .collect();
+            eng.configure_lr(lr as f32, lr as f32, 0, 1.0);
+            let (secs, norm, finite) = eng.window_end_scaled(1, 1)?;
+            println!(
+                "optimizer step {secs:.2}s clip norm rust {norm:.6} ref {:.6} finite {finite}",
+                rj["clip_norm"].as_f64().unwrap_or(f64::NAN)
+            );
+            let mut worst: Vec<(f64, String)> = Vec::new();
+            for (i, (p, _)) in eng.offs.all.iter().enumerate() {
+                let d: f64 = (p.off..p.off + p.len)
+                    .map(|j| ((eng.w_host[j] - w0[j]) as f64).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                let r = dn.get(i).and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
+                let name = names.get(i).cloned().unwrap_or_default();
+                worst.push(((d - r).abs() / r.abs().max(1e-20), format!("{name} rust {d:.6e} ref {r:.6e}")));
+            }
+            worst.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            let bad = worst.iter().filter(|w| w.0 > 1e-3).count();
+            println!("|dw|: {bad} of {} parameters differ by more than 1e-3; worst:", worst.len());
+            for w in worst.iter().take(5) {
+                println!("    {:.3e}  {}", w.0, w.1);
+            }
+            let ed_norm: f64 = rows
+                .iter()
+                .enumerate()
+                .flat_map(|(k, &r)| {
+                    let (a, b) = (&eng.engram_table[r as usize * ed..(r as usize + 1) * ed], &e0[k * ed..(k + 1) * ed]);
+                    a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).collect::<Vec<_>>()
+                })
+                .sum::<f64>()
+                .sqrt();
+            println!(
+                "engram |dw| rust {ed_norm:.6e} ref {:.6e} ({} rows)",
+                rj["engram_dnorm"].as_f64().unwrap_or(f64::NAN),
+                rows.len()
+            );
+            // Debug: write the SPK3 block of this step's delta and the raw fp32 delta.
+            if let Some(dir) = std::env::var_os("CROWDGPT_V17_SPK3_OUT") {
+                let dir = Path::new(&dir);
+                let ranges = eng.offs.spk3_ranges();
+                let (block, st) = delta::build_spk3_block(&eng.w_host, &params::FlatSafetensors::open(&model_path, V17_MODEL_NUMEL)?, &ranges, 0.0625)?;
+                std::fs::write(dir.join("spk3.bin"), &block)?;
+                let mut base = vec![0f32; eng.w_host.len()];
+                params::FlatSafetensors::open(&model_path, V17_MODEL_NUMEL)?.read_f32(0, &mut base)?;
+                let d: Vec<u8> = eng.w_host.iter().zip(&base).flat_map(|(w, b)| (w - b).to_le_bytes()).collect();
+                std::fs::write(dir.join("delta.f32"), d)?;
+                println!("spk3 block {} bytes, {} entries, mass sent {:.4}", block.len(), st.emitted, st.mass_sent / st.mass);
+            }
+        }
+        return Ok(());
+    }
+
+    let accum = args.accum.unwrap_or_else(|| ((131072.0f64 / nt as f64).round() as usize).max(1));
+    let ls = 1.0f32 / accum as f32;
+    let mut x = vec![0i32; nt];
+    let mut y = vec![0i32; nt];
+    let fill = |eng: &mut V17Engine, x: &mut Vec<i32>, y: &mut Vec<i32>| match &fixed {
+        Some((xf, yf)) => {
+            x.copy_from_slice(xf);
+            y.copy_from_slice(yf);
+        }
+        None => {
+            eng.fill_random(x);
+            eng.fill_random(y);
+        }
+    };
+    eng.zero_grads()?;
+    for w in 0..args.warmup {
+        fill(&mut eng, &mut x, &mut y);
+        let l = eng.micro_step(&x, &y, ls)?;
+        eprintln!("warmup micro {w}: loss {l:.6}");
+    }
+    if args.warmup > 0 {
+        let (s, n, f) = eng.window_end_scaled(0, 0)?;
+        eprintln!("warmup window_end {s:.3}s norm {n:.6} finite {f}");
+    }
+    eng.gpu.sync()?;
+    let t0 = Instant::now();
+    let mut losses = Vec::new();
+    for _ in 0..args.steps {
+        fill(&mut eng, &mut x, &mut y);
+        losses.push(eng.micro_step(&x, &y, ls)?);
+    }
+    eng.gpu.sync()?;
+    let micro = t0.elapsed().as_secs_f64() / args.steps.max(1) as f64;
+    let (end, norm, finite) = eng.window_end_scaled(0, 0)?;
+    let per_step = micro + end / accum as f64;
+    let tps = (args.batch * args.seq) as f64 / per_step;
+    let result = json!({
+        "schema": "ng-throughput-1",
+        "engine": "crowdgpt-rs",
+        "model": "v1.7",
+        "precision": precision.label(),
+        "batch": args.batch,
+        "seq": args.seq,
+        "accum": accum,
+        "microStepSeconds": micro,
+        "optimizerSeconds": end,
+        "tokensPerSecond": tps,
+        "firstLoss": losses.first().copied().unwrap_or(0.0),
+        "lastLoss": losses.last().copied().unwrap_or(0.0),
+        "gradNorm": norm,
+        "finite": finite,
+    });
+    let txt = serde_json::to_string_pretty(&result)?;
+    println!("{txt}");
+    if let Some(p) = &args.out {
+        std::fs::File::create(expand_tilde(p.clone()))?.write_all(txt.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Debug: run the DeltaNet core (`dn_forward` + `dn_backward`) on inputs from
+/// `dir/in.bin` (q,k,v,g [B*T*NH*HD] each, alpha,beta [B*T*NH], o_norm [HD],
+/// d_out [B*T*NH*HD]) and write `dir/rust.bin` (out, dq, dk, dv, dg, dalpha,
+/// dbeta, d_onorm). Selected with CROWDGPT_DN_TEST=dir together with --v17.
+pub fn run_dn_test(dir: &Path, b: usize, t: usize) -> Result<()> {
+    use backend::{Buf, Device};
+    let cfg = v17::V17Config::default();
+    let dev = Device::new()?;
+    let (nh, hd) = (cfg.n_heads, cfg.head_dim);
+    let n = b * t * nh * hd;
+    let nhh = b * t * nh;
+    let raw = std::fs::read(dir.join("in.bin"))?;
+    let f: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    let need = 5 * n + 2 * nhh + hd;
+    if f.len() != need {
+        bail!("in.bin has {} floats, expected {need}", f.len());
+    }
+    let mut o = 0usize;
+    let mut take = |len: usize| -> Result<Buf> {
+        let b = dev.clone_htod(&f[o..o + len])?;
+        o += len;
+        Ok(b)
+    };
+    let (q, k, v, g) = (take(n)?, take(n)?, take(n)?, take(n)?);
+    let (al, be) = (take(nhh)?, take(nhh)?);
+    let onw = take(hd)?;
+    let dout = take(n)?;
+    let mut s = dn::DnScratch::new(&dev, &cfg, b, t)?;
+    let out = dev.alloc(n)?;
+    let tmp = dev.alloc(n)?;
+    dn::dn_forward(&dev, &mut s, &cfg, &q, &k, &v, &g, &al, &be, &onw, &out, &tmp, false)?;
+    let (dq, dk, dv, dg) = (dev.alloc(n)?, dev.alloc(n)?, dev.alloc(n)?, dev.alloc(n)?);
+    let (dal, dbe, don) = (dev.alloc(nhh)?, dev.alloc(nhh)?, dev.alloc(hd)?);
+    dn::dn_backward(&dev, &mut s, &cfg, &dout, &onw, &dq, &dk, &dv, &dg, &dal, &dbe, &don, false)?;
+    let mut res: Vec<f32> = Vec::new();
+    for bf in [&out, &dq, &dk, &dv, &dg, &dal, &dbe, &don] {
+        res.extend(dev.clone_dtoh(bf)?);
+    }
+    let bytes: Vec<u8> = res.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(dir.join("rust.bin"), bytes)?;
+    println!("wrote {} floats", res.len());
     Ok(())
 }
