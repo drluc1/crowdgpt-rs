@@ -1133,7 +1133,22 @@ fn linear_fwd(
     x_bf16: bool,
     round_y: bool,
 ) -> Result<()> {
-    if bf16 {
+    if bf16 && dev.native_bf16_gemm() {
+        // Tensor-core bf16 GEMM: the operands are rounded while being packed.
+        let _ = (tmp_g, tmp_w, x_bf16);
+        dev.gemm_bf16_ld(false, true, m, n, k, 1.0, x, k, w, k, 0.0, y, ldy)?;
+        if round_y {
+            if ldy == n {
+                k_round(dev, y, m * n)?;
+            } else {
+                for r in 0..m {
+                    let seg = y.slice(r * ldy..r * ldy + n);
+                    k_round(dev, &seg, n)?;
+                }
+            }
+        }
+        Ok(())
+    } else if bf16 {
         // x_bf16: x already holds bf16-rounded values (LayerNorm output,
         // SwiGLU output, or attention output), so casting it is a no-op.
         let xr_tmp = tmp_g.slice(0..m * k);
@@ -1186,7 +1201,19 @@ fn linear_bwd(
     grad_y_bf16: bool,
     x_bf16: bool,
 ) -> Result<()> {
-    if bf16 {
+    if bf16 && dev.native_bf16_gemm() {
+        let _ = (tmp_g, grad_y_bf16, x_bf16);
+        let dw = tmp_w.slice(n * k..2 * n * k);
+        dev.gemm_bf16_ld(true, false, n, k, m, 1.0, grad_y, n, x, k, 0.0, &dw, k)?;
+        k_add_round_bf16(dev, grad_w, &dw, n * k)?;
+        let dxc = tmp_x.slice(0..m * k);
+        dev.gemm_bf16_ld(false, false, m, k, n, 1.0, grad_y, n, w, k, 0.0, &dxc, k)?;
+        if dx_accumulate {
+            k_add_round_bf16(dev, dx_buf, &dxc, m * k)?;
+        } else {
+            k_copy_round(dev, dx_buf, &dxc, m * k)?;
+        }
+    } else if bf16 {
         // grad_y_bf16 / x_bf16: the operand already holds bf16-rounded values
         // (SwiGLU backward output, SwiGLU forward output or attention output),
         // so the autocast cast is the identity and can be skipped.
@@ -1810,7 +1837,10 @@ fn head_forward(
     k_zero(dev, loss_val, 1)?;
     let wte = offs.wte.slice(w);
     let gwte = g.slice(0..VOCAB * DIM);
-    let use_wte_cache = if bf16 && wte_bf16.is_some() {
+    // Native bf16 GEMM: operands are rounded while being packed, so wte is
+    // passed as is and the rounded copies are skipped.
+    let native = bf16 && dev.native_bf16_gemm();
+    let use_wte_cache = if bf16 && !native && wte_bf16.is_some() {
         if !*wte_bf16_valid {
             let cache = wte_bf16.as_ref().unwrap();
             k_copy_round(dev, cache, &wte, VOCAB * DIM)?;
@@ -1862,7 +1892,7 @@ fn head_forward(
                     .as_ref()
                     .unwrap()
                     .slice(v0 * DIM..(v0 + vlen) * DIM)
-            } else if bf16 {
+            } else if bf16 && !native {
                 let wr = tmp_w.slice(0..vlen * DIM);
                 k_copy_round(
                     dev,
@@ -1875,8 +1905,8 @@ fn head_forward(
                 wte.slice(v0 * DIM..(v0 + vlen) * DIM)
             };
             let c_slice = logits.slice(v0..(rows - 1) * VOCAB + v0 + vlen);
-            dev.gemm_ld(
-                false, true, rows, vlen, DIM, 1.0, &xv, DIM, &wr, DIM, 0.0, &c_slice, VOCAB,
+            dev.gemm_ld_as(
+                native, false, true, rows, vlen, DIM, 1.0, &xv, DIM, &wr, DIM, 0.0, &c_slice, VOCAB,
             )?;
             v0 += vlen;
         }
@@ -1905,7 +1935,7 @@ fn head_forward(
                     .as_ref()
                     .unwrap()
                     .slice(v0 * DIM..(v0 + vlen) * DIM)
-            } else if bf16 {
+            } else if bf16 && !native {
                 let wr = tmp_w.slice(0..vlen * DIM);
                 k_copy_round(
                     dev,
@@ -1918,8 +1948,8 @@ fn head_forward(
                 wte.slice(v0 * DIM..(v0 + vlen) * DIM)
             };
             let g_slice = logits.slice(v0..(rows - 1) * VOCAB + v0 + vlen);
-            dev.gemm_ld(
-                false, false, rows, DIM, vlen, 1.0, &g_slice, VOCAB, &wr, DIM, 1.0, &dxv, DIM,
+            dev.gemm_ld_as(
+                native, false, false, rows, DIM, vlen, 1.0, &g_slice, VOCAB, &wr, DIM, 1.0, &dxv, DIM,
             )?;
             v0 += vlen;
         }
@@ -1932,8 +1962,8 @@ fn head_forward(
             let vlen = HEAD_VOCAB_CHUNK.min(VOCAB - v0);
             let g_slice = logits.slice(v0..(rows - 1) * VOCAB + v0 + vlen);
             let dw = tmp_w.slice(0..vlen * DIM);
-            dev.gemm_ld(
-                true, false, vlen, DIM, rows, 1.0, &g_slice, VOCAB, &xv, DIM, 0.0, &dw, DIM,
+            dev.gemm_ld_as(
+                native, true, false, vlen, DIM, rows, 1.0, &g_slice, VOCAB, &xv, DIM, 0.0, &dw, DIM,
             )?;
             if bf16 {
                 k_add_round_bf16(

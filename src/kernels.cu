@@ -231,6 +231,34 @@ extern "C" __global__ void k_copy_round_bf16(float* dst, const float* src, long 
         for (long long j = i; j < n; j += stride) dst[j] = bf16_rne(src[j]);
     }
 }
+// Packed bf16 operands for the tensor-core GEMM: dst[i] = bf16_rne(src[i]) as
+// raw bf16 bits. On a value that is already bf16 this is exact truncation.
+extern "C" __global__ void k_f32_to_bf16_bits(unsigned short* dst, const float* src, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    if (aligned16(src) && ((reinterpret_cast<unsigned long long>(dst) & 7ULL) == 0ULL)) {
+        long long nv = n >> 2;
+        const float4* s4 = reinterpret_cast<const float4*>(src);
+        ushort4* d4 = reinterpret_cast<ushort4*>(dst);
+        for (long long v = i; v < nv; v += stride) {
+            float4 r = bf16_rne4(s4[v]);
+            ushort4 o;
+            o.x = (unsigned short)(__float_as_uint(r.x) >> 16);
+            o.y = (unsigned short)(__float_as_uint(r.y) >> 16);
+            o.z = (unsigned short)(__float_as_uint(r.z) >> 16);
+            o.w = (unsigned short)(__float_as_uint(r.w) >> 16);
+            d4[v] = o;
+        }
+        long long tail = n - (nv << 2);
+        if (i < tail) {
+            long long j = (nv << 2) + i;
+            dst[j] = (unsigned short)(__float_as_uint(bf16_rne(src[j])) >> 16);
+        }
+    } else {
+        for (long long j = i; j < n; j += stride)
+            dst[j] = (unsigned short)(__float_as_uint(bf16_rne(src[j])) >> 16);
+    }
+}
 // dst += bf16_rne(src): the gradient-accumulation contract of bf16 autocast
 // (each micro-batch contributes its bf16-rounded gradient to fp32 masters).
 extern "C" __global__ void k_add_round_bf16(float* dst, const float* src, long long n) {
