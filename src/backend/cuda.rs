@@ -143,6 +143,46 @@ impl BlockCache {
     }
 }
 
+/// Virtual architecture to compile the kernels for on a device of compute
+/// capability `cc` (e.g. 121): the highest one this NVRTC supports that is not
+/// above `cc`. PTX runs on any newer GPU (the driver compiles it), so an NVRTC
+/// older than the GPU (CUDA 12.8 on a GB10, sm_121) still works.
+fn nvrtc_arch(cc: i32) -> Result<i32> {
+    use cudarc::nvrtc::sys;
+    let mut n: std::ffi::c_int = 0;
+    let ok = unsafe { sys::nvrtcGetNumSupportedArchs(&mut n) } == sys::nvrtcResult::NVRTC_SUCCESS;
+    if !ok || n <= 0 {
+        return Ok(cc);
+    }
+    let mut archs = vec![0 as std::ffi::c_int; n as usize];
+    if unsafe { sys::nvrtcGetSupportedArchs(archs.as_mut_ptr()) } != sys::nvrtcResult::NVRTC_SUCCESS
+    {
+        return Ok(cc);
+    }
+    match pick_arch(cc, &archs) {
+        Some(a) => Ok(a),
+        None => {
+            let (mut maj, mut min) = (0, 0);
+            unsafe {
+                sys::nvrtcVersion(&mut maj, &mut min);
+            }
+            Err(anyhow!(
+                "NVRTC {maj}.{min} cannot compile for compute capability {}.{} (lowest \
+                 supported: compute_{}); use a CUDA toolkit that still supports this GPU, \
+                 e.g. the CUDA 12 NVRTC of the CrowdGPT Python venv",
+                cc / 10,
+                cc % 10,
+                archs.iter().min().unwrap_or(&0)
+            ))
+        }
+    }
+}
+
+/// `cc` itself if supported, else the highest supported architecture below it.
+fn pick_arch(cc: i32, supported: &[i32]) -> Option<i32> {
+    supported.iter().copied().filter(|&a| a <= cc).max()
+}
+
 impl CudaBackend {
     pub fn new() -> Result<Self> {
         if !nvidia_driver_present() {
@@ -154,7 +194,8 @@ impl CudaBackend {
             .compute_capability()
             .map_err(|e| anyhow!("compute_capability: {e:?}"))?;
         let src = include_str!("../kernels.cu");
-        let arch: &'static str = Box::leak(format!("compute_{major}{minor}").into_boxed_str());
+        let arch_num = nvrtc_arch(major * 10 + minor)?;
+        let arch: &'static str = Box::leak(format!("compute_{arch_num}").into_boxed_str());
         let opts = CompileOptions {
             arch: Some(arch),
             // Match PyTorch's default math (no fast-math, no flush-to-zero).
@@ -1436,5 +1477,25 @@ impl Backend for CudaBackend {
             gemm_key("sgemm_batched", batch, op_a, op_b, m, n, k) + &plan_tag(plan)
         });
         r.map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod arch_tests {
+    use super::pick_arch;
+
+    #[test]
+    fn picks_device_or_highest_older_arch() {
+        // CUDA 12.8 NVRTC on a GB10 (sm_121): compute_120.
+        let cu128 = [
+            50, 52, 53, 60, 61, 62, 70, 72, 75, 80, 86, 87, 89, 90, 100, 101, 120,
+        ];
+        assert_eq!(pick_arch(121, &cu128), Some(120));
+        assert_eq!(pick_arch(61, &cu128), Some(61));
+        assert_eq!(pick_arch(103, &cu128), Some(101));
+        // CUDA 13 NVRTC dropped Pascal: no architecture for sm_61.
+        let cu13 = [75, 80, 86, 87, 88, 89, 90, 100, 103, 110, 120, 121];
+        assert_eq!(pick_arch(61, &cu13), None);
+        assert_eq!(pick_arch(121, &cu13), Some(121));
     }
 }
