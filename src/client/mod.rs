@@ -503,21 +503,37 @@ impl Client {
         format!("{}|{}", self.backend_kind.header_name(), self.gpu_name)
     }
 
-    pub(crate) fn reported_tokens_per_sec(&self) -> Option<f64> {
+    /// Measured training throughput for this device by precision
+    /// (`"bf16"`, `"fp32"`), from `throughput.json`.
+    pub(crate) fn tokens_per_sec_by_precision(&self) -> BTreeMap<String, f64> {
         let data = load_throughput(&self.state_dir);
-        let dev = data
-            .get("devices")?
-            .get(self.throughput_key())?
-            .as_object()?;
-        let mut rates: Vec<f64> = Vec::new();
-        for (_mode, v) in dev {
+        let mut out = BTreeMap::new();
+        let Some(dev) = data
+            .get("devices")
+            .and_then(|d| d.get(self.throughput_key()))
+            .and_then(|d| d.as_object())
+        else {
+            return out;
+        };
+        for (mode, v) in dev {
             if let Some(r) = v.get("tok_s").and_then(|x| x.as_f64()) {
                 if r.is_finite() && r > 0.0 {
-                    rates.push(r);
+                    out.insert(mode.clone(), r);
                 }
             }
         }
-        rates.into_iter().reduce(f64::min)
+        out
+    }
+
+    /// The legacy `X-Client-Tokens-Per-Sec` value, as the Python client
+    /// computes it: the fp32 rate when this client trains in fp32 (a stale bf16
+    /// rate must not pin it, #338), otherwise the slower of the measured rates.
+    pub(crate) fn reported_tokens_per_sec(&self) -> Option<f64> {
+        let rates = self.tokens_per_sec_by_precision();
+        if self.precision == Precision::Fp32 {
+            return rates.get("fp32").copied();
+        }
+        rates.values().copied().reduce(f64::min)
     }
 
     pub(crate) fn hardware_headers(&self) -> Vec<(String, String)> {
@@ -577,6 +593,14 @@ impl Client {
         ];
         if let Some(tps) = self.reported_tokens_per_sec() {
             h.push(("X-Client-Tokens-Per-Sec".into(), format!("{tps:.0}")));
+        }
+        // Per-precision rates, so coordinators can size bf16 and fp32 pools apart.
+        let by_prec = self.tokens_per_sec_by_precision();
+        if let Some(r) = by_prec.get("bf16") {
+            h.push(("X-Client-Tokens-Per-Sec-Bf16".into(), format!("{r:.0}")));
+        }
+        if let Some(r) = by_prec.get("fp32") {
+            h.push(("X-Client-Tokens-Per-Sec-Fp32".into(), format!("{r:.0}")));
         }
         h
     }

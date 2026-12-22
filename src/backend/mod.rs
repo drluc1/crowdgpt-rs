@@ -345,6 +345,13 @@ pub trait Backend: Send + Sync {
     fn mem_info(&self) -> (u64, u64);
     /// Return cached free blocks to the driver (backends with a block cache).
     fn trim_cache(&self) {}
+    /// High-water mark of device memory held by this process's allocator
+    /// (live plus cached blocks), when the backend tracks it.
+    fn peak_reserved_bytes(&self) -> Option<u64> {
+        None
+    }
+    /// Restart the high-water mark from the current reservation.
+    fn reset_peak_reserved(&self) {}
 
     fn launch(
         &self,
@@ -578,11 +585,11 @@ impl Device {
     pub fn alloc(&self, len: usize) -> Result<Buf> {
         ALLOC_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         ALLOC_BYTES.fetch_add(len as u64 * 4, std::sync::atomic::Ordering::Relaxed);
-        if std::env::var_os("CROWDGPT_TRACE_ALLOC_ALL").is_some() {
+        if crate::env_flag("CROWDGPT_TRACE_ALLOC_ALL") {
             let loc = std::panic::Location::caller();
             eprintln!("[alloc-all] {} {}:{}", len, loc.file(), loc.line());
         }
-        if std::env::var_os("CROWDGPT_TRACE_ALLOC").is_some() && len >= (1 << 20) {
+        if crate::env_flag("CROWDGPT_TRACE_ALLOC") && len >= (1 << 20) {
             let loc = std::panic::Location::caller();
             eprintln!("[alloc] {:>9.1} MiB {}:{}", len as f64 * 4.0 / 1048576.0, loc.file(), loc.line());
         }
@@ -650,6 +657,16 @@ impl Device {
     /// is dropped, so the next model build sees all free memory.
     pub fn trim_cache(&self) {
         self.inner.trim_cache()
+    }
+
+    /// See [`Backend::peak_reserved_bytes`].
+    pub fn peak_reserved_bytes(&self) -> Option<u64> {
+        self.inner.peak_reserved_bytes()
+    }
+
+    /// See [`Backend::reset_peak_reserved`].
+    pub fn reset_peak_reserved(&self) {
+        self.inner.reset_peak_reserved()
     }
 
     /// (free GiB, total GiB)

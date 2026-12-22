@@ -1423,7 +1423,7 @@ impl V17Engine {
             engram_gate_tanh: 0.0,
             grad_in_norms: Vec::new(),
             last_ce: f32::NAN,
-            prof: V17Prof::new(std::env::var_os("CROWDGPT_V17_PROF").is_some()),
+            prof: V17Prof::new(crate::env_flag("CROWDGPT_V17_PROF")),
         })
     }
 
@@ -2558,7 +2558,7 @@ impl V17Prof {
 }
 
 fn debug_on() -> bool {
-    std::env::var_os("CROWDGPT_V17_DEBUG").is_some()
+    crate::env_flag("CROWDGPT_V17_DEBUG")
 }
 
 fn buf_norm(dev: &Device, b: &Buf) -> Result<f64> {
@@ -2639,7 +2639,7 @@ impl V17Engine {
                 &dev, &cfg, &wte, &g_wte, &mut self.sc, &hid, &y_next, rows,
                 ls * cfg.mtp_weight, 0.0, &dhid, false, bf16,
             )?;
-            if std::env::var_os("CROWDGPT_V17_DEBUG").is_some() {
+            if crate::env_flag("CROWDGPT_V17_DEBUG") {
                 let hn: f64 = dev.clone_dtoh(&hid)?.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
                 eprintln!("[v17] main {:.8} mtp {:.8} mtp_hidden_norm {hn:.6e}", total / ls, mtp_l / (ls * cfg.mtp_weight));
             }

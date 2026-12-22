@@ -41,6 +41,10 @@ struct BlockCache {
     /// Free blocks by size.
     free: HashMap<usize, Vec<u64>>,
     cached_bytes: usize,
+    /// Sum of live block sizes, and the high-water mark of live + cached
+    /// (what PyTorch reports as reserved memory).
+    live_bytes: usize,
+    peak_reserved: usize,
     disabled: bool,
 }
 
@@ -101,7 +105,7 @@ impl CudaBackend {
             name,
             cc: (major, minor),
             pool: Arc::new(Mutex::new(BlockCache {
-                disabled: std::env::var_os("CROWDGPT_NO_ALLOC_CACHE").is_some(),
+                disabled: crate::env_flag("CROWDGPT_NO_ALLOC_CACHE"),
                 ..Default::default()
             })),
         })
@@ -153,7 +157,15 @@ impl Backend for CudaBackend {
     }
 
     fn version(&self) -> String {
-        "12.4".into()
+        // The cuBLAS library actually loaded (user-space CUDA, like
+        // torch.version.cuda), e.g. 120903 -> "12.9".
+        let mut v: i32 = 0;
+        let st = unsafe { blas_sys::cublasGetVersion_v2(*self.blas.handle(), &mut v) };
+        if st == blas_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS && v > 0 {
+            format!("{}.{}", v / 10000, (v % 10000) / 100)
+        } else {
+            "unknown".into()
+        }
     }
 
     fn alloc(&self, dev: &super::Device, bytes: usize) -> Result<Buf> {
@@ -183,6 +195,8 @@ impl Backend for CudaBackend {
             }
         };
         pool.live.insert(dptr, bytes);
+        pool.live_bytes += bytes;
+        pool.peak_reserved = pool.peak_reserved.max(pool.live_bytes + pool.cached_bytes);
         drop(pool);
         Ok(Buf::from_parts(dev.clone(), dptr, bytes, 0, want / 4, Box::new(())))
     }
@@ -194,6 +208,9 @@ impl Backend for CudaBackend {
     fn free_raw(&self, ptr: u64) -> Result<()> {
         let mut pool = self.pool.lock().unwrap();
         let bytes = pool.live.remove(&ptr);
+        if let Some(b) = bytes {
+            pool.live_bytes -= b;
+        }
         if let (Some(bytes), false) = (bytes, pool.disabled) {
             pool.free.entry(bytes).or_default().push(ptr);
             pool.cached_bytes += bytes;
@@ -207,6 +224,16 @@ impl Backend for CudaBackend {
             }
         }
         Ok(())
+    }
+
+    fn peak_reserved_bytes(&self) -> Option<u64> {
+        self.pool.lock().ok().map(|p| p.peak_reserved as u64)
+    }
+
+    fn reset_peak_reserved(&self) {
+        if let Ok(mut p) = self.pool.lock() {
+            p.peak_reserved = p.live_bytes + p.cached_bytes;
+        }
     }
 
     fn trim_cache(&self) {

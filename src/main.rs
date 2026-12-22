@@ -10,6 +10,17 @@ mod rng;
 mod v17;
 mod v17_engine;
 
+/// A boolean environment switch: set and not one of `0`, `false`, `no`, `off`
+/// or empty (case ignored). `CROWDGPT_DN_STREAMED=0` therefore leaves the
+/// batched path on.
+pub(crate) fn env_flag(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "no" | "off"),
+        Err(std::env::VarError::NotUnicode(_)) => true,
+        Err(std::env::VarError::NotPresent) => false,
+    }
+}
+
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 use engine::Engine;
@@ -399,7 +410,12 @@ fn run_bench(args: Args) -> Result<()> {
     let tokens_per_gpu_day = (tokens_per_second * 86400.0) as u64;
     let first_loss = losses.first().copied().unwrap_or(0.0);
     let last_loss = losses.last().copied().unwrap_or(0.0);
-    let peak_reserved_gb = eng.reserved_bytes() as f64 / 1024.0f64.powi(3);
+    let peak_reserved_gb = eng
+        .gpu
+        .peak_reserved_bytes()
+        .map(|b| b as usize)
+        .unwrap_or_else(|| eng.reserved_bytes()) as f64
+        / 1024.0f64.powi(3);
 
     let round_steps = 500usize;
     let round_seq = 2048usize;
@@ -547,7 +563,7 @@ fn run_bench_v17(args: Args) -> Result<()> {
     };
     let t0 = Instant::now();
     // Debug: CROWDGPT_V17_SERIAL=1 builds a one-row engine and runs the batch row by row.
-    let serial = std::env::var_os("CROWDGPT_V17_SERIAL").is_some() && args.batch > 1;
+    let serial = crate::env_flag("CROWDGPT_V17_SERIAL") && args.batch > 1;
     let phys_batch = if serial { 1 } else { args.batch };
     let mut eng = V17Engine::new(gpu, cfg.clone(), &mb, eb.as_ref(), phys_batch, args.seq, args.seed, precision)
         .context("v1.7 engine init")?;
@@ -632,7 +648,7 @@ fn run_bench_v17(args: Args) -> Result<()> {
         for &(rel, i) in rows.iter().take(show) {
             println!("  {rel:10.3e}  {:<48} rust {:.6e} ref {:.6e}", names.get(i).map(|s| s.as_str()).unwrap_or("?"), norms[i], ref_norms[i]);
         }
-        if std::env::var_os("CROWDGPT_V17_LAYOUT").is_some() {
+        if crate::env_flag("CROWDGPT_V17_LAYOUT") {
             println!("by layout order:");
             for (i, n) in names.iter().enumerate() {
                 let rel = (norms[i] - ref_norms[i]).abs() / ref_norms[i].abs().max(1e-12);
@@ -768,22 +784,96 @@ fn run_bench_v17(args: Args) -> Result<()> {
     }
     let (end, norm, finite) = eng.window_end_scaled(0, 0)?;
     let per_step = micro + end / accum as f64;
-    let tps = (args.batch * args.seq) as f64 / per_step;
+    let seconds = per_step * args.steps as f64;
+    let tokens = (args.steps * args.batch * args.seq) as f64;
+    let tps = if seconds > 0.0 { tokens / seconds } else { 0.0 };
+    let tokens_per_gpu_day = (tps * 86400.0) as u64;
+    // Measured allocator high-water mark (weights included) where the backend
+    // tracks it; otherwise the engine's own estimate.
+    let peak_reserved_gb = eng
+        .gpu
+        .peak_reserved_bytes()
+        .map(|b| b as usize)
+        .unwrap_or_else(|| eng.reserved_bytes()) as f64
+        / 1024.0f64.powi(3);
+    let round_steps = 500usize;
+    let round_seq = 2048usize;
+    let round_hours = round_steps as f64 * round_seq as f64 / tps.max(1e-9) / 3600.0;
+    let total_params = V17_MODEL_NUMEL + if engram_path.is_some() { cfg.engram_numel() } else { 0 };
+    let kind = eng.gpu.kind();
+    let (backend_name, device_name) = match kind {
+        backend::BackendKind::Cuda => ("cuda", "cuda:0"),
+        backend::BackendKind::Rocm => ("rocm", "rocm:0"),
+        backend::BackendKind::Metal => ("mps", "mps:0"),
+    };
+    let ver = |k: backend::BackendKind| {
+        if kind == k { json!(eng.gpu.backend_version()) } else { serde_json::Value::Null }
+    };
+    let layers = cfg.effective_layers();
+    let bf16 = precision == backend::Precision::Bf16;
+    // Same shape as the v1.6 benchmark (ng-throughput-1); v1.7-only values
+    // (gradNorm, finite, DeltaNet path, allocation counts) are extra fields.
     let result = json!({
         "schema": "ng-throughput-1",
         "engine": "crowdgpt-rs",
-        "model": "v1.7",
-        "precision": precision.label(),
-        "batch": args.batch,
-        "seq": args.seq,
-        "accum": accum,
-        "microStepSeconds": micro,
-        "optimizerSeconds": end,
-        "tokensPerSecond": tps,
-        "firstLoss": losses.first().copied().unwrap_or(0.0),
-        "lastLoss": losses.last().copied().unwrap_or(0.0),
-        "gradNorm": norm,
-        "finite": finite,
+        "device": device_name,
+        "backend": backend_name,
+        "torch": serde_json::Value::Null,
+        "hip": ver(backend::BackendKind::Rocm),
+        "cuda": ver(backend::BackendKind::Cuda),
+        "config": {
+            "seq": args.seq,
+            "batch": args.batch,
+            "preset": "real",
+            "layers": layers,
+            "trimmedLayers": 0,
+            "attention": "crowdgpt-rs",
+            "attentionPolicy": "manual",
+            "attentionTried": [],
+            "compile": "off",
+            "compiledBlocks": 0,
+            "gpuLayers": layers,
+            "headOnGpu": true,
+            "lossCheckpointing": true,
+            "checkpointing": true,
+            "weightDtype": precision.label(),
+            "model": "Crowd-v1.7",
+            "engram": engram_path.is_some(),
+            "deltanetPath": if eng.dn.aligned { "batched" } else { "streamed" },
+        },
+        "params": total_params,
+        "throughput": {
+            "steps": args.steps,
+            "batch": args.batch,
+            "seq": args.seq,
+            "accum": accum,
+            "microStepSeconds": round_to(micro, 6),
+            "windowEndSeconds": round_to(end, 6),
+            "seconds": round_to(seconds, 4),
+            "tokens": tokens as u64,
+            "tokensPerSecond": round_to(tps, 2),
+            "tokensPerGpuDay": tokens_per_gpu_day,
+            "peakReservedGb": round_to(peak_reserved_gb, 2),
+            "firstLoss": round_to(losses.first().copied().unwrap_or(0.0) as f64, 6),
+            "lastLoss": round_to(losses.last().copied().unwrap_or(0.0) as f64, 6),
+            "gradNorm": norm,
+            "finite": finite,
+            "allocationsPerMicroStep": n_alloc,
+            "allocatedMibPerMicroStep": round_to(alloc_mb, 1),
+            "autocast": {
+                "enabled": bf16,
+                "dtype": if bf16 { "torch.bfloat16" } else { "torch.float32" },
+            },
+            "lossChunk": cfg.chunked_ce_tokens,
+        },
+        "projection": {
+            "roundSteps": round_steps,
+            "roundSeq": round_seq,
+            "devices": 1,
+            "roundHours": round_to(round_hours, 2),
+            "tokensPerGpuDay": tokens_per_gpu_day,
+            "tokensPerDayAtThisSize": tokens_per_gpu_day,
+        },
     });
     let txt = serde_json::to_string_pretty(&result)?;
     println!("{txt}");

@@ -108,7 +108,29 @@ pub struct DnScratch {
 }
 
 impl DnScratch {
+    /// Build the scratch for the batched path when T is a multiple of the
+    /// chunk size (unless `CROWDGPT_DN_STREAMED` is set). The batched path
+    /// holds every chunk at once (~0.5 GiB more at T=2048, ~1 GiB at T=4096
+    /// with the default config); if that does not fit, fall back to the
+    /// streamed path, which keeps one chunk.
     pub fn new(dev: &Device, cfg: &V17Config, b: usize, t: usize) -> Result<Self> {
+        let cs = cfg.deltanet_chunk.min(t.max(1)).max(16);
+        let want_batched = t % cs == 0 && !crate::env_flag("CROWDGPT_DN_STREAMED");
+        if !want_batched {
+            return Self::build(dev, cfg, b, t, false);
+        }
+        match Self::build(dev, cfg, b, t, true) {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                eprintln!(
+                    "DeltaNet: batched scratch does not fit ({e}); using the streamed path"
+                );
+                Self::build(dev, cfg, b, t, false)
+            }
+        }
+    }
+
+    fn build(dev: &Device, cfg: &V17Config, b: usize, t: usize, aligned: bool) -> Result<Self> {
         let nh = cfg.n_heads;
         let hd = cfg.head_dim;
         let cs = cfg.deltanet_chunk.min(t.max(1)).max(16);
@@ -116,7 +138,6 @@ impl DnScratch {
         let bh = b * nh;
         let nt_h = bh * t * hd;
         let nt_hh = b * t * nh;
-        let aligned = t % cs == 0 && std::env::var_os("CROWDGPT_DN_STREAMED").is_none();
         // Chunk-level buffers hold every chunk at once on the batched path; the
         // streamed-only temporaries stay one chunk long.
         let mb = if aligned { bh * nchunk } else { bh };
