@@ -15,7 +15,11 @@
 //! the exact points where PyTorch autocast inserts a bf16 cast.  This is
 //! numerically identical to autocast matmuls (bf16 inputs, f32 accumulate, bf16
 //! output) on every backend and, on GPUs without bf16 tensor cores (e.g.
-//! Pascal), also the fastest path.
+//! Pascal), also the fastest path. Where the backend has a native bf16 GEMM
+//! ([`Backend::native_bf16_gemm`], CUDA on compute capability >= 8.0) the
+//! linear layers and the LM head pass f32 operands to
+//! [`Backend::gemm_bf16_ld`], which rounds them to packed bf16 and runs the
+//! product on the tensor cores with f32 accumulation.
 
 use anyhow::{Result, anyhow};
 use std::any::Any;
@@ -415,6 +419,36 @@ pub trait Backend: Send + Sync {
         )
     }
 
+    /// True when [`Backend::gemm_bf16_ld`] runs on the GPU's bf16 GEMM path
+    /// (tensor cores). When false, callers keep the f32 SGEMM emulation.
+    fn native_bf16_gemm(&self) -> bool {
+        false
+    }
+
+    /// Row-major C = alpha * op(bf16(A)) * op(bf16(B)) + beta * C: A and B are
+    /// f32 buffers rounded to bf16 (round-to-nearest-even) on the way in, the
+    /// products accumulate in f32 and C stays f32. That is an autocast matmul
+    /// before its output cast. Only called when `native_bf16_gemm()` is true.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_bf16_ld(
+        &self,
+        _op_a: bool,
+        _op_b: bool,
+        _m: usize,
+        _n: usize,
+        _k: usize,
+        _alpha: f32,
+        _a: &Buf,
+        _lda: usize,
+        _b: &Buf,
+        _ldb: usize,
+        _beta: f32,
+        _c: &Buf,
+        _ldc: usize,
+    ) -> Result<()> {
+        Err(anyhow!("bf16 GEMM is not available on this backend"))
+    }
+
     /// Strided-batched GEMM with explicit leading dimensions; strides and
     /// leading dimensions are in elements.
     #[allow(clippy::too_many_arguments)]
@@ -745,6 +779,70 @@ impl Device {
         let ldc = if ldc == 0 { n } else { ldc };
         self.inner
             .gemm_ld(op_a, op_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)
+    }
+
+    /// See [`Backend::native_bf16_gemm`].
+    pub fn native_bf16_gemm(&self) -> bool {
+        self.inner.native_bf16_gemm()
+    }
+
+    /// See [`Backend::gemm_bf16_ld`]; leading dimension 0 means tightly packed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_bf16_ld(
+        &self,
+        op_a: bool,
+        op_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &Buf,
+        lda: usize,
+        b: &Buf,
+        ldb: usize,
+        beta: f32,
+        c: &Buf,
+        ldc: usize,
+    ) -> Result<()> {
+        let lda = if lda == 0 {
+            if op_a { m } else { k }
+        } else {
+            lda
+        };
+        let ldb = if ldb == 0 {
+            if op_b { k } else { n }
+        } else {
+            ldb
+        };
+        let ldc = if ldc == 0 { n } else { ldc };
+        self.inner
+            .gemm_bf16_ld(op_a, op_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)
+    }
+
+    /// [`Device::gemm_bf16_ld`] when `bf16` is set, else [`Device::gemm_ld`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_ld_as(
+        &self,
+        bf16: bool,
+        op_a: bool,
+        op_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &Buf,
+        lda: usize,
+        b: &Buf,
+        ldb: usize,
+        beta: f32,
+        c: &Buf,
+        ldc: usize,
+    ) -> Result<()> {
+        if bf16 {
+            self.gemm_bf16_ld(op_a, op_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)
+        } else {
+            self.gemm_ld(op_a, op_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

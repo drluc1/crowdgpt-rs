@@ -529,7 +529,14 @@ pub(crate) fn linear_fwd(
     x_bf16: bool,
     round_y: bool,
 ) -> Result<()> {
-    if bf16 {
+    if bf16 && dev.native_bf16_gemm() {
+        // Tensor-core bf16 GEMM: the operands are rounded while being packed.
+        let _ = (tmp_g, tmp_w, x_bf16);
+        dev.gemm_bf16_ld(false, true, m, n, k, 1.0, x, k, w, k, 0.0, y, n)?;
+        if round_y {
+            k_round(dev, y, m * n)?;
+        }
+    } else if bf16 {
         let xr_tmp = tmp_g.slice(0..m * k);
         let xr: &Buf = if x_bf16 {
             x
@@ -568,7 +575,19 @@ pub(crate) fn linear_bwd(
     grad_y_bf16: bool,
     x_bf16: bool,
 ) -> Result<()> {
-    if bf16 {
+    if bf16 && dev.native_bf16_gemm() {
+        let _ = (tmp_g, grad_y_bf16, x_bf16);
+        let dw = tmp_w.slice(n * k..2 * n * k);
+        dev.gemm_bf16_ld(true, false, n, k, m, 1.0, grad_y, n, x, k, 0.0, &dw, k)?;
+        k_add_round(dev, grad_w, &dw, n * k)?;
+        let dxc = tmp_x.slice(0..m * k);
+        dev.gemm_bf16_ld(false, false, m, k, n, 1.0, grad_y, n, w, k, 0.0, &dxc, k)?;
+        if dx_accum {
+            k_add_round(dev, dx_buf, &dxc, m * k)?;
+        } else {
+            k_copy_round(dev, dx_buf, &dxc, m * k)?;
+        }
+    } else if bf16 {
         let gy_tmp = tmp_g.slice(0..m * n);
         let gy: &Buf = if grad_y_bf16 {
             grad_y
@@ -3453,7 +3472,9 @@ fn head_forward_backward(
         let yv = sc.y_chunk.slice(0..rows);
         dev.memcpy_htod_i32(&y_chunk_host[..rows], &yv)?;
         let logv_full = sc.logits.slice(0..rows * vocab);
-        let xr = if bf16 {
+        // Native bf16 GEMM: operands are rounded while being packed.
+        let native = bf16 && dev.native_bf16_gemm();
+        let xr = if bf16 && !native {
             let xr = sc.tmp_x.slice(0..rows * d);
             k_copy_round(dev, &xr, &xv, rows * d)?;
             xr
@@ -3465,7 +3486,7 @@ fn head_forward_backward(
         let mut v0 = 0usize;
         while v0 < vocab {
             let vlen = vch.min(vocab - v0);
-            let wr = if bf16 {
+            let wr = if bf16 && !native {
                 let wr = sc.tmp_w.slice(0..vlen * d);
                 k_copy_round(dev, &wr, &wte.slice(v0 * d..(v0 + vlen) * d), vlen * d)?;
                 wr
@@ -3473,8 +3494,8 @@ fn head_forward_backward(
                 wte.slice(v0 * d..(v0 + vlen) * d)
             };
             let c_slice = sc.logits.slice(v0..(rows - 1) * vocab + v0 + vlen);
-            dev.gemm_ld(
-                false, true, rows, vlen, d, 1.0, &xr, d, &wr, d, 0.0, &c_slice, vocab,
+            dev.gemm_ld_as(
+                native, false, true, rows, vlen, d, 1.0, &xr, d, &wr, d, 0.0, &c_slice, vocab,
             )?;
             v0 += vlen;
         }
@@ -3500,7 +3521,7 @@ fn head_forward_backward(
         let mut v0 = 0usize;
         while v0 < vocab {
             let vlen = vch.min(vocab - v0);
-            let wr = if bf16 {
+            let wr = if bf16 && !native {
                 let wr = sc.tmp_w.slice(0..vlen * d);
                 k_copy_round(dev, &wr, &wte.slice(v0 * d..(v0 + vlen) * d), vlen * d)?;
                 wr
@@ -3508,8 +3529,8 @@ fn head_forward_backward(
                 wte.slice(v0 * d..(v0 + vlen) * d)
             };
             let g_slice = sc.logits.slice(v0..(rows - 1) * vocab + v0 + vlen);
-            dev.gemm_ld(
-                false, false, rows, d, vlen, 1.0, &g_slice, vocab, &wr, d, 1.0, &dxv, d,
+            dev.gemm_ld_as(
+                native, false, false, rows, d, vlen, 1.0, &g_slice, vocab, &wr, d, 1.0, &dxv, d,
             )?;
             v0 += vlen;
         }
@@ -3541,8 +3562,8 @@ fn head_forward_backward(
             let vlen = vch.min(vocab - v0);
             let g_slice = sc.logits.slice(v0..(rows - 1) * vocab + v0 + vlen);
             let dw = sc.tmp_w.slice(0..vlen * d);
-            dev.gemm_ld(
-                true, false, vlen, d, rows, 1.0, &g_slice, vocab, &xr, d, 0.0, &dw, d,
+            dev.gemm_ld_as(
+                native, true, false, vlen, d, rows, 1.0, &g_slice, vocab, &xr, d, 0.0, &dw, d,
             )?;
             let gw_s = g_wte.slice(v0 * d..(v0 + vlen) * d);
             if bf16 {
