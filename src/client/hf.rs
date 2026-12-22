@@ -13,6 +13,7 @@ use crate::client::{
     Client, HF_MODEL_REPO_ID, MAX_CACHED_REVISIONS, MAX_HF_CACHE_GB, STALE_BAK_AGE_SEC,
     STALE_PART_AGE_SEC, ensure_dir, log_info,
 };
+use crate::v17::{V17Config, V17_MODEL_NUMEL, task_is_v17};
 use crate::http::HttpClient;
 use crate::params::{EXPECTED_ENGRAM_NUMEL, EXPECTED_MODEL_NUMEL, FlatSafetensors};
 
@@ -299,6 +300,38 @@ pub fn fetch_weights_from_hf(
     if wcfg.get("source").and_then(|v| v.as_str()) != Some("huggingface") {
         bail!("Task metadata does not advertise Hugging Face weights.");
     }
+    let is_v17 = task_is_v17(md);
+    let repo = wcfg
+        .get("repo")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if is_v17 {
+                "CrowdGPT/Crowd-v1.7".to_string()
+            } else {
+                HF_MODEL_REPO_ID.to_string()
+            }
+        });
+    let cfg = V17Config::from_meta(md);
+    let expected_model = md
+        .get("modelSize")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .unwrap_or(if is_v17 {
+            V17_MODEL_NUMEL
+        } else {
+            EXPECTED_MODEL_NUMEL
+        });
+    let expected_engram = md
+        .get("engramParams")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .unwrap_or(if is_v17 {
+            cfg.engram_numel()
+        } else {
+            EXPECTED_ENGRAM_NUMEL
+        });
     let revision = wcfg
         .get("revision")
         .and_then(|v| v.as_str())
@@ -322,7 +355,7 @@ pub fn fetch_weights_from_hf(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| {
-            format!("https://huggingface.co/{HF_MODEL_REPO_ID}/resolve/{revision}/model_bf16.safetensors")
+            format!("https://huggingface.co/{repo}/resolve/{revision}/model_bf16.safetensors")
         });
     let engram_url = engram_info
         .get("url")
@@ -330,7 +363,7 @@ pub fn fetch_weights_from_hf(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| {
-            format!("https://huggingface.co/{HF_MODEL_REPO_ID}/resolve/{revision}/engram_bf16.safetensors")
+            format!("https://huggingface.co/{repo}/resolve/{revision}/engram_bf16.safetensors")
         });
     require_hf_url(&model_url, "model_bf16.safetensors")?;
     if client.engram_active {
@@ -452,14 +485,14 @@ pub fn fetch_weights_from_hf(
         .find(|j| j.role == "model")
         .map(|j| j.path.clone())
         .ok_or_else(|| anyhow!("missing model job"))?;
-    let iw = FlatSafetensors::open(&model_path, EXPECTED_MODEL_NUMEL)?;
+    let iw = FlatSafetensors::open(&model_path, expected_model)?;
     let ie = if client.engram_active {
         let engram_path = jobs
             .iter()
             .find(|j| j.role == "engram")
             .map(|j| j.path.clone())
             .ok_or_else(|| anyhow!("missing engram job"))?;
-        Some(FlatSafetensors::open(&engram_path, EXPECTED_ENGRAM_NUMEL)?)
+        Some(FlatSafetensors::open(&engram_path, expected_engram)?)
     } else {
         None
     };

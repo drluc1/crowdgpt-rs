@@ -36,7 +36,7 @@ pub const BASE_BETA2: f32 = 0.95;
 pub const BASE_EPS: f32 = 1e-8;
 pub const BASE_WD: f32 = 0.01;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct P {
     pub off: usize,
     pub len: usize,
