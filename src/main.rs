@@ -400,6 +400,7 @@ fn run_bench(args: Args) -> Result<()> {
     }
 
     eng.gpu.sync()?;
+    eng.gpu.kprof_reset();
     let t0 = Instant::now();
     let mut losses = Vec::with_capacity(args.steps);
     for _ in 0..args.steps {
@@ -409,8 +410,11 @@ fn run_bench(args: Args) -> Result<()> {
     }
     eng.gpu.sync()?;
     let micro = t0.elapsed().as_secs_f64() / args.steps.max(1) as f64;
+    eng.gpu
+        .kprof_report("micro-step", args.steps, micro * args.steps as f64);
 
     let (end, norm, finite) = eng.window_end()?;
+    eng.gpu.kprof_report("window end (optimizer)", 1, end);
     if args.debug {
         eprintln!("window_end {:.6}s norm {:.6} finite {}", end, norm, finite);
     }
@@ -876,12 +880,26 @@ fn run_bench_v17(args: Args) -> Result<()> {
         fill(&mut eng, &mut x, &mut y);
         let l = eng.micro_step(&x, &y, ls)?;
         eprintln!("warmup micro {w}: loss {l:.6}");
+        let report_at = std::env::var("CROWDGPT_GRAD_REPORT_STEP")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0usize);
+        if args.grad_report && w == report_at {
+            // Per-parameter dense gradient norms, accumulated over warm-up
+            // micro-steps 0..=CROWDGPT_GRAD_REPORT_STEP (default 0).
+            let norms = eng.grad_norms()?;
+            for (i, ((p, _), g)) in eng.offs.all.iter().zip(&norms).enumerate() {
+                eprintln!("grad {i} off {} len {} {g:.9e}", p.off, p.len);
+            }
+            eprintln!("grad engram - {:.9e}", eng.engram_grad_norm());
+        }
     }
     if args.warmup > 0 {
         let (s, n, f) = eng.window_end_scaled(0, 0)?;
         eprintln!("warmup window_end {s:.3}s norm {n:.6} finite {f}");
     }
     eng.gpu.sync()?;
+    eng.gpu.kprof_reset();
     let t0 = Instant::now();
     let a0 = backend::ALLOC_COUNT.load(std::sync::atomic::Ordering::Relaxed);
     let b0 = backend::ALLOC_BYTES.load(std::sync::atomic::Ordering::Relaxed);
@@ -898,6 +916,8 @@ fn run_bench_v17(args: Args) -> Result<()> {
         / args.steps.max(1) as f64
         / 1048576.0;
     eprintln!("allocations per micro-step: {n_alloc} ({alloc_mb:.0} MiB)");
+    eng.gpu
+        .kprof_report("micro-step", args.steps, micro * args.steps as f64);
     if !eng.prof.acc.is_empty() {
         let tot: f64 = eng.prof.acc.iter().map(|e| e.1).sum();
         eprintln!("phase times per micro-step (synced):");
@@ -905,8 +925,32 @@ fn run_bench_v17(args: Args) -> Result<()> {
             let per = v / (args.steps + args.warmup).max(1) as f64;
             eprintln!("  {n:24} {:8.1} ms  {:5.1}%", per * 1e3, v / tot * 100.0);
         }
+        let steps = (args.steps + args.warmup).max(1) as f64;
+        for (n, _) in &eng.prof.acc {
+            let mut rows: Vec<_> = eng
+                .prof
+                .kacc
+                .iter()
+                .filter(|((p, _), _)| p == n)
+                .map(|((_, k), v)| (k.clone(), *v))
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+            let tot_k: f64 = rows.iter().map(|r| r.1.1).sum();
+            eprintln!("  kernels of {n} ({:.1} ms/step):", tot_k / steps);
+            for (k, (c, ms)) in rows.iter().take(14) {
+                eprintln!(
+                    "    {:8.2} ms {:6.0} calls  {k}",
+                    ms / steps,
+                    *c as f64 / steps
+                );
+            }
+        }
     }
     let (end, norm, finite) = eng.window_end_scaled(0, 0)?;
+    eng.gpu.kprof_report("window end (optimizer)", 1, end);
     let per_step = micro + end / accum as f64;
     let seconds = per_step * args.steps as f64;
     let tokens = (args.steps * args.batch * args.seq) as f64;

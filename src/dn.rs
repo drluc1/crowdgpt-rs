@@ -132,6 +132,10 @@ impl DnScratch {
         let nh = cfg.n_heads;
         let hd = cfg.head_dim;
         let cs = cfg.deltanet_chunk.min(t.max(1)).max(16);
+        if cs > 64 {
+            // Every DeltaNet kernel runs one 64-thread block per chunk matrix.
+            anyhow::bail!("DeltaNet chunk size {cs} is not supported (at most 64)");
+        }
         let nchunk = t.div_ceil(cs);
         let bh = b * nh;
         let nt_h = bh * t * hd;
@@ -720,7 +724,7 @@ pub fn dn_forward(
         cfg.rms_eps,
         0,
     )?;
-    let val = dev.alloc(s.nt_h)?;
+    let val = dev.alloc_uninit(s.nt_h)?;
     k_mul_out(dev, &val, &s.o_norm_val, &s.gout, s.nt_h)?;
     heads_to_flat(dev, out_flat, &val, s.b, s.t, s.nh, s.hd, bf16)?;
     Ok(())
@@ -1406,8 +1410,8 @@ fn tail_backward(
     let nt_h = s.nt_h;
     let nt_hh = s.nt_hh;
     // ---- 3) q/k L2-norm backward and flatten ----
-    let dq_l2 = dev.alloc(nt_h)?;
-    let dk_l2 = dev.alloc(nt_h)?;
+    let dq_l2 = dev.alloc_uninit(nt_h)?;
+    let dk_l2 = dev.alloc_uninit(nt_h)?;
     k_l2norm_bwd_dx(
         dev,
         &dq_l2,

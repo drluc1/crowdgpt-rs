@@ -144,6 +144,18 @@ pub const KERNEL_NAMES: &[&str] = &[
     "k_dn_state_update_strided",
 ];
 
+/// Faster kernels from kernels.cu that the CUDA and ROCm backends load when
+/// present. Metal does not have them: callers ask [`Device::has_kernel`] and
+/// fall back to a kernel of [`KERNEL_NAMES`].
+pub const EXTRA_KERNEL_NAMES: &[&str] = &[
+    "k_rmsnorm_bwd_w_part",
+    "k_rmsnorm_bwd_w_fin",
+    "k_rmsnorm_fwd_wr",
+    "k_rmsnorm_bwd_dx_wr",
+    "k_l2norm_fwd_wr",
+    "k_l2norm_bwd_dx_wr",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum BackendKind {
@@ -329,6 +341,10 @@ pub trait Backend: Send + Sync {
     fn name(&self) -> String;
     fn compute_cap(&self) -> Option<(i32, i32)>;
     fn supports_bf16(&self) -> bool;
+    /// Whether `name` (one of [`EXTRA_KERNEL_NAMES`]) can be launched.
+    fn has_kernel(&self, _name: &str) -> bool {
+        false
+    }
     /// Version string for benchmark JSON (`"12.4"`, `"7.0"`, `"metal"`...).
     fn version(&self) -> String;
 
@@ -347,6 +363,11 @@ pub trait Backend: Send + Sync {
     fn sync(&self) -> Result<()>;
     /// (free bytes, total bytes)
     fn mem_info(&self) -> (u64, u64);
+    /// (free bytes, total bytes) as the driver reports them, without the
+    /// allocator's cached blocks that [`Backend::mem_info`] counts as free.
+    fn mem_info_driver(&self) -> (u64, u64) {
+        self.mem_info()
+    }
     /// Return cached free blocks to the driver (backends with a block cache).
     fn trim_cache(&self) {}
     /// High-water mark of device memory held by this process's allocator
@@ -356,6 +377,11 @@ pub trait Backend: Send + Sync {
     }
     /// Restart the high-water mark from the current reservation.
     fn reset_peak_reserved(&self) {}
+    /// `CROWDGPT_KPROF`: per-key (calls, total GPU ms) since the last call,
+    /// slowest first; `None` when profiling is off or unsupported.
+    fn kprof_take(&self) -> Option<Vec<(String, u64, f64)>> {
+        None
+    }
 
     fn launch(
         &self,
@@ -611,6 +637,10 @@ impl Device {
         self.inner.supports_bf16()
     }
 
+    pub fn has_kernel(&self, name: &str) -> bool {
+        self.inner.has_kernel(name)
+    }
+
     pub fn backend_version(&self) -> String {
         self.inner.version()
     }
@@ -640,6 +670,27 @@ impl Device {
 
     pub fn alloc_zeros(&self, len: usize) -> Result<Buf> {
         self.alloc(len)
+    }
+
+    /// Allocate without zeroing, for a buffer every element of which is
+    /// written before it is read. CROWDGPT_POISON_ALLOC=1 fills it with NaN
+    /// instead, so a read before the write shows up as a NaN loss or gradient.
+    #[track_caller]
+    pub fn alloc_uninit(&self, len: usize) -> Result<Buf> {
+        static POISON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *POISON.get_or_init(|| crate::env_flag("CROWDGPT_POISON_ALLOC")) {
+            let b = self.alloc(len)?;
+            self.launch(
+                "k_scale",
+                (len.div_ceil(256).clamp(1, 4096) as u32, 1, 1),
+                (256, 1, 1),
+                &[Arg::buf(&b), Arg::I64(len as i64), Arg::F32(f32::NAN)],
+            )?;
+            return Ok(b);
+        }
+        ALLOC_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(len as u64 * 4, std::sync::atomic::Ordering::Relaxed);
+        Buf::alloc(self, len)
     }
 
     pub fn copy_htod(&self, buf: &Buf, src: &[f32]) -> Result<()> {
@@ -706,6 +757,68 @@ impl Device {
     /// See [`Backend::reset_peak_reserved`].
     pub fn reset_peak_reserved(&self) {
         self.inner.reset_peak_reserved()
+    }
+
+    /// Drop the kernel timings gathered so far (`CROWDGPT_KPROF`).
+    /// Take the kernel timings gathered since the last reset or drain.
+    pub fn kprof_drain(&self) -> Option<Vec<(String, u64, f64)>> {
+        self.inner.kprof_take()
+    }
+
+    pub fn kprof_reset(&self) {
+        let _ = self.inner.kprof_take();
+    }
+
+    /// Print the kernel timings gathered since the last reset, divided by
+    /// `per` (e.g. the number of timed micro-steps), to stderr.
+    pub fn kprof_report(&self, title: &str, per: usize, wall_s: f64) {
+        let Some(rows) = self.inner.kprof_take() else {
+            return;
+        };
+        let per = per.max(1) as f64;
+        let total: f64 = rows.iter().map(|r| r.2).sum();
+        eprintln!(
+            "kernel profile: {title} (per step: GPU busy {:.1} ms of {:.1} ms wall)",
+            total / per,
+            wall_s * 1e3 / per
+        );
+        eprintln!(
+            "  {:>9} {:>6} {:>8} {:>9}  kernel",
+            "ms/step", "%", "calls", "us/call"
+        );
+        let mut by_kind: std::collections::BTreeMap<String, f64> = Default::default();
+        for (k, n, ms) in &rows {
+            let kind = k.split_whitespace().next().unwrap_or("").to_string();
+            *by_kind
+                .entry(if kind.starts_with("sgemm") || kind.starts_with("gemm") {
+                    kind
+                } else {
+                    "other kernels".into()
+                })
+                .or_default() += ms;
+            if *ms / total < 0.002 {
+                continue;
+            }
+            eprintln!(
+                "  {:9.2} {:5.1}% {:8.0} {:9.1}  {k}",
+                ms / per,
+                ms / total * 100.0,
+                *n as f64 / per,
+                ms * 1e3 / *n as f64
+            );
+        }
+        for (k, ms) in by_kind {
+            eprintln!(
+                "  total {k}: {:.1} ms/step ({:.1}%)",
+                ms / per,
+                ms / total * 100.0
+            );
+        }
+    }
+
+    /// Driver-reported (free bytes, total bytes), excluding cached blocks.
+    pub fn mem_info_driver(&self) -> (u64, u64) {
+        self.inner.mem_info_driver()
     }
 
     /// (free GiB, total GiB)

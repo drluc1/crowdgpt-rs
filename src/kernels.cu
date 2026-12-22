@@ -18,8 +18,10 @@
 #ifdef __HIP_PLATFORM_AMD__
 #include <hip/hip_runtime.h>
 #define WARP_SHFL_DOWN(v, o) __shfl_down((v), (o))
+#define WARP_SHFL(v, l) __shfl((v), (l))
 #else
 #define WARP_SHFL_DOWN(v, o) __shfl_down_sync(0xffffffffu, (v), (o))
+#define WARP_SHFL(v, l) __shfl_sync(0xffffffffu, (v), (l))
 #endif
 
 // Round-to-nearest-even fp32 -> bf16 -> fp32 (matches torch.bfloat16 cast).
@@ -231,6 +233,27 @@ extern "C" __global__ void k_copy_round_bf16(float* dst, const float* src, long 
         for (long long j = i; j < n; j += stride) dst[j] = bf16_rne(src[j]);
     }
 }
+// out[b] = transpose(in[b]): in[b] is rows x cols with row stride ld_in, out[b]
+// is cols x rows, packed. Used by the GEMM autotuner to change an operand's
+// layout. Grid (ceil(cols/32), ceil(rows/32), batch), block (32, 8).
+extern "C" __global__ void k_transpose_f32(float* out, const float* in, int rows, int cols,
+                                           long long ld_in, long long stride_in, long long stride_out) {
+    __shared__ float tile[32][33];
+    const float* src = in + (long long)blockIdx.z * stride_in;
+    float* dst = out + (long long)blockIdx.z * stride_out;
+    int c0 = blockIdx.x * 32, r0 = blockIdx.y * 32;
+    int tx = threadIdx.x, ty = threadIdx.y;
+    for (int j = ty; j < 32; j += 8) {
+        int r = r0 + j, c = c0 + tx;
+        if (r < rows && c < cols) tile[j][tx] = src[(long long)r * ld_in + c];
+    }
+    __syncthreads();
+    for (int j = ty; j < 32; j += 8) {
+        int c = c0 + j, r = r0 + tx;
+        if (c < cols && r < rows) dst[(long long)c * rows + r] = tile[tx][j];
+    }
+}
+
 // Packed bf16 operands for the tensor-core GEMM: dst[i] = bf16_rne(src[i]) as
 // raw bf16 bits. On a value that is already bf16 this is exact truncation.
 extern "C" __global__ void k_f32_to_bf16_bits(unsigned short* dst, const float* src, long long n) {
@@ -932,6 +955,214 @@ extern "C" __global__ void k_rmsnorm_bwd_w(float* dw, float* dmod, const float* 
         if (has_mod) dmod[col] += s * w[col];
     }
 }
+// Row-split RMSNorm weight gradient (CUDA/ROCm only, see EXTRA_KERNEL_NAMES):
+// k_rmsnorm_bwd_w runs only ceil(D/32) blocks, three for a 96-wide q/k norm.
+// Pass 1: grid (ceil(D/32), splits), block 256 = 32 columns x 8 row groups;
+// part[s*D + col] = sum over rows [s*rps, (s+1)*rps) of dout*x*rstd.
+extern "C" __global__ void k_rmsnorm_bwd_w_part(float* part, const float* dout, const float* x,
+                                                const float* rstd, int rows, int D, int rps) {
+    __shared__ float sh[8][33];
+    int tx = threadIdx.x & 31, ty = threadIdx.x >> 5;
+    int col = blockIdx.x * 32 + tx;
+    int r0 = blockIdx.y * rps;
+    int r1 = min(rows, r0 + rps);
+    float acc = 0.f;
+    if (col < D)
+        for (int r = r0 + ty; r < r1; r += 8)
+            acc += dout[(long long)r * D + col] * x[(long long)r * D + col] * rstd[r];
+    sh[ty][tx] = acc;
+    __syncthreads();
+    if (ty == 0 && col < D) {
+        float s = 0.f;
+        for (int k = 0; k < 8; k++) s += sh[k][tx];
+        part[(long long)blockIdx.y * D + col] = s;
+    }
+}
+// Pass 2: sum the splits in order (deterministic) and accumulate like k_rmsnorm_bwd_w.
+extern "C" __global__ void k_rmsnorm_bwd_w_fin(float* dw, float* dmod, const float* part,
+                                               const float* w, const float* mod, int has_mod,
+                                               int splits, int D) {
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= D) return;
+    float s = 0.f;
+    for (int k = 0; k < splits; k++) s += part[(long long)k * D + col];
+    float wf = has_mod ? (1.f + mod[col]) : 1.f;
+    dw[col] += s * wf;
+    if (has_mod) dmod[col] += s * w[col];
+}
+
+// Warp-per-row variants for rows of at most 4 * warpSize elements (q/k head
+// norms, D = 96), CUDA/ROCm only: blockDim / warpSize rows per block, the row
+// kept in registers, warp reductions and no block barriers. Same arguments
+// and results (up to summation order) as the one-block-per-row kernels.
+#define WR_MAXV 4
+extern "C" __global__ void k_rmsnorm_fwd_wr(float* out, float* rstd_out, const float* x,
+                                            const float* w, const float* mod, int has_mod,
+                                            int rows, int D, float eps, int rnd) {
+    // The weights are read by every row: stage them once per block (global
+    // loads skip L1 on Pascal, so each row would fetch them from L2).
+    __shared__ float sw[4 * 64];
+    for (int d = threadIdx.x; d < D; d += blockDim.x) sw[d] = has_mod ? w[d] * (1.f + mod[d]) : w[d];
+    __syncthreads();
+    int lane = warp_lane();
+    // Grid-stride over rows: the host sizes the grid for 32-wide warps, and
+    // 64-wide waves simply take two rows each.
+    int rpb = (int)(blockDim.x / (unsigned int)warpSize);
+    for (int r = blockIdx.x * rpb + warp_id(); r < rows; r += gridDim.x * rpb) {
+        const float* xr = x + (long long)r * D;
+        float* yr = out + (long long)r * D;
+        float v[WR_MAXV];
+        float s = 0.f;
+#pragma unroll
+        for (int i = 0; i < WR_MAXV; i++) {
+            int d = lane + i * warpSize;
+            v[i] = (d < D) ? xr[d] : 0.f;
+            s += v[i] * v[i];
+        }
+        float ms = warp_sum(s);
+        ms = WARP_SHFL(ms, 0) / (float)D;
+        float rs = rsqrtf(ms + eps);
+#pragma unroll
+        for (int i = 0; i < WR_MAXV; i++) {
+            int d = lane + i * warpSize;
+            if (d >= D) break;
+            float we = sw[d];
+            float yv;
+            if (rnd == 2) {
+                float wn = bf16_rne(we);
+                float an = bf16_rne(v[i] * rs);
+                yv = bf16_rne(an * wn);
+            } else {
+                yv = v[i] * rs * we;
+                if (rnd == 1) yv = bf16_rne(yv);
+            }
+            yr[d] = yv;
+        }
+        if (lane == 0) rstd_out[r] = rs;
+    }
+}
+extern "C" __global__ void k_rmsnorm_bwd_dx_wr(float* dx, const float* dout, const float* x,
+                                               const float* rstd, const float* w, const float* mod,
+                                               int has_mod, int rows, int D, int accum, int rnd) {
+    // The weights are read by every row: stage them once per block (global
+    // loads skip L1 on Pascal, so each row would fetch them from L2).
+    __shared__ float sw[4 * 64];
+    for (int d = threadIdx.x; d < D; d += blockDim.x) sw[d] = has_mod ? w[d] * (1.f + mod[d]) : w[d];
+    __syncthreads();
+    int lane = warp_lane();
+    // Grid-stride over rows: the host sizes the grid for 32-wide warps, and
+    // 64-wide waves simply take two rows each.
+    int rpb = (int)(blockDim.x / (unsigned int)warpSize);
+    for (int r = blockIdx.x * rpb + warp_id(); r < rows; r += gridDim.x * rpb) {
+        const float* dr = dout + (long long)r * D;
+        const float* xr = x + (long long)r * D;
+        float* orow = dx + (long long)r * D;
+        float rs = rstd[r];
+        float xv[WR_MAXV], dv[WR_MAXV], wv[WR_MAXV];
+        float dot = 0.f;
+#pragma unroll
+        for (int i = 0; i < WR_MAXV; i++) {
+            int d = lane + i * warpSize;
+            bool ok = d < D;
+            xv[i] = ok ? xr[d] : 0.f;
+            dv[i] = ok ? dr[d] : 0.f;
+            wv[i] = ok ? sw[d] : 0.f;
+            dot += dv[i] * wv[i] * xv[i];
+        }
+        // Load the accumulator before any store (dx may alias dout or x).
+        float ov[WR_MAXV];
+#pragma unroll
+        for (int i = 0; i < WR_MAXV; i++) {
+            int d = lane + i * warpSize;
+            ov[i] = (accum && d < D) ? orow[d] : 0.f;
+        }
+        float dot_s = warp_sum(dot);
+        dot_s = WARP_SHFL(dot_s, 0);
+        float coef = rs * rs * rs * dot_s / (float)D;
+#pragma unroll
+        for (int i = 0; i < WR_MAXV; i++) {
+            int d = lane + i * warpSize;
+            if (d >= D) break;
+            float g = rs * wv[i] * dv[i] - coef * xv[i];
+            if (rnd) g = bf16_rne(g);
+            orow[d] = accum ? ov[i] + g : g;
+        }
+    }
+}
+extern "C" __global__ void k_l2norm_fwd_wr(float* out, float* norm_out, const float* x,
+                                           int rows, int D, float eps) {
+    int lane = warp_lane();
+    // Grid-stride over rows: the host sizes the grid for 32-wide warps, and
+    // 64-wide waves simply take two rows each.
+    int rpb = (int)(blockDim.x / (unsigned int)warpSize);
+    for (int r = blockIdx.x * rpb + warp_id(); r < rows; r += gridDim.x * rpb) {
+        const float* xr = x + (long long)r * D;
+        float* yr = out + (long long)r * D;
+        float v[WR_MAXV];
+        float s = 0.f;
+#pragma unroll
+        for (int i = 0; i < WR_MAXV; i++) {
+            int d = lane + i * warpSize;
+            v[i] = (d < D) ? xr[d] : 0.f;
+            s += v[i] * v[i];
+        }
+        float norm = sqrtf(WARP_SHFL(warp_sum(s), 0));
+        if (lane == 0) norm_out[r] = norm;
+        float inv = 1.f / fmaxf(norm, eps);
+#pragma unroll
+        for (int i = 0; i < WR_MAXV; i++) {
+            int d = lane + i * warpSize;
+            if (d < D) yr[d] = v[i] * inv;
+        }
+    }
+}
+extern "C" __global__ void k_l2norm_bwd_dx_wr(float* dx, const float* dout, const float* x,
+                                              const float* norm_in, int rows, int D, int accum,
+                                              float eps) {
+    int lane = warp_lane();
+    // Grid-stride over rows: the host sizes the grid for 32-wide warps, and
+    // 64-wide waves simply take two rows each.
+    int rpb = (int)(blockDim.x / (unsigned int)warpSize);
+    for (int r = blockIdx.x * rpb + warp_id(); r < rows; r += gridDim.x * rpb) {
+        const float* dr = dout + (long long)r * D;
+        const float* xr = x + (long long)r * D;
+        float* orow = dx + (long long)r * D;
+        float norm = norm_in[r];
+        if (norm <= eps) {
+            float inv = 1.f / eps;
+            for (int d = lane; d < D; d += warpSize) {
+                if (accum) orow[d] += dr[d] * inv; else orow[d] = dr[d] * inv;
+            }
+            continue;
+        }
+        float xv[WR_MAXV], dv[WR_MAXV];
+        float dot = 0.f;
+#pragma unroll
+        for (int i = 0; i < WR_MAXV; i++) {
+            int d = lane + i * warpSize;
+            bool ok = d < D;
+            xv[i] = ok ? xr[d] : 0.f;
+            dv[i] = ok ? dr[d] : 0.f;
+            dot += dv[i] * xv[i];
+        }
+        float ov[WR_MAXV];
+#pragma unroll
+        for (int i = 0; i < WR_MAXV; i++) {
+            int d = lane + i * warpSize;
+            ov[i] = (accum && d < D) ? orow[d] : 0.f;
+        }
+        float ds = WARP_SHFL(warp_sum(dot), 0);
+        float inv = 1.f / norm;
+        float coef = inv * inv * inv * ds;
+#pragma unroll
+        for (int i = 0; i < WR_MAXV; i++) {
+            int d = lane + i * warpSize;
+            if (d >= D) break;
+            float g = inv * dv[i] - coef * xv[i];
+            orow[d] = accum ? ov[i] + g : g;
+        }
+    }
+}
 // Head-major [B, H, T, Dh] RoPE (interleaved even/odd pairs); cos_tab [T, Dh/2].
 extern "C" __global__ void k_rope_interleaved_fwd(float* out, const float* in,
                                                   const float* cos_tab, const float* sin_tab,
@@ -1055,25 +1286,48 @@ extern "C" __global__ void k_l2norm_bwd_dx(float* dx, const float* dout, const f
 // Invert a unit lower-triangular matrix (n <= 64). One block per matrix, one
 // thread per column (independent forward substitution).
 extern "C" __global__ void k_unit_lower_inv(float* out, const float* a, int nbatch, int n) {
-    __shared__ float sh[64 * 64];
+    // Column-parallel forward substitution: thread j computes column j of the
+    // inverse. The input is staged in shared memory (coalesced). For n == 64
+    // the column lives in registers and every thread runs the same fully
+    // unrolled k = 0..i-1 loop; the extra terms multiply exact zeros, so the
+    // result is bit-identical to summing k = j..i-1, and warps no longer
+    // diverge on their trip counts.
+    __shared__ float sa[64 * 65];
     int b = blockIdx.x;
     if (b >= nbatch) return;
     const float* ab = a + (long long)b * n * n;
     float* ob = out + (long long)b * n * n;
+    for (int i = 0; i < n; i++)
+        for (int k = threadIdx.x; k < n; k += blockDim.x) sa[i * 65 + k] = ab[i * n + k];
+    __syncthreads();
     int j = threadIdx.x;
-    if (j < n) {
-        for (int i = 0; i < n; i++) {
-            if (i < j) {
-                sh[i * 64 + j] = 0.f;
-            } else if (i == j) {
-                sh[i * 64 + j] = 1.f;
-            } else {
-                float s = 0.f;
-                for (int k = j; k < i; k++) s -= ab[i * n + k] * sh[k * 64 + j];
-                sh[i * 64 + j] = s;
-            }
+    if (j >= n) return;
+    if (n == 64) {
+        float x[64];
+#pragma unroll
+        for (int i = 0; i < 64; i++) {
+            float s = 0.f;
+#pragma unroll
+            for (int k = 0; k < i; k++) s -= sa[i * 65 + k] * x[k];
+            x[i] = (i < j) ? 0.f : ((i == j) ? 1.f : s);
         }
-        for (int i = 0; i < n; i++) ob[i * n + j] = sh[i * 64 + j];
+#pragma unroll
+        for (int i = 0; i < 64; i++) ob[i * 64 + j] = x[i];
+        return;
+    }
+    // Generic n < 64: the column is kept in the output (private to this thread).
+    for (int i = 0; i < n; i++) {
+        float v;
+        if (i < j) {
+            v = 0.f;
+        } else if (i == j) {
+            v = 1.f;
+        } else {
+            float s = 0.f;
+            for (int k = j; k < i; k++) s -= sa[i * 65 + k] * ob[k * n + j];
+            v = s;
+        }
+        ob[i * n + j] = v;
     }
 }
 extern "C" __global__ void k_silu_fwd(float* out, const float* x, long long n, int rnd) {
@@ -1860,18 +2114,24 @@ extern "C" __global__ void k_dn_mul(float* out, const float* a, const float* b, 
 // dgcum_i += sum_d q_scaled_grad_d * q_norm_d ; dq_norm_d += dq_scaled_d * exp(gcum_i)
 extern "C" __global__ void k_dn_qscaled_grad(float* dqn, float* dgcum, const float* dqscaled,
                                              const float* qn, const float* gcum, int M, int CS, int HD) {
+    // One block per chunk matrix m; each warp walks rows, lanes stride over HD
+    // (coalesced), and the row dot is a warp reduction.
     int m = blockIdx.x;
-    int r = threadIdx.x;
-    if (m >= M || r >= CS) return;
-    long long base = (long long)m * CS * HD + (long long)r * HD;
-    float eg = expf(gcum[(long long)m * CS + r]);
-    float dot = 0.f;
-    for (int d = 0; d < HD; d++) {
-        float ds = dqscaled[base + d];
-        dqn[base + d] += ds * eg;
-        dot += ds * qn[base + d];
+    if (m >= M) return;
+    int lane = warp_lane(), w = warp_id();
+    int nw = (int)(blockDim.x / (unsigned int)warpSize);
+    for (int r = w; r < CS; r += nw) {
+        long long base = ((long long)m * CS + r) * HD;
+        float eg = expf(gcum[(long long)m * CS + r]);
+        float dot = 0.f;
+        for (int d = lane; d < HD; d += warpSize) {
+            float ds = dqscaled[base + d];
+            dqn[base + d] += ds * eg;
+            dot += ds * qn[base + d];
+        }
+        dot = warp_sum(dot);
+        if (lane == 0) dgcum[(long long)m * CS + r] += dot * eg;
     }
-    dgcum[(long long)m * CS + r] += dot * eg;
 }
 // dk from qk/dkk sums: dst += src @ k ; and src^T @ q; use gemm instead. Aggregate dk matrix add kernel:
 extern "C" __global__ void k_add_out(float* out, const float* a, const float* b, long long n);
@@ -1928,22 +2188,26 @@ extern "C" __global__ void k_dn_kdecay_grad_plain(float* dk, const float* dKd, c
 extern "C" __global__ void k_dn_gdiff_nonstrict_grad(float* dG, const float* dX,
                                                      const float* mult, const float* decc,
                                                      const float* flag, int M, int CS) {
+    // One block per chunk matrix (CS <= 64): stage T = dX*mult*decc*flag in
+    // shared memory with coalesced loads, then thread t reduces row t and column t.
+    __shared__ float tT[64][65];
     int m = blockIdx.x;
-    int tid = threadIdx.x;
-    if (m >= M || tid >= CS) return;
+    if (m >= M) return;
     long long base = (long long)m * CS * CS;
     long long gbase = (long long)m * CS;
-    float rsum = 0.f;
-    for (int j = 0; j < CS; j++) {
-        long long p = base + (long long)tid * CS + j;
-        rsum += dX[p] * mult[p] * decc[p] * flag[p];
-    }
-    float csum = 0.f;
     for (int i = 0; i < CS; i++) {
-        long long p = base + (long long)i * CS + tid;
-        csum += dX[p] * mult[p] * decc[p] * flag[p];
+        for (int j = threadIdx.x; j < CS; j += blockDim.x) {
+            long long p = base + (long long)i * CS + j;
+            tT[i][j] = dX[p] * mult[p] * decc[p] * flag[p];
+        }
     }
-    dG[gbase + tid] += rsum - csum;
+    __syncthreads();
+    for (int t = threadIdx.x; t < CS; t += blockDim.x) {
+        float rsum = 0.f, csum = 0.f;
+        for (int j = 0; j < CS; j++) rsum += tT[t][j];
+        for (int i = 0; i < CS; i++) csum += tT[i][t];
+        dG[gbase + t] += rsum - csum;
+    }
 }
 // d(kdec)_i from g_end - g_cum_i where g_end is g_cum at last position.
 // dG[r] -= dot_r; dG[last] += sum_r dot_r (implemented with atomics).
@@ -1984,35 +2248,38 @@ extern "C" __global__ void k_dn_a_decay_grad(float* dG, float* dbeta_add, float*
                                              const float* dA, const float* beta,
                                              const float* kk, const float* decs,
                                              const float* flag, int M, int CS) {
+    // One block per chunk matrix (CS <= 64). The CS x CS products are staged in
+    // shared memory with coalesced row loads; thread t then reduces row t and
+    // column t. Same expressions and summation order as the per-thread version.
+    __shared__ float tT[64][65];  // dA*beta_i*decs*kk*flag
+    __shared__ float tD[64][65];  // dA*decs*kk where i > j, else 0
     int m = blockIdx.x;
-    int i = threadIdx.x;
-    if (m >= M || i >= CS) return;
+    if (m >= M) return;
     long long base = (long long)m * CS * CS;
     long long gb = (long long)m * CS;
-    float bi = beta[gb + i];
-    float db = 0.f;
-    float rsum = 0.f;
-    for (int j = 0; j < CS; j++) {
-        long long p = base + (long long)i * CS + j;
-        float da = dA[p];
-        float ds = decs[p];
-        float kv = kk[p];
-        if (i > j) {
-            db += da * ds * kv;
-            dkk[p] = da * bi * ds;
-        } else {
-            dkk[p] = 0.f;
+    for (int i = 0; i < CS; i++) {
+        float bi = beta[gb + i];
+        for (int j = threadIdx.x; j < CS; j += blockDim.x) {
+            long long p = base + (long long)i * CS + j;
+            float da = dA[p];
+            float ds = decs[p];
+            float kv = kk[p];
+            tD[i][j] = (i > j) ? da * ds * kv : 0.f;
+            dkk[p] = (i > j) ? da * bi * ds : 0.f;
+            tT[i][j] = da * bi * ds * kv * flag[p];
         }
-        rsum += da * bi * ds * kv * flag[p];
     }
-    // col sum for column i
-    float csum = 0.f;
-    for (int r = 0; r < CS; r++) {
-        long long p = base + (long long)r * CS + i;
-        if (r > i) csum += dA[p] * beta[gb + r] * decs[p] * kk[p] * flag[p];
+    __syncthreads();
+    for (int t = threadIdx.x; t < CS; t += blockDim.x) {
+        float db = 0.f, rsum = 0.f, csum = 0.f;
+        for (int j = 0; j < CS; j++) {
+            db += tD[t][j];
+            rsum += tT[t][j];
+        }
+        for (int r = t + 1; r < CS; r++) csum += tT[r][t];
+        dbeta_add[gb + t] += db;
+        dG[gb + t] += rsum - csum;
     }
-    dbeta_add[gb + i] += db;
-    dG[gb + i] += rsum - csum;
 }
 
 // Mask entries of mat: keep only strict lower (i>j) or lower (i>=j) by mode.
@@ -2089,16 +2356,19 @@ extern "C" __global__ void k_dn_rhs_bwd(float* dk, float* dv, float* dbeta, floa
                                         const float* d_rhsw, const float* d_rhsu,
                                         const float* k_c, const float* v_c, const float* gcum,
                                         const float* bt, int B, int CS, int HD) {
+    // One block per chunk; each warp walks rows (lanes stride over HD) and the
+    // two row dots are warp reductions.
     int b = blockIdx.x;
-    __shared__ float sh[32];
     if (b >= B) return;
+    int lane = warp_lane(), w = warp_id();
+    int nw = (int)(blockDim.x / (unsigned int)warpSize);
     long long base = (long long)b * CS * HD;
     long long rb = (long long)b * CS;
-    for (int r = 0; r < CS; r++) {
+    for (int r = w; r < CS; r += nw) {
         float btv = bt[rb + r];
         float eg = expf(gcum[rb + r]);
         float sb = 0.f, sg = 0.f;
-        for (int d = threadIdx.x; d < HD; d += blockDim.x) {
+        for (int d = lane; d < HD; d += warpSize) {
             long long p = base + (long long)r * HD + d;
             float kw = k_c[p], vv = v_c[p];
             float drw = d_rhsw[p], dru = d_rhsu[p];
@@ -2107,9 +2377,9 @@ extern "C" __global__ void k_dn_rhs_bwd(float* dk, float* dv, float* dbeta, floa
             sb += drw * eg * kw + dru * vv;
             sg += drw * btv * eg * kw;
         }
-        sb = block_sum(sb, sh);
-        sg = block_sum(sg, sh);
-        if (threadIdx.x == 0) {
+        sb = warp_sum(sb);
+        sg = warp_sum(sg);
+        if (lane == 0) {
             dbeta[rb + r] += sb;
             dgcum[rb + r] += sg;
         }

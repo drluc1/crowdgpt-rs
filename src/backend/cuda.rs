@@ -27,6 +27,85 @@ pub struct CudaBackend {
     /// `k_f32_to_bf16_bits` when bf16 GEMMs run on cuBLAS bf16 (tensor cores
     /// on compute capability >= 8.0); `None` keeps the f32 SGEMM emulation.
     bf16_cvt: Option<CudaFunction>,
+    /// Per-kernel GPU timing (`CROWDGPT_KPROF`).
+    kprof: Option<Mutex<KProf>>,
+    /// CROWDGPT_KPROF=2: profiler keys of kernels include grid and block.
+    kprof_shapes: bool,
+    /// `k_transpose_f32`, used by the GEMM autotuner.
+    transpose_fn: Option<CudaFunction>,
+    /// GEMM autotuner: chosen plan per shape (`CROWDGPT_GEMM_TUNE=0` turns it off).
+    gemm_tune: bool,
+    gemm_tune_log: bool,
+    gemm_plans: Mutex<HashMap<GemmKey, TuneState>>,
+}
+
+/// Autotuner state of one GEMM shape. Candidates measured back to back can
+/// rank differently from the same GEMM inside the training step (one shape
+/// here ran 2.3x slower in place), so after a quick back-to-back screen the
+/// best few candidates are timed on the shape's real calls, which still
+/// compute the right result, and the fastest in place wins.
+enum TuneState {
+    Exploring {
+        cands: Vec<GemmPlan>,
+        /// (candidate index, start event, end event) of each real call so far.
+        trials: Vec<(usize, usize, usize)>,
+        screen: Vec<(GemmPlan, f32)>,
+    },
+    Done(GemmPlan),
+}
+
+/// An f32 GEMM as the engine requests it, in the row-major view used by
+/// `gemm_ld` / `bgemm_ld` (strides are 0 for an unbatched GEMM).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct GemmKey {
+    batch: usize,
+    op_a: bool,
+    op_b: bool,
+    m: usize,
+    n: usize,
+    k: usize,
+    lda: usize,
+    ldb: usize,
+    ldc: usize,
+    sa: usize,
+    sb: usize,
+    sc: usize,
+}
+
+/// How to run a GEMM: optionally transpose A and/or B into packed scratch
+/// first (which flips that operand's op), then call cuBLAS. `algo` None means
+/// `cublasSgemm*` with its own heuristic, `Some(a)` `cublasGemmEx` with
+/// algorithm `a` (-1 = default).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GemmPlan {
+    flip_a: bool,
+    flip_b: bool,
+    algo: Option<i32>,
+}
+
+const PLAN_DEFAULT: GemmPlan = GemmPlan {
+    flip_a: false,
+    flip_b: false,
+    algo: None,
+};
+
+/// GEMMs below this many flops run with the default plan: tuning them costs
+/// more than it can save.
+const GEMM_TUNE_MIN_FLOPS: f64 = 1e8;
+
+/// In-place timings per candidate before a shape's plan is fixed.
+const GEMM_TUNE_TRIALS: usize = 2;
+
+/// `CROWDGPT_KPROF`: a pair of CUDA events around every kernel launch, GEMM,
+/// copy and memset, summed by kernel name or GEMM shape. Events are resolved in
+/// batches, so the CPU keeps running ahead of the GPU between batches.
+#[derive(Default)]
+struct KProf {
+    /// (key, start event, end event); events stored as integers so the struct is Send.
+    pending: Vec<(String, usize, usize)>,
+    spare: Vec<usize>,
+    /// key -> (calls, total ms)
+    acc: HashMap<String, (u64, f64)>,
 }
 
 /// Caching allocator. `cuMemFree` synchronizes the whole device, so freeing the
@@ -97,6 +176,11 @@ impl CudaBackend {
                 .map_err(|e| anyhow!("load_function {kname}: {e:?}"))?;
             funcs.insert(kname, f);
         }
+        for &kname in super::EXTRA_KERNEL_NAMES {
+            if let Ok(f) = module.load_function(kname) {
+                funcs.insert(kname, f);
+            }
+        }
         let blas =
             Arc::new(CudaBlas::new(stream.clone()).map_err(|e| anyhow!("CudaBlas::new: {e:?}"))?);
         let name = ctx.name().unwrap_or_else(|_| "CUDA GPU".into());
@@ -113,6 +197,19 @@ impl CudaBackend {
                 ..Default::default()
             })),
             bf16_cvt: None,
+            kprof: crate::env_flag("CROWDGPT_KPROF").then(|| Mutex::new(KProf::default())),
+            kprof_shapes: std::env::var("CROWDGPT_KPROF").is_ok_and(|v| v.trim() == "2"),
+            transpose_fn: module.load_function("k_transpose_f32").ok(),
+            gemm_tune: !matches!(
+                std::env::var("CROWDGPT_GEMM_TUNE")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "0" | "false" | "no" | "off"
+            ),
+            gemm_tune_log: crate::env_flag("CROWDGPT_GEMM_TUNE_LOG"),
+            gemm_plans: Mutex::new(HashMap::new()),
         };
         // CROWDGPT_BF16_GEMM=native forces cuBLAS bf16 GEMMs (e.g. to check them
         // on a pre-Ampere card, where cuBLAS runs them without tensor cores);
@@ -140,6 +237,60 @@ impl CudaBackend {
             }
         }
         Ok(me)
+    }
+
+    /// Start a timed region when `CROWDGPT_KPROF` is on.
+    fn kp_begin(&self) -> Option<usize> {
+        let kp = self.kprof.as_ref()?;
+        let mut kp = kp.lock().unwrap();
+        let ev = Self::kp_event(&mut kp)?;
+        unsafe {
+            cu_sys::cuEventRecord(ev as cu_sys::CUevent, self.stream.cu_stream());
+        }
+        Some(ev)
+    }
+
+    /// End the region started by `kp_begin` and file it under `key()`.
+    fn kp_end(&self, start: Option<usize>, key: impl FnOnce() -> String) {
+        let (Some(start), Some(kp)) = (start, self.kprof.as_ref()) else {
+            return;
+        };
+        let mut kp = kp.lock().unwrap();
+        let Some(end) = Self::kp_event(&mut kp) else {
+            return;
+        };
+        unsafe {
+            cu_sys::cuEventRecord(end as cu_sys::CUevent, self.stream.cu_stream());
+        }
+        kp.pending.push((key(), start, end));
+        if kp.pending.len() >= 4096 {
+            Self::kp_resolve(&mut kp);
+        }
+    }
+
+    fn kp_event(kp: &mut KProf) -> Option<usize> {
+        if let Some(e) = kp.spare.pop() {
+            return Some(e);
+        }
+        let mut ev: cu_sys::CUevent = std::ptr::null_mut();
+        let r = unsafe { cu_sys::cuEventCreate(&mut ev, 0) };
+        (r == cu_sys::CUresult::CUDA_SUCCESS).then_some(ev as usize)
+    }
+
+    fn kp_resolve(kp: &mut KProf) {
+        let pending = std::mem::take(&mut kp.pending);
+        for (key, s, e) in pending {
+            let mut ms = 0f32;
+            unsafe {
+                cu_sys::cuEventSynchronize(e as cu_sys::CUevent);
+                cu_sys::cuEventElapsedTime(&mut ms, s as cu_sys::CUevent, e as cu_sys::CUevent);
+            }
+            let ent = kp.acc.entry(key).or_insert((0, 0.0));
+            ent.0 += 1;
+            ent.1 += ms as f64;
+            kp.spare.push(s);
+            kp.spare.push(e);
+        }
     }
 
     /// Allocate a raw device block through the block cache.
@@ -247,12 +398,15 @@ impl CudaBackend {
         let b16 = scratch + a_bytes as u64;
         let res = (|| -> Result<()> {
             self.ctx.bind_to_thread().ok();
+            let t = self.kp_begin();
             if a_n > 0 {
                 self.to_bf16_bits(f, a16, a, a_n)?;
             }
             if b_n > 0 {
                 self.to_bf16_bits(f, b16, b, b_n)?;
             }
+            self.kp_end(t, || "k_f32_to_bf16_bits (gemm operands)".into());
+            let t = self.kp_begin();
             let transa = if op_b {
                 blas_sys::cublasOperation_t::CUBLAS_OP_T
             } else {
@@ -286,6 +440,7 @@ impl CudaBackend {
                     blas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
                 )
             };
+            self.kp_end(t, || gemm_key("gemm_bf16", 1, op_a, op_b, m, n, k));
             self.check(st)
         })();
         // The block goes back to the cache; work enqueued later on the one
@@ -349,6 +504,547 @@ impl CudaBackend {
     }
 }
 
+impl CudaBackend {
+    /// An f32 GEMM through the plan the autotuner chose for its shape.
+    fn f32_gemm(
+        &self,
+        key: &GemmKey,
+        alpha: f32,
+        a: u64,
+        b: u64,
+        beta: f32,
+        c: u64,
+    ) -> Result<GemmPlan> {
+        if key.m == 0 || key.n == 0 || key.batch == 0 {
+            return Ok(PLAN_DEFAULT);
+        }
+        let flops = 2.0 * key.batch as f64 * key.m as f64 * key.n as f64 * key.k as f64;
+        if !(self.gemm_tune && self.transpose_fn.is_some() && flops >= GEMM_TUNE_MIN_FLOPS) {
+            return self
+                .gemm_run(key, PLAN_DEFAULT, alpha, a, b, beta, c)
+                .map(|_| PLAN_DEFAULT);
+        }
+        let mut plans = self.gemm_plans.lock().unwrap();
+        if !plans.contains_key(key) {
+            let screen = self.gemm_screen(key, a, b);
+            // Keep the default, the layout flips and the best screened algorithms.
+            let mut cands = vec![PLAN_DEFAULT];
+            for (fa, fb) in [(false, true), (true, false), (true, true)] {
+                cands.push(GemmPlan {
+                    flip_a: fa,
+                    flip_b: fb,
+                    algo: None,
+                });
+            }
+            for (p, _) in screen.iter().take(4) {
+                if !cands.contains(p) {
+                    cands.push(*p);
+                }
+            }
+            // Drop candidates that failed the screen (unsupported or out of memory).
+            cands.retain(|p| screen.iter().any(|(q, _)| q == p));
+            if cands.is_empty() {
+                cands.push(PLAN_DEFAULT);
+            }
+            plans.insert(
+                *key,
+                TuneState::Exploring {
+                    cands,
+                    trials: Vec::new(),
+                    screen,
+                },
+            );
+        }
+        let state = plans.get_mut(key).unwrap();
+        let (plan, trial) = match state {
+            TuneState::Done(p) => (*p, None),
+            TuneState::Exploring { cands, trials, .. } => {
+                let idx = trials.len() % cands.len();
+                (cands[idx], Some(idx))
+            }
+        };
+        drop(plans);
+        let ev0 = trial.and_then(|_| self.tune_event());
+        if let Some(e) = ev0 {
+            unsafe {
+                cu_sys::cuEventRecord(e as cu_sys::CUevent, self.stream.cu_stream());
+            }
+        }
+        let r = match self.gemm_run(key, plan, alpha, a, b, beta, c) {
+            Err(_) if plan != PLAN_DEFAULT => {
+                // e.g. no memory for a transposed operand: the plain call needs none.
+                self.gemm_run(key, PLAN_DEFAULT, alpha, a, b, beta, c)
+                    .map(|_| PLAN_DEFAULT)
+            }
+            r => r.map(|_| plan),
+        };
+        if let (Some(idx), Some(e0)) = (trial, ev0)
+            && let Some(e1) = self.tune_event()
+        {
+            unsafe {
+                cu_sys::cuEventRecord(e1 as cu_sys::CUevent, self.stream.cu_stream());
+            }
+            let mut plans = self.gemm_plans.lock().unwrap();
+            if let Some(TuneState::Exploring {
+                cands,
+                trials,
+                screen,
+            }) = plans.get_mut(key)
+            {
+                trials.push((idx, e0, e1));
+                if trials.len() >= cands.len() * GEMM_TUNE_TRIALS {
+                    let chosen = self.tune_decide(key, cands, trials, screen);
+                    plans.insert(*key, TuneState::Done(chosen));
+                }
+            }
+        }
+        r
+    }
+
+    fn tune_event(&self) -> Option<usize> {
+        let mut ev: cu_sys::CUevent = std::ptr::null_mut();
+        let r = unsafe { cu_sys::cuEventCreate(&mut ev, 0) };
+        (r == cu_sys::CUresult::CUDA_SUCCESS).then_some(ev as usize)
+    }
+
+    /// Pick the candidate with the lowest mean in-place time. The default must
+    /// be beaten by 3%, so near-ties keep cuBLAS's own choice.
+    fn tune_decide(
+        &self,
+        key: &GemmKey,
+        cands: &[GemmPlan],
+        trials: &[(usize, usize, usize)],
+        screen: &[(GemmPlan, f32)],
+    ) -> GemmPlan {
+        let mut sum = vec![0f64; cands.len()];
+        let mut cnt = vec![0usize; cands.len()];
+        for &(i, e0, e1) in trials {
+            let mut ms = 0f32;
+            unsafe {
+                cu_sys::cuEventSynchronize(e1 as cu_sys::CUevent);
+                cu_sys::cuEventElapsedTime(&mut ms, e0 as cu_sys::CUevent, e1 as cu_sys::CUevent);
+                cu_sys::cuEventDestroy_v2(e0 as cu_sys::CUevent);
+                cu_sys::cuEventDestroy_v2(e1 as cu_sys::CUevent);
+            }
+            sum[i] += ms as f64;
+            cnt[i] += 1;
+        }
+        let mean: Vec<f64> = (0..cands.len())
+            .map(|i| {
+                if cnt[i] > 0 {
+                    sum[i] / cnt[i] as f64
+                } else {
+                    f64::INFINITY
+                }
+            })
+            .collect();
+        let base = cands
+            .iter()
+            .position(|p| *p == PLAN_DEFAULT)
+            .map(|i| mean[i])
+            .unwrap_or(f64::INFINITY);
+        let (bi, best) = mean
+            .iter()
+            .copied()
+            .enumerate()
+            .min_by(|x, y| x.1.total_cmp(&y.1))
+            .unwrap_or((0, base));
+        let plan = if best < base * 0.97 {
+            cands[bi]
+        } else {
+            PLAN_DEFAULT
+        };
+        if self.gemm_tune_log {
+            let scr: Vec<String> = screen
+                .iter()
+                .take(4)
+                .map(|(p, ms)| {
+                    format!(
+                        "{}{}={ms:.3}",
+                        if *p == PLAN_DEFAULT { "default" } else { "" },
+                        plan_tag(*p)
+                    )
+                })
+                .collect();
+            let inplace: Vec<String> = cands
+                .iter()
+                .zip(&mean)
+                .map(|(p, ms)| {
+                    format!(
+                        "{}{}={ms:.3}",
+                        if *p == PLAN_DEFAULT { "default" } else { "" },
+                        plan_tag(*p)
+                    )
+                })
+                .collect();
+            eprintln!(
+                "gemm tune {}: screen [{}] in place [{}] -> {}",
+                gemm_key("", key.batch, key.op_a, key.op_b, key.m, key.n, key.k).trim(),
+                scr.join(", "),
+                inplace.join(", "),
+                if plan == PLAN_DEFAULT {
+                    "default".to_string()
+                } else {
+                    plan_tag(plan)
+                }
+            );
+        }
+        plan
+    }
+
+    /// Run `key` with `plan`: transpose the flipped operands into packed
+    /// scratch, then call cuBLAS.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_run(
+        &self,
+        key: &GemmKey,
+        plan: GemmPlan,
+        alpha: f32,
+        a: u64,
+        b: u64,
+        beta: f32,
+        c: u64,
+    ) -> Result<()> {
+        let mut k2 = *key;
+        let (mut a2, mut b2) = (a, b);
+        let mut scratch: Vec<u64> = Vec::new();
+        let res = (|| -> Result<()> {
+            if plan.flip_a {
+                // Stored A: [k, m] when op_a, else [m, k], row stride lda.
+                let (r, cc) = if key.op_a {
+                    (key.k, key.m)
+                } else {
+                    (key.m, key.k)
+                };
+                let (p, stride) = self.transposed_copy(a, r, cc, key.lda, key.sa, key.batch)?;
+                scratch.push(p);
+                a2 = p;
+                k2.op_a = !key.op_a;
+                k2.lda = r;
+                k2.sa = stride;
+            }
+            if plan.flip_b {
+                // Stored B: [n, k] when op_b, else [k, n], row stride ldb.
+                let (r, cc) = if key.op_b {
+                    (key.n, key.k)
+                } else {
+                    (key.k, key.n)
+                };
+                let (p, stride) = self.transposed_copy(b, r, cc, key.ldb, key.sb, key.batch)?;
+                scratch.push(p);
+                b2 = p;
+                k2.op_b = !key.op_b;
+                k2.ldb = r;
+                k2.sb = stride;
+            }
+            self.cublas_f32(&k2, plan.algo, alpha, a2, b2, beta, c)
+        })();
+        for p in scratch {
+            self.free_raw(p)?;
+        }
+        res
+    }
+
+    /// Transpose `batch` matrices of `rows x cols` (row stride `ld`, batch
+    /// stride `stride`, 0 = shared) into packed scratch; returns the scratch
+    /// pointer and its batch stride.
+    fn transposed_copy(
+        &self,
+        src: u64,
+        rows: usize,
+        cols: usize,
+        ld: usize,
+        stride: usize,
+        batch: usize,
+    ) -> Result<(u64, usize)> {
+        let f = self
+            .transpose_fn
+            .as_ref()
+            .ok_or_else(|| anyhow!("k_transpose_f32 missing"))?;
+        let nb = if stride == 0 { 1 } else { batch };
+        let out_stride = if stride == 0 { 0 } else { rows * cols };
+        let dst = self.raw_alloc(rows * cols * nb * 4)?;
+        let mut a_dst = dst;
+        let mut a_src = src;
+        let mut a_rows = rows as i32;
+        let mut a_cols = cols as i32;
+        let mut a_ld = ld as i64;
+        let mut a_si = stride as i64;
+        let mut a_so = (rows * cols) as i64;
+        let mut ptrs: [*mut c_void; 7] = [
+            &mut a_dst as *mut u64 as *mut c_void,
+            &mut a_src as *mut u64 as *mut c_void,
+            &mut a_rows as *mut i32 as *mut c_void,
+            &mut a_cols as *mut i32 as *mut c_void,
+            &mut a_ld as *mut i64 as *mut c_void,
+            &mut a_si as *mut i64 as *mut c_void,
+            &mut a_so as *mut i64 as *mut c_void,
+        ];
+        let r = unsafe {
+            cu_sys::cuLaunchKernel(
+                f.cu_function(),
+                cols.div_ceil(32) as u32,
+                rows.div_ceil(32) as u32,
+                nb as u32,
+                32,
+                8,
+                1,
+                0,
+                self.stream.cu_stream(),
+                ptrs.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+            .result()
+        };
+        if let Err(e) = r {
+            self.free_raw(dst)?;
+            return Err(anyhow!("cuLaunchKernel k_transpose_f32: {e:?}"));
+        }
+        Ok((dst, out_stride))
+    }
+
+    /// One cuBLAS f32 GEMM call for a row-major `key` (viewed column-major as
+    /// C^T = op(B)^T op(A)^T).
+    #[allow(clippy::too_many_arguments)]
+    fn cublas_f32(
+        &self,
+        k: &GemmKey,
+        algo: Option<i32>,
+        alpha: f32,
+        a: u64,
+        b: u64,
+        beta: f32,
+        c: u64,
+    ) -> Result<()> {
+        let op = |t: bool| {
+            if t {
+                blas_sys::cublasOperation_t::CUBLAS_OP_T
+            } else {
+                blas_sys::cublasOperation_t::CUBLAS_OP_N
+            }
+        };
+        let (transa, transb) = (op(k.op_b), op(k.op_a));
+        let h = *self.blas.handle();
+        let f32t = blas_sys::cudaDataType_t::CUDA_R_32F;
+        let ap = &alpha as *const f32;
+        let bp = &beta as *const f32;
+        let st = unsafe {
+            match (k.batch > 1, algo) {
+                (false, None) => blas_sys::cublasSgemm_v2(
+                    h,
+                    transa,
+                    transb,
+                    k.n as i32,
+                    k.m as i32,
+                    k.k as i32,
+                    ap,
+                    b as *const f32,
+                    k.ldb as i32,
+                    a as *const f32,
+                    k.lda as i32,
+                    bp,
+                    c as *mut f32,
+                    k.ldc as i32,
+                ),
+                (true, None) => blas_sys::cublasSgemmStridedBatched(
+                    h,
+                    transa,
+                    transb,
+                    k.n as i32,
+                    k.m as i32,
+                    k.k as i32,
+                    ap,
+                    b as *const f32,
+                    k.ldb as i32,
+                    k.sb as i64,
+                    a as *const f32,
+                    k.lda as i32,
+                    k.sa as i64,
+                    bp,
+                    c as *mut f32,
+                    k.ldc as i32,
+                    k.sc as i64,
+                    k.batch as i32,
+                ),
+                (false, Some(al)) => blas_sys::cublasGemmEx(
+                    h,
+                    transa,
+                    transb,
+                    k.n as i32,
+                    k.m as i32,
+                    k.k as i32,
+                    ap as *const c_void,
+                    b as *const c_void,
+                    f32t,
+                    k.ldb as i32,
+                    a as *const c_void,
+                    f32t,
+                    k.lda as i32,
+                    bp as *const c_void,
+                    c as *mut c_void,
+                    f32t,
+                    k.ldc as i32,
+                    blas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                    gemm_algo(al),
+                ),
+                (true, Some(al)) => blas_sys::cublasGemmStridedBatchedEx(
+                    h,
+                    transa,
+                    transb,
+                    k.n as i32,
+                    k.m as i32,
+                    k.k as i32,
+                    ap as *const c_void,
+                    b as *const c_void,
+                    f32t,
+                    k.ldb as i32,
+                    k.sb as i64,
+                    a as *const c_void,
+                    f32t,
+                    k.lda as i32,
+                    k.sa as i64,
+                    bp as *const c_void,
+                    c as *mut c_void,
+                    f32t,
+                    k.ldc as i32,
+                    k.sc as i64,
+                    k.batch as i32,
+                    blas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                    gemm_algo(al),
+                ),
+            }
+        };
+        self.check(st)
+    }
+
+    /// Quick back-to-back screen: time every candidate plan once on the real
+    /// operands (writing a scratch C). Returns the plans that ran, fastest first.
+    fn gemm_screen(&self, key: &GemmKey, a: u64, b: u64) -> Vec<(GemmPlan, f32)> {
+        let mut cands = vec![PLAN_DEFAULT];
+        for (fa, fb) in [(false, true), (true, false), (true, true)] {
+            cands.push(GemmPlan {
+                flip_a: fa,
+                flip_b: fb,
+                algo: None,
+            });
+        }
+        for al in -1..24 {
+            cands.push(GemmPlan {
+                flip_a: false,
+                flip_b: false,
+                algo: Some(al),
+            });
+        }
+        let c_elems = if key.batch > 1 {
+            (key.batch - 1) * key.sc + (key.m - 1) * key.ldc + key.n
+        } else {
+            (key.m - 1) * key.ldc + key.n
+        };
+        let Ok(ctmp) = self.raw_alloc(c_elems * 4) else {
+            return vec![(PLAN_DEFAULT, 0.0)];
+        };
+        let mut ev: [cu_sys::CUevent; 2] = [std::ptr::null_mut(); 2];
+        unsafe {
+            cu_sys::cuEventCreate(&mut ev[0], 0);
+            cu_sys::cuEventCreate(&mut ev[1], 0);
+        }
+        let mut timed: Vec<(GemmPlan, f32)> = Vec::new();
+        for &p in &cands {
+            // Warm-up run (and a check that cuBLAS accepts the algorithm).
+            if self.gemm_run(key, p, 1.0, a, b, 0.0, ctmp).is_err() {
+                continue;
+            }
+            let mut ms = 0f32;
+            let ok;
+            unsafe {
+                cu_sys::cuEventRecord(ev[0], self.stream.cu_stream());
+                ok = self.gemm_run(key, p, 1.0, a, b, 0.0, ctmp).is_ok();
+                cu_sys::cuEventRecord(ev[1], self.stream.cu_stream());
+                cu_sys::cuEventSynchronize(ev[1]);
+                cu_sys::cuEventElapsedTime(&mut ms, ev[0], ev[1]);
+            }
+            if ok {
+                timed.push((p, ms));
+            }
+        }
+        unsafe {
+            cu_sys::cuEventDestroy_v2(ev[0]);
+            cu_sys::cuEventDestroy_v2(ev[1]);
+        }
+        let _ = self.free_raw(ctmp);
+        timed.sort_by(|x, y| x.1.total_cmp(&y.1));
+        timed
+    }
+}
+
+/// Profiler suffix naming a non-default GEMM plan.
+fn plan_tag(p: GemmPlan) -> String {
+    if p == PLAN_DEFAULT {
+        return String::new();
+    }
+    let mut t = String::from(" [");
+    if p.flip_a {
+        t += "flipA ";
+    }
+    if p.flip_b {
+        t += "flipB ";
+    }
+    if let Some(a) = p.algo {
+        t += &format!("algo{a}");
+    }
+    t.trim_end().to_string() + "]"
+}
+
+/// `cublasGemmAlgo_t` for -1 (default) and 0..=23.
+fn gemm_algo(i: i32) -> blas_sys::cublasGemmAlgo_t {
+    use blas_sys::cublasGemmAlgo_t::*;
+    match i {
+        0 => CUBLAS_GEMM_ALGO0,
+        1 => CUBLAS_GEMM_ALGO1,
+        2 => CUBLAS_GEMM_ALGO2,
+        3 => CUBLAS_GEMM_ALGO3,
+        4 => CUBLAS_GEMM_ALGO4,
+        5 => CUBLAS_GEMM_ALGO5,
+        6 => CUBLAS_GEMM_ALGO6,
+        7 => CUBLAS_GEMM_ALGO7,
+        8 => CUBLAS_GEMM_ALGO8,
+        9 => CUBLAS_GEMM_ALGO9,
+        10 => CUBLAS_GEMM_ALGO10,
+        11 => CUBLAS_GEMM_ALGO11,
+        12 => CUBLAS_GEMM_ALGO12,
+        13 => CUBLAS_GEMM_ALGO13,
+        14 => CUBLAS_GEMM_ALGO14,
+        15 => CUBLAS_GEMM_ALGO15,
+        16 => CUBLAS_GEMM_ALGO16,
+        17 => CUBLAS_GEMM_ALGO17,
+        18 => CUBLAS_GEMM_ALGO18,
+        19 => CUBLAS_GEMM_ALGO19,
+        20 => CUBLAS_GEMM_ALGO20,
+        21 => CUBLAS_GEMM_ALGO21,
+        22 => CUBLAS_GEMM_ALGO22,
+        23 => CUBLAS_GEMM_ALGO23,
+        _ => CUBLAS_GEMM_DFALT,
+    }
+}
+
+/// Profiler key of a GEMM: kind, batch, transposes (row-major view) and shape.
+fn gemm_key(
+    kind: &str,
+    batch: usize,
+    op_a: bool,
+    op_b: bool,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> String {
+    let t = |b: bool| if b { 'T' } else { 'N' };
+    if batch > 1 {
+        format!("{kind} {}{} {batch}x[{m}x{n}x{k}]", t(op_a), t(op_b))
+    } else {
+        format!("{kind} {}{} {m}x{n}x{k}", t(op_a), t(op_b))
+    }
+}
+
 fn nvidia_driver_present() -> bool {
     unsafe {
         // cudarc already loads the driver dynamically; a cheap probe via dlopen.
@@ -376,6 +1072,10 @@ impl Backend for CudaBackend {
 
     fn compute_cap(&self) -> Option<(i32, i32)> {
         Some(self.cc)
+    }
+
+    fn has_kernel(&self, name: &str) -> bool {
+        self.funcs.contains_key(name)
     }
 
     fn supports_bf16(&self) -> bool {
@@ -535,7 +1235,8 @@ impl Backend for CudaBackend {
 
     fn copy_dtod(&self, dst: &Buf, src: &Buf) -> Result<()> {
         self.ctx.bind_to_thread().ok();
-        unsafe {
+        let t = self.kp_begin();
+        let r = unsafe {
             cu_sys::cuMemcpyDtoDAsync_v2(
                 dst.ptr() as cu_sys::CUdeviceptr,
                 src.ptr() as cu_sys::CUdeviceptr,
@@ -544,12 +1245,15 @@ impl Backend for CudaBackend {
             )
             .result()
             .map_err(|e| anyhow!("D2D copy: {e:?}"))
-        }
+        };
+        self.kp_end(t, || "memcpy DtoD".into());
+        r
     }
 
     fn memset_zero(&self, buf: &Buf) -> Result<()> {
         self.ctx.bind_to_thread().ok();
-        unsafe {
+        let t = self.kp_begin();
+        let r = unsafe {
             cu_sys::cuMemsetD8Async(
                 buf.ptr() as cu_sys::CUdeviceptr,
                 0,
@@ -558,13 +1262,30 @@ impl Backend for CudaBackend {
             )
             .result()
             .map_err(|e| anyhow!("memset: {e:?}"))
-        }
+        };
+        self.kp_end(t, || "memset".into());
+        r
     }
 
     fn sync(&self) -> Result<()> {
         self.stream
             .synchronize()
             .map_err(|e| anyhow!("stream synchronize: {e:?}"))
+    }
+
+    fn kprof_take(&self) -> Option<Vec<(String, u64, f64)>> {
+        let kp = self.kprof.as_ref()?;
+        let mut kp = kp.lock().unwrap();
+        Self::kp_resolve(&mut kp);
+        let mut v: Vec<(String, u64, f64)> =
+            kp.acc.drain().map(|(k, (n, ms))| (k, n, ms)).collect();
+        v.sort_by(|a, b| b.2.total_cmp(&a.2));
+        Some(v)
+    }
+
+    fn mem_info_driver(&self) -> (u64, u64) {
+        let (free, total) = self.ctx.mem_get_info().unwrap_or((0, 0));
+        (free as u64, total as u64)
     }
 
     fn mem_info(&self) -> (u64, u64) {
@@ -603,7 +1324,8 @@ impl Backend for CudaBackend {
             }
             ptrs.push(&mut slots[i] as *mut u64 as *mut c_void);
         }
-        unsafe {
+        let t = self.kp_begin();
+        let r = unsafe {
             cu_sys::cuLaunchKernel(
                 func.cu_function(),
                 grid.0,
@@ -619,7 +1341,18 @@ impl Backend for CudaBackend {
             )
             .result()
             .map_err(|e| anyhow!("cuLaunchKernel {name}: {e:?}"))
-        }
+        };
+        self.kp_end(t, || {
+            if self.kprof_shapes {
+                format!(
+                    "{name} <{}x{}x{},{}x{}x{}>",
+                    grid.0, grid.1, grid.2, block.0, block.1, block.2
+                )
+            } else {
+                name.to_string()
+            }
+        });
+        r
     }
 
     fn gemm_ld(
@@ -638,36 +1371,27 @@ impl Backend for CudaBackend {
         c: &Buf,
         ldc: usize,
     ) -> Result<()> {
-        // Row-major inputs viewed as column-major: C^T[n,m] = op(B)^T * op(A)^T.
-        let transa = if op_b {
-            blas_sys::cublasOperation_t::CUBLAS_OP_T
-        } else {
-            blas_sys::cublasOperation_t::CUBLAS_OP_N
+        let key = GemmKey {
+            batch: 1,
+            op_a,
+            op_b,
+            m,
+            n,
+            k,
+            lda,
+            ldb,
+            ldc,
+            sa: 0,
+            sb: 0,
+            sc: 0,
         };
-        let transb = if op_a {
-            blas_sys::cublasOperation_t::CUBLAS_OP_T
-        } else {
-            blas_sys::cublasOperation_t::CUBLAS_OP_N
-        };
-        let st = unsafe {
-            blas_sys::cublasSgemm_v2(
-                *self.blas.handle(),
-                transa,
-                transb,
-                n as i32,
-                m as i32,
-                k as i32,
-                &alpha,
-                b.ptr() as *const f32,
-                ldb as i32,
-                a.ptr() as *const f32,
-                lda as i32,
-                &beta,
-                c.ptr() as *mut f32,
-                ldc as i32,
-            )
-        };
-        self.check(st)
+        let t = self.kp_begin();
+        let r = self.f32_gemm(&key, alpha, a.ptr(), b.ptr(), beta, c.ptr());
+        let plan = *r.as_ref().unwrap_or(&PLAN_DEFAULT);
+        self.kp_end(t, || {
+            gemm_key("sgemm", 1, op_a, op_b, m, n, k) + &plan_tag(plan)
+        });
+        r.map(|_| ())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -691,38 +1415,26 @@ impl Backend for CudaBackend {
         ldc: usize,
         stride_c: usize,
     ) -> Result<()> {
-        let transa = if op_b {
-            blas_sys::cublasOperation_t::CUBLAS_OP_T
-        } else {
-            blas_sys::cublasOperation_t::CUBLAS_OP_N
+        let key = GemmKey {
+            batch,
+            op_a,
+            op_b,
+            m,
+            n,
+            k,
+            lda,
+            ldb,
+            ldc,
+            sa: stride_a,
+            sb: stride_b,
+            sc: stride_c,
         };
-        let transb = if op_a {
-            blas_sys::cublasOperation_t::CUBLAS_OP_T
-        } else {
-            blas_sys::cublasOperation_t::CUBLAS_OP_N
-        };
-        let st = unsafe {
-            blas_sys::cublasSgemmStridedBatched(
-                *self.blas.handle(),
-                transa,
-                transb,
-                n as i32,
-                m as i32,
-                k as i32,
-                &alpha,
-                b.ptr() as *const f32,
-                ldb as i32,
-                stride_b as i64,
-                a.ptr() as *const f32,
-                lda as i32,
-                stride_a as i64,
-                &beta,
-                c.ptr() as *mut f32,
-                ldc as i32,
-                stride_c as i64,
-                batch as i32,
-            )
-        };
-        self.check(st)
+        let t = self.kp_begin();
+        let r = self.f32_gemm(&key, alpha, a.ptr(), b.ptr(), beta, c.ptr());
+        let plan = *r.as_ref().unwrap_or(&PLAN_DEFAULT);
+        self.kp_end(t, || {
+            gemm_key("sgemm_batched", batch, op_a, op_b, m, n, k) + &plan_tag(plan)
+        });
+        r.map(|_| ())
     }
 }
