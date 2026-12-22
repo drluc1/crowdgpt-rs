@@ -13,7 +13,7 @@ use crate::params::{FlatSafetensors, P};
 use crate::v17::*;
 
 pub(crate) fn grid_for(n: usize) -> u32 {
-    (n.div_ceil(256).max(1)).min(4096) as u32
+    n.div_ceil(256).clamp(1, 4096) as u32
 }
 
 pub(crate) fn i32a(v: i32) -> Arg {
@@ -83,16 +83,15 @@ pub(crate) fn k_scale(dev: &Device, x: &Buf, n: usize, s: f32) -> Result<()> {
     )
 }
 
-pub(crate) fn k_scale_scalar_buf(dev: &Device, x: &Buf, s: &Buf, n: usize) -> Result<()> {
-    dev.launch(
-        "k_scale_vec",
-        (grid_for(n), 1, 1),
-        (256, 1, 1),
-        &[Arg::buf(x), Arg::buf(s), Arg::I64(n as i64)],
-    )
-}
-
-pub(crate) fn k_lincomb(dev: &Device, out: &Buf, a: &Buf, b: &Buf, sa: f32, sb: f32, n: usize) -> Result<()> {
+pub(crate) fn k_lincomb(
+    dev: &Device,
+    out: &Buf,
+    a: &Buf,
+    b: &Buf,
+    sa: f32,
+    sb: f32,
+    n: usize,
+) -> Result<()> {
     dev.launch(
         "k_lincomb",
         (grid_for(n), 1, 1),
@@ -117,33 +116,14 @@ pub(crate) fn k_mul_out(dev: &Device, out: &Buf, a: &Buf, b: &Buf, n: usize) -> 
     )
 }
 
-pub(crate) fn k_mul_inplace(dev: &Device, a: &Buf, b: &Buf, n: usize) -> Result<()> {
-    dev.launch(
-        "k_mul_inplace",
-        (grid_for(n), 1, 1),
-        (256, 1, 1),
-        &[Arg::buf(a), Arg::buf(b), Arg::I64(n as i64)],
-    )
-}
-
 pub(crate) fn k_silu_fwd(dev: &Device, out: &Buf, x: &Buf, n: usize, rnd: bool) -> Result<()> {
     dev.launch(
         "k_silu_fwd",
         (grid_for(n), 1, 1),
         (256, 1, 1),
-        &[Arg::buf(out), Arg::buf(x), Arg::I64(n as i64), i32a(rnd as i32)],
-    )
-}
-
-pub(crate) fn k_silu_bwd(dev: &Device, dx: &Buf, x: &Buf, dy: &Buf, n: usize, rnd: bool) -> Result<()> {
-    dev.launch(
-        "k_silu_bwd",
-        (grid_for(n), 1, 1),
-        (256, 1, 1),
         &[
-            Arg::buf(dx),
+            Arg::buf(out),
             Arg::buf(x),
-            Arg::buf(dy),
             Arg::I64(n as i64),
             i32a(rnd as i32),
         ],
@@ -155,16 +135,12 @@ pub(crate) fn k_sigmoid_fwd(dev: &Device, out: &Buf, x: &Buf, n: usize, rnd: boo
         "k_sigmoid_fwd",
         (grid_for(n), 1, 1),
         (256, 1, 1),
-        &[Arg::buf(out), Arg::buf(x), Arg::I64(n as i64), i32a(rnd as i32)],
-    )
-}
-
-pub(crate) fn k_exp_vec(dev: &Device, out: &Buf, x: &Buf, n: usize) -> Result<()> {
-    dev.launch(
-        "k_exp_vec",
-        (grid_for(n), 1, 1),
-        (256, 1, 1),
-        &[Arg::buf(out), Arg::buf(x), Arg::I64(n as i64)],
+        &[
+            Arg::buf(out),
+            Arg::buf(x),
+            Arg::I64(n as i64),
+            i32a(rnd as i32),
+        ],
     )
 }
 
@@ -387,7 +363,13 @@ pub(crate) fn k_rope_bwd(
     )
 }
 
-pub(crate) fn k_unit_lower_inv(dev: &Device, out: &Buf, a: &Buf, nbatch: usize, n: usize) -> Result<()> {
+pub(crate) fn k_unit_lower_inv(
+    dev: &Device,
+    out: &Buf,
+    a: &Buf,
+    nbatch: usize,
+    n: usize,
+) -> Result<()> {
     dev.launch(
         "k_unit_lower_inv",
         (nbatch as u32, 1, 1),
@@ -406,9 +388,9 @@ pub struct V17Scratch {
     pub ln_b: Buf,
     pub rstd_a: Buf,
     pub rstd_b: Buf,
-    pub q: Buf,      // head-major q
-    pub k: Buf,      // head-major k
-    pub v: Buf,      // head-major v (raw)
+    pub q: Buf, // head-major q
+    pub k: Buf, // head-major k
+    pub v: Buf, // head-major v (raw)
     pub k_exp: Buf,
     pub v_exp: Buf,
     pub o: Buf,
@@ -442,9 +424,9 @@ pub struct V17Scratch {
     pub wte_bf16: Option<Buf>,
     pub wte_bf16_valid: bool,
     pub qk_rstd: Buf,
-    pub dx: Buf,      // [nt, d] general grad scratch
+    pub dx: Buf, // [nt, d] general grad scratch
     pub dx2: Buf,
-    pub dv_mix: Buf,  // [nt, kv_dim]
+    pub dv_mix: Buf, // [nt, kv_dim]
 }
 
 impl V17Scratch {
@@ -461,7 +443,7 @@ impl V17Scratch {
         let cos = dev.clone_htod(&precompute_cos_v17(t, hd, cfg.rope_theta))?;
         let sin = dev.clone_htod(&precompute_sin_v17(t, hd, cfg.rope_theta))?;
         // bf16 linear_bwd keeps the rounded weight and its dW side by side: 2 * n * k.
-        let tmp_w_len = (cfg.vocab.min(8192).max(1) * d).max(2 * mlp * d);
+        let tmp_w_len = (cfg.vocab.clamp(1, 8192) * d).max(2 * mlp * d);
         Ok(Self {
             ln_a: dev.alloc(nt * d)?,
             ln_b: dev.alloc(nt * d)?,
@@ -622,7 +604,15 @@ pub(crate) fn linear_bwd(
 }
 
 /// `[B*T, H*Dh]` -> `[B, H, T, Dh]` (flat layout, elementwise copy).
-pub(crate) fn flat_to_heads(dev: &Device, out: &Buf, inp: &Buf, b: usize, t: usize, h: usize, dh: usize) -> Result<()> {
+pub(crate) fn flat_to_heads(
+    dev: &Device,
+    out: &Buf,
+    inp: &Buf,
+    b: usize,
+    t: usize,
+    h: usize,
+    dh: usize,
+) -> Result<()> {
     dev.launch(
         "k_flat_to_oh",
         ((b * t) as u32, 1, 1),
@@ -723,7 +713,20 @@ pub(crate) fn attention_forward(
         let v_pref = v.slice(0..kv_len);
         {
             let sv = s.slice(0..sz);
-            dev.bgemm_nt(bh, qs, e, dh, scale, &q_chunk, t * dh, &k_pref, t * dh, 0.0, &sv, qs * e)?;
+            dev.bgemm_nt(
+                bh,
+                qs,
+                e,
+                dh,
+                scale,
+                &q_chunk,
+                t * dh,
+                &k_pref,
+                t * dh,
+                0.0,
+                &sv,
+                qs * e,
+            )?;
             dev.launch(
                 "k_softmax_causal",
                 ((bh * qs) as u32, 1, 1),
@@ -740,7 +743,20 @@ pub(crate) fn attention_forward(
         {
             let p = s.slice(0..sz);
             let ov = o.slice(i0 * dh..i0 * dh + q_len);
-            dev.bgemm_nn(bh, qs, dh, e, 1.0, &p, qs * e, &v_pref, t * dh, 0.0, &ov, t * dh)?;
+            dev.bgemm_nn(
+                bh,
+                qs,
+                dh,
+                e,
+                1.0,
+                &p,
+                qs * e,
+                &v_pref,
+                t * dh,
+                0.0,
+                &ov,
+                t * dh,
+            )?;
         }
         i0 += qs_max;
     }
@@ -785,7 +801,20 @@ pub(crate) fn attention_backward(
         let do_chunk = do_.slice(i0 * dh..i0 * dh + q_len);
         {
             let sv = s.slice(0..sz);
-            dev.bgemm_nt(bh, qs, e, dh, scale, &q_chunk, t * dh, &k_pref, t * dh, 0.0, &sv, qs * e)?;
+            dev.bgemm_nt(
+                bh,
+                qs,
+                e,
+                dh,
+                scale,
+                &q_chunk,
+                t * dh,
+                &k_pref,
+                t * dh,
+                0.0,
+                &sv,
+                qs * e,
+            )?;
             dev.launch(
                 "k_softmax_causal",
                 ((bh * qs) as u32, 1, 1),
@@ -802,7 +831,20 @@ pub(crate) fn attention_backward(
         let p = s.slice(0..sz);
         {
             let dpv = dp.slice(0..sz);
-            dev.bgemm_nt(bh, qs, e, dh, 1.0, &do_chunk, t * dh, &v_pref, t * dh, 0.0, &dpv, qs * e)?;
+            dev.bgemm_nt(
+                bh,
+                qs,
+                e,
+                dh,
+                1.0,
+                &do_chunk,
+                t * dh,
+                &v_pref,
+                t * dh,
+                0.0,
+                &dpv,
+                qs * e,
+            )?;
             dev.launch(
                 "k_softmax_causal_bwd",
                 ((bh * qs) as u32, 1, 1),
@@ -821,15 +863,54 @@ pub(crate) fn attention_backward(
         let ds = dp.slice(0..sz);
         {
             let dqv = dq.slice(i0 * dh..i0 * dh + q_len);
-            dev.bgemm_nn(bh, qs, dh, e, 1.0, &ds, qs * e, &k_pref, t * dh, 0.0, &dqv, t * dh)?;
+            dev.bgemm_nn(
+                bh,
+                qs,
+                dh,
+                e,
+                1.0,
+                &ds,
+                qs * e,
+                &k_pref,
+                t * dh,
+                0.0,
+                &dqv,
+                t * dh,
+            )?;
         }
         {
             let dkv = dk.slice(0..kv_len);
-            dev.bgemm_tn(bh, e, dh, qs, 1.0, &ds, qs * e, &q_chunk, t * dh, 1.0, &dkv, t * dh)?;
+            dev.bgemm_tn(
+                bh,
+                e,
+                dh,
+                qs,
+                1.0,
+                &ds,
+                qs * e,
+                &q_chunk,
+                t * dh,
+                1.0,
+                &dkv,
+                t * dh,
+            )?;
         }
         {
             let dvv = dv.slice(0..kv_len);
-            dev.bgemm_tn(bh, e, dh, qs, 1.0, &p, qs * e, &do_chunk, t * dh, 1.0, &dvv, t * dh)?;
+            dev.bgemm_tn(
+                bh,
+                e,
+                dh,
+                qs,
+                1.0,
+                &p,
+                qs * e,
+                &do_chunk,
+                t * dh,
+                1.0,
+                &dvv,
+                t * dh,
+            )?;
         }
         i0 += qs_max;
     }
@@ -869,7 +950,6 @@ pub(crate) fn k_reduce_heads_hm(
 /// Forward of one GQA block. Returns v_raw if `return_v` (stored in `v0_out`),
 /// otherwise writes into scratch. Leaves the post-MLP output in `x_out`.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn gqa_block_forward(
     dev: &Device,
     cfg: &V17Config,
@@ -895,26 +975,100 @@ pub(crate) fn gqa_block_forward(
     let kvd = cfg.kv_dim();
     let rmode = if bf16 { 2 } else { 0 };
 
-    k_rmsnorm_fwd(dev, &sc.ln_a, &sc.rstd_a, x_in, &bo.norm1_w.slice(w), film_a, nt, d, cfg.rms_eps, rmode)?;
+    k_rmsnorm_fwd(
+        dev,
+        &sc.ln_a,
+        &sc.rstd_a,
+        x_in,
+        &bo.norm1_w.slice(w),
+        film_a,
+        nt,
+        d,
+        cfg.rms_eps,
+        rmode,
+    )?;
     // Note: in bf16 mode, linear input is the bf16-rounded RMSNorm output. Our rmode=2
     // already bf16-rounded normalized*weight. x_bf16=true.
-    linear_fwd(dev, &sc.ln_a, nt, d, &bo.q_w.unwrap().slice(w), qd, &sc.t1, &sc.tmp_g, &sc.tmp_w, bf16, bf16, true)?;
+    linear_fwd(
+        dev,
+        &sc.ln_a,
+        nt,
+        d,
+        &bo.q_w.unwrap().slice(w),
+        qd,
+        &sc.t1,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        bf16,
+        true,
+    )?;
     flat_to_heads(dev, &sc.q, &sc.t1, b, t, nh, hd)?;
-    linear_fwd(dev, &sc.ln_a, nt, d, &bo.k_w.unwrap().slice(w), kvd, &sc.t1, &sc.tmp_g, &sc.tmp_w, bf16, bf16, true)?;
+    linear_fwd(
+        dev,
+        &sc.ln_a,
+        nt,
+        d,
+        &bo.k_w.unwrap().slice(w),
+        kvd,
+        &sc.t1,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        bf16,
+        true,
+    )?;
     flat_to_heads(dev, &sc.k, &sc.t1, b, t, nkv, hd)?;
-    linear_fwd(dev, &sc.ln_a, nt, d, &bo.v_w.unwrap().slice(w), kvd, &sc.t1, &sc.tmp_g, &sc.tmp_w, bf16, bf16, true)?;
+    linear_fwd(
+        dev,
+        &sc.ln_a,
+        nt,
+        d,
+        &bo.v_w.unwrap().slice(w),
+        kvd,
+        &sc.t1,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        bf16,
+        true,
+    )?;
     flat_to_heads(dev, &sc.v, &sc.t1, b, t, nkv, hd)?;
     if bo.has_qk_norm {
         let rows = b * nh * t;
         let rows_k = b * nkv * t;
         let rstd_q = sc.qk_rstd.slice(0..rows);
         let rstd_k = sc.qk_rstd.slice(rows..rows + rows_k);
-        k_rmsnorm_fwd(dev, &sc.q, &rstd_q, &sc.q, &bo.q_norm.unwrap().slice(w), None, rows, hd, cfg.rms_eps, rmode)?;
-        k_rmsnorm_fwd(dev, &sc.k, &rstd_k, &sc.k, &bo.k_norm.unwrap().slice(w), None, rows_k, hd, cfg.rms_eps, rmode)?;
+        k_rmsnorm_fwd(
+            dev,
+            &sc.q,
+            &rstd_q,
+            &sc.q,
+            &bo.q_norm.unwrap().slice(w),
+            None,
+            rows,
+            hd,
+            cfg.rms_eps,
+            rmode,
+        )?;
+        k_rmsnorm_fwd(
+            dev,
+            &sc.k,
+            &rstd_k,
+            &sc.k,
+            &bo.k_norm.unwrap().slice(w),
+            None,
+            rows_k,
+            hd,
+            cfg.rms_eps,
+            rmode,
+        )?;
     }
     k_rope_fwd(dev, &sc.dq, &sc.q, &sc.cos, &sc.sin, b, t, nh, hd, bf16)?;
     k_copy(dev, &sc.q, &sc.dq, nt * qd)?;
-    k_rope_fwd(dev, &sc.dk_exp, &sc.k, &sc.cos, &sc.sin, b, t, nkv, hd, bf16)?;
+    k_rope_fwd(
+        dev, &sc.dk_exp, &sc.k, &sc.cos, &sc.sin, b, t, nkv, hd, bf16,
+    )?;
     k_copy(dev, &sc.k, &sc.dk_exp, nt * kvd)?;
     if let Some(v0o) = v0_out {
         k_copy(dev, v0o, &sc.v, nt * kvd)?;
@@ -924,21 +1078,95 @@ pub(crate) fn gqa_block_forward(
         let ap = bo.v_res_alpha.unwrap();
         let a = dev.clone_dtoh(&ap.slice(w))?;
         let lam = 1.0f32 / (1.0f32 + (-a[0]).exp());
-        k_vres_mix_fwd_kernel(dev, &sc.dv_mix, &sc.v, v0_in.unwrap(), lam, true, bf16, nt * kvd)?;
+        k_vres_mix_fwd_kernel(
+            dev,
+            &sc.dv_mix,
+            &sc.v,
+            v0_in.unwrap(),
+            lam,
+            true,
+            bf16,
+            nt * kvd,
+        )?;
     } else {
         k_copy(dev, &sc.dv_mix, &sc.v, nt * kvd)?;
     }
     expand_kv_hm(dev, &sc.k_exp, &sc.k, b, t, nkv, nh, hd, cfg.n_rep())?;
     expand_kv_hm(dev, &sc.v_exp, &sc.dv_mix, b, t, nkv, nh, hd, cfg.n_rep())?;
-    attention_forward(dev, &sc.q, &sc.k_exp, &sc.v_exp, &sc.o, &sc.scores, b, t, nh, hd)?;
+    attention_forward(
+        dev, &sc.q, &sc.k_exp, &sc.v_exp, &sc.o, &sc.scores, b, t, nh, hd,
+    )?;
     heads_to_flat(dev, &sc.o_flat, &sc.o, b, t, nh, hd, bf16)?;
-    linear_fwd(dev, &sc.o_flat, nt, qd, &bo.o_w.unwrap().slice(w), d, &sc.x1, &sc.tmp_g, &sc.tmp_w, bf16, true, true)?;
+    linear_fwd(
+        dev,
+        &sc.o_flat,
+        nt,
+        qd,
+        &bo.o_w.unwrap().slice(w),
+        d,
+        &sc.x1,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        true,
+        true,
+    )?;
     k_add_inplace(dev, &sc.x1, x_in, nt * d)?;
-    k_rmsnorm_fwd(dev, &sc.ln_b, &sc.rstd_b, &sc.x1, &bo.norm2_w.slice(w), film_m, nt, d, cfg.rms_eps, rmode)?;
-    linear_fwd(dev, &sc.ln_b, nt, d, &bo.gate_w.slice(w), cfg.mlp_hidden, &sc.u1, &sc.tmp_g, &sc.tmp_w, bf16, bf16, true)?;
-    linear_fwd(dev, &sc.ln_b, nt, d, &bo.up_w.slice(w), cfg.mlp_hidden, &sc.u2, &sc.tmp_g, &sc.tmp_w, bf16, bf16, true)?;
+    k_rmsnorm_fwd(
+        dev,
+        &sc.ln_b,
+        &sc.rstd_b,
+        &sc.x1,
+        &bo.norm2_w.slice(w),
+        film_m,
+        nt,
+        d,
+        cfg.rms_eps,
+        rmode,
+    )?;
+    linear_fwd(
+        dev,
+        &sc.ln_b,
+        nt,
+        d,
+        &bo.gate_w.slice(w),
+        cfg.mlp_hidden,
+        &sc.u1,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        bf16,
+        true,
+    )?;
+    linear_fwd(
+        dev,
+        &sc.ln_b,
+        nt,
+        d,
+        &bo.up_w.slice(w),
+        cfg.mlp_hidden,
+        &sc.u2,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        bf16,
+        true,
+    )?;
     swiglu_fwd(dev, &sc.z, &sc.u1, &sc.u2, nt * cfg.mlp_hidden, bf16)?;
-    linear_fwd(dev, &sc.z, nt, cfg.mlp_hidden, &bo.down_w.slice(w), d, x_out, &sc.tmp_g, &sc.tmp_w, bf16, true, true)?;
+    linear_fwd(
+        dev,
+        &sc.z,
+        nt,
+        cfg.mlp_hidden,
+        &bo.down_w.slice(w),
+        d,
+        x_out,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        true,
+        true,
+    )?;
     k_add_inplace(dev, x_out, &sc.x1, nt * d)?;
     Ok(())
 }
@@ -971,7 +1199,14 @@ pub(crate) fn k_vres_mix_fwd_kernel(
     )
 }
 
-pub(crate) fn swiglu_fwd(dev: &Device, out: &Buf, w1: &Buf, w2: &Buf, n: usize, rnd: bool) -> Result<()> {
+pub(crate) fn swiglu_fwd(
+    dev: &Device,
+    out: &Buf,
+    w1: &Buf,
+    w2: &Buf,
+    n: usize,
+    rnd: bool,
+) -> Result<()> {
     dev.launch(
         "k_swiglu_fwd",
         (grid_for(n), 1, 1),
@@ -986,7 +1221,14 @@ pub(crate) fn swiglu_fwd(dev: &Device, out: &Buf, w1: &Buf, w2: &Buf, n: usize, 
     )
 }
 
-pub(crate) fn swiglu_bwd(dev: &Device, w1: &Buf, w2: &Buf, da: &Buf, n: usize, rnd: bool) -> Result<()> {
+pub(crate) fn swiglu_bwd(
+    dev: &Device,
+    w1: &Buf,
+    w2: &Buf,
+    da: &Buf,
+    n: usize,
+    rnd: bool,
+) -> Result<()> {
     dev.launch(
         "k_swiglu_bwd",
         (grid_for(n), 1, 1),
@@ -1001,36 +1243,66 @@ pub(crate) fn swiglu_bwd(dev: &Device, w1: &Buf, w2: &Buf, da: &Buf, n: usize, r
     )
 }
 
-
-
-pub fn k_mul_out2(dev: &Device, out: &Buf, a: &Buf, b: &Buf, n: usize) -> Result<()> {
-    k_mul_out(dev, out, a, b, n)
-}
-
-/// L2-normalize x into `out` and store the true L2 norm per row in `norm`.
-pub fn k_l2norm_bwd_normed(
-    dev: &Device, dx: &Buf, dout: &Buf, x: &Buf, norm: &Buf, rows: usize, d: usize,
-    accum: bool,
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bgemm_nt(
+    dev: &Device,
+    batch: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    a: &Buf,
+    sa: usize,
+    b: &Buf,
+    sb: usize,
+    beta: f32,
+    c: &Buf,
+    sc: usize,
 ) -> Result<()> {
-    k_l2norm_bwd_dx(dev, dx, dout, x, norm, rows, d, accum)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn bgemm_nt(dev: &Device, batch: usize, m: usize, n: usize, k: usize, alpha: f32,
-            a: &Buf, sa: usize, b: &Buf, sb: usize, beta: f32, c: &Buf, sc: usize) -> Result<()> {
-    dev.bgemm(batch, false, true, m, n, k, alpha, a, sa, b, sb, beta, c, sc)
+    dev.bgemm(
+        batch, false, true, m, n, k, alpha, a, sa, b, sb, beta, c, sc,
+    )
 }
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn bgemm_nn(dev: &Device, batch: usize, m: usize, n: usize, k: usize, alpha: f32,
-            a: &Buf, sa: usize, b: &Buf, sb: usize, beta: f32, c: &Buf, sc: usize) -> Result<()> {
-    dev.bgemm(batch, false, false, m, n, k, alpha, a, sa, b, sb, beta, c, sc)
+pub(crate) fn bgemm_nn(
+    dev: &Device,
+    batch: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    a: &Buf,
+    sa: usize,
+    b: &Buf,
+    sb: usize,
+    beta: f32,
+    c: &Buf,
+    sc: usize,
+) -> Result<()> {
+    dev.bgemm(
+        batch, false, false, m, n, k, alpha, a, sa, b, sb, beta, c, sc,
+    )
 }
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn bgemm_tn(dev: &Device, batch: usize, m: usize, n: usize, k: usize, alpha: f32,
-            a: &Buf, sa: usize, b: &Buf, sb: usize, beta: f32, c: &Buf, sc: usize) -> Result<()> {
-    dev.bgemm(batch, true, false, m, n, k, alpha, a, sa, b, sb, beta, c, sc)
+pub(crate) fn bgemm_tn(
+    dev: &Device,
+    batch: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    a: &Buf,
+    sa: usize,
+    b: &Buf,
+    sb: usize,
+    beta: f32,
+    c: &Buf,
+    sc: usize,
+) -> Result<()> {
+    dev.bgemm(
+        batch, true, false, m, n, k, alpha, a, sa, b, sb, beta, c, sc,
+    )
 }
-
 
 // ---------------------------------------------------------------------------
 // High-level v1.7 engine
@@ -1085,8 +1357,6 @@ pub struct V17Engine {
     /// Buffers for gradient flows.
     pub grad_a: Buf,
     pub grad_b: Buf,
-    /// Adaptive attention query-tile size (unused placeholder).
-    pub attn_qs: usize,
     /// Per loop `lp >= 1`: the previous loop's output, the pre-norm mix
     /// `alpha * prev + (1 - alpha) * x_entry`, and the loop-norm rstd.
     pub loop_prev: Vec<Buf>,
@@ -1116,7 +1386,14 @@ pub struct V17Engine {
     pub prof: V17Prof,
 }
 
-fn k_embed_bwd_kernel(dev: &Device, dx: &Buf, gwte: &Buf, idx: &Buf, nt: usize, d: usize) -> Result<()> {
+fn k_embed_bwd_kernel(
+    dev: &Device,
+    dx: &Buf,
+    gwte: &Buf,
+    idx: &Buf,
+    nt: usize,
+    d: usize,
+) -> Result<()> {
     dev.launch(
         "k_embed_bwd",
         (nt as u32, 1, 1),
@@ -1131,7 +1408,14 @@ fn k_embed_bwd_kernel(dev: &Device, dx: &Buf, gwte: &Buf, idx: &Buf, nt: usize, 
     )
 }
 
-fn k_embed_gather_kernel(dev: &Device, out: &Buf, wte: &Buf, idx: &Buf, nt: usize, d: usize) -> Result<()> {
+fn k_embed_gather_kernel(
+    dev: &Device,
+    out: &Buf,
+    wte: &Buf,
+    idx: &Buf,
+    nt: usize,
+    d: usize,
+) -> Result<()> {
     dev.launch(
         "k_emb_gather",
         (nt as u32, 1, 1),
@@ -1146,7 +1430,14 @@ fn k_embed_gather_kernel(dev: &Device, out: &Buf, wte: &Buf, idx: &Buf, nt: usiz
     )
 }
 
-fn k_add_rows_bias_round(dev: &Device, y: &Buf, bias: &Buf, rows: usize, n: usize, rnd: bool) -> Result<()> {
+fn k_add_rows_bias_round(
+    dev: &Device,
+    y: &Buf,
+    bias: &Buf,
+    rows: usize,
+    n: usize,
+    rnd: bool,
+) -> Result<()> {
     dev.launch(
         "k_bias_add_round",
         (rows as u32, 1, 1),
@@ -1228,14 +1519,14 @@ fn linear_bwd_bias(
         k_copy_round(dev, &gy_tmp, grad_y, m * n)?;
         k_sum_rows_kernel(dev, grad_b, &gy_tmp, m, n)?;
         linear_bwd(
-            dev, grad_y, m, x, k, w, n, grad_w, dx_buf, dx_accum, tmp_g, tmp_x, tmp_w, bf16,
-            false, x_bf16,
+            dev, grad_y, m, x, k, w, n, grad_w, dx_buf, dx_accum, tmp_g, tmp_x, tmp_w, bf16, false,
+            x_bf16,
         )
     } else {
         k_sum_rows_kernel(dev, grad_b, grad_y, m, n)?;
         linear_bwd(
-            dev, grad_y, m, x, k, w, n, grad_w, dx_buf, dx_accum, tmp_g, tmp_x, tmp_w, bf16,
-            false, x_bf16,
+            dev, grad_y, m, x, k, w, n, grad_w, dx_buf, dx_accum, tmp_g, tmp_x, tmp_w, bf16, false,
+            x_bf16,
         )
     }
 }
@@ -1293,7 +1584,18 @@ impl V17Engine {
             }
             None => (Vec::new(), false),
         };
-        Self::from_loaded(dev, cfg, offs, w_host, engram_table, use_engram, batch, seq, seed, precision)
+        Self::from_loaded(
+            dev,
+            cfg,
+            offs,
+            w_host,
+            engram_table,
+            use_engram,
+            batch,
+            seq,
+            seed,
+            precision,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1359,10 +1661,10 @@ impl V17Engine {
         if precision == Precision::Bf16 {
             let need_gb = (cfg.vocab * d * 4) as f64 / 1024.0f64.powi(3);
             let (free_gb, _) = dev.mem_info_gb();
-            if free_gb > need_gb + 1.5 {
-                if let Ok(b) = dev.alloc(cfg.vocab * d) {
-                    sc.wte_bf16 = Some(b);
-                }
+            if free_gb > need_gb + 1.5
+                && let Ok(b) = dev.alloc(cfg.vocab * d)
+            {
+                sc.wte_bf16 = Some(b);
             }
         }
         Ok(Self {
@@ -1406,7 +1708,6 @@ impl V17Engine {
             rng: seed.max(1),
             grad_a,
             grad_b,
-            attn_qs: 256,
             loop_prev,
             loop_mix,
             loop_rstd,
@@ -1423,7 +1724,7 @@ impl V17Engine {
             engram_gate_tanh: 0.0,
             grad_in_norms: Vec::new(),
             last_ce: f32::NAN,
-            prof: V17Prof::new(std::env::var_os("CROWDGPT_V17_PROF").is_some()),
+            prof: V17Prof::new(crate::env_flag("CROWDGPT_V17_PROF")),
         })
     }
 
@@ -1451,11 +1752,7 @@ impl V17Engine {
     }
 }
 
-impl V17Config {
-    fn hidden_proj_len(&self) -> usize {
-        self.dim * 2 * self.dim
-    }
-}
+impl V17Config {}
 
 pub fn upload_f32(dev: &Device, w_host: &[f32]) -> Result<Buf> {
     let n = w_host.len();
@@ -1510,8 +1807,7 @@ impl V17Engine {
             let v0_out = if return_v { Some(&v0_buf) } else { None };
             let sc = &mut self.sc;
             gqa_block_forward(
-                &dev, &cfg, bo, &w, sc, &xin, &xout, b, t, bf16,
-                None, None, v0_in, v0_out,
+                &dev, &cfg, bo, &w, sc, &xin, &xout, b, t, bf16, None, None, v0_in, v0_out,
             )?;
             eff_idx += 1;
             if i == eng_layer_idx && has_engram {
@@ -1521,12 +1817,30 @@ impl V17Engine {
                 let proj_out = self.eng_out.slice(0..nt * d);
                 self.eng_rows = engram_gather(&dev, &cfg, &self.engram_table, &e_buf, x, b, t)?;
                 k_rmsnorm_fwd(
-                    &dev, &en_buf, &e_rstd, &e_buf, &offs.engram_norm.unwrap().slice(&w),
-                    None, nt, cfg.engram_dim, cfg.rms_eps, if bf16 { 2 } else { 0 },
+                    &dev,
+                    &en_buf,
+                    &e_rstd,
+                    &e_buf,
+                    &offs.engram_norm.unwrap().slice(&w),
+                    None,
+                    nt,
+                    cfg.engram_dim,
+                    cfg.rms_eps,
+                    if bf16 { 2 } else { 0 },
                 )?;
                 linear_fwd(
-                    &dev, &en_buf, nt, cfg.engram_dim, &offs.engram_proj.unwrap().slice(&w),
-                    d, &proj_out, &sc_tmp_g(&self.sc), &sc_tmp_w(&self.sc), bf16, bf16, true,
+                    &dev,
+                    &en_buf,
+                    nt,
+                    cfg.engram_dim,
+                    &offs.engram_proj.unwrap().slice(&w),
+                    d,
+                    &proj_out,
+                    &sc_tmp_g(&self.sc),
+                    &sc_tmp_w(&self.sc),
+                    bf16,
+                    bf16,
+                    true,
                 )?;
                 let gate = offs.engram_gate.unwrap().slice(&w);
                 let gv = dev.clone_dtoh(&gate)?;
@@ -1556,8 +1870,16 @@ impl V17Engine {
                 k_lincomb(&dev, &mixed, &prev, &x_entry_v, alpha, 1.0 - alpha, nt * d)?;
                 let rstd = self.loop_rstd[lp].slice(0..nt);
                 k_rmsnorm_fwd(
-                    &dev, &lp_x, &rstd, &mixed, &offs.loop_norm_w.slice(&w),
-                    None, nt, d, cfg.rms_eps, if bf16 { 2 } else { 0 },
+                    &dev,
+                    &lp_x,
+                    &rstd,
+                    &mixed,
+                    &offs.loop_norm_w.slice(&w),
+                    None,
+                    nt,
+                    d,
+                    cfg.rms_eps,
+                    if bf16 { 2 } else { 0 },
                 )?;
             }
             // x += loop_emb[lp]
@@ -1567,7 +1889,12 @@ impl V17Engine {
                 "k_add_row_broadcast",
                 (nt as u32, 1, 1),
                 (256, 1, 1),
-                &[Arg::buf(&lp_x), Arg::buf(&le_buf), i32a(nt as i32), i32a(d as i32)],
+                &[
+                    Arg::buf(&lp_x),
+                    Arg::buf(&le_buf),
+                    i32a(nt as i32),
+                    i32a(d as i32),
+                ],
             )?;
             for ci in 0..cfg.num_core {
                 let bo = &offs.core[ci];
@@ -1584,13 +1911,29 @@ impl V17Engine {
                     )?;
                 } else {
                     let v0_buf = self.v0.slice(0..nt * cfg.kv_dim());
-                    let v0_in = if cfg.use_value_residual { Some(&v0_buf) } else { None };
+                    let v0_in = if cfg.use_value_residual {
+                        Some(&v0_buf)
+                    } else {
+                        None
+                    };
                     let fa = loop_film(&offs, bo, &w, lp);
                     let fm = loop_film_mlp(&offs, bo, &w, lp);
                     let sc = &mut self.sc;
                     gqa_block_forward(
-                        &dev, &cfg, bo, &w, sc, &xin, &xout, b, t, bf16,
-                        fa.as_ref(), fm.as_ref(), v0_in, None,
+                        &dev,
+                        &cfg,
+                        bo,
+                        &w,
+                        sc,
+                        &xin,
+                        &xout,
+                        b,
+                        t,
+                        bf16,
+                        fa.as_ref(),
+                        fm.as_ref(),
+                        v0_in,
+                        None,
                     )?;
                 }
                 eff_idx += 1;
@@ -1603,30 +1946,41 @@ impl V17Engine {
             let xin = self.ckpt[eff_idx].slice(0..nt * d);
             let xout = self.ckpt[eff_idx + 1].slice(0..nt * d);
             let v0_buf = self.v0.slice(0..nt * cfg.kv_dim());
-            let v0_in = if cfg.use_value_residual { Some(&v0_buf) } else { None };
+            let v0_in = if cfg.use_value_residual {
+                Some(&v0_buf)
+            } else {
+                None
+            };
             let sc = &mut self.sc;
             gqa_block_forward(
-                &dev, &cfg, bo, &w, sc, &xin, &xout, b, t, bf16,
-                None, None, v0_in, None,
+                &dev, &cfg, bo, &w, sc, &xin, &xout, b, t, bf16, None, None, v0_in, None,
             )?;
             eff_idx += 1;
         }
         // Final norm.
         let x_last = self.ckpt[eff_idx].slice(0..nt * d);
         k_rmsnorm_fwd(
-            &dev, &self.h_final, &self.h_final_rstd, &x_last,
-            &offs.norm_w.slice(&w), None, nt, d, cfg.rms_eps, if bf16 { 2 } else { 0 },
+            &dev,
+            &self.h_final,
+            &self.h_final_rstd,
+            &x_last,
+            &offs.norm_w.slice(&w),
+            None,
+            nt,
+            d,
+            cfg.rms_eps,
+            if bf16 { 2 } else { 0 },
         )?;
-        Ok(())
-    }
-
-    fn eng_buf_host_scratch(&self, _proj: &Buf) -> Result<()> {
         Ok(())
     }
 }
 
-fn sc_tmp_g(sc: &V17Scratch) -> Buf { sc.tmp_g.clone() }
-fn sc_tmp_w(sc: &V17Scratch) -> Buf { sc.tmp_w.clone() }
+fn sc_tmp_g(sc: &V17Scratch) -> Buf {
+    sc.tmp_g.clone()
+}
+fn sc_tmp_w(sc: &V17Scratch) -> Buf {
+    sc.tmp_w.clone()
+}
 
 /// 2/3-gram bucket rows of every token (the Python client's hash, with the
 /// two leading positions padded with token 0).
@@ -1648,36 +2002,53 @@ pub(crate) fn engram_rows(ids: &[i32], b: usize, t: usize, buckets: usize) -> Ve
 }
 
 fn engram_gather(
-    dev: &Device, cfg: &V17Config, table: &[f32], out: &Buf, ids: &[i32], b: usize, t: usize,
+    dev: &Device,
+    cfg: &V17Config,
+    table: &[f32],
+    out: &Buf,
+    ids: &[i32],
+    b: usize,
+    t: usize,
 ) -> Result<Vec<(u32, u32)>> {
     use rayon::prelude::*;
     let nt = b * t;
     let de = cfg.engram_dim;
     let rows = engram_rows(ids, b, t, cfg.engram_buckets);
     let mut vals = vec![0f32; nt * de];
-    vals.par_chunks_mut(de).zip(rows.par_iter()).for_each(|(d, &(h2, h3))| {
-        let t2 = &table[h2 as usize * de..(h2 as usize + 1) * de];
-        let t3 = &table[h3 as usize * de..(h3 as usize + 1) * de];
-        for j in 0..de {
-            d[j] = 0.5f32 * (t2[j] + t3[j]);
-        }
-    });
+    vals.par_chunks_mut(de)
+        .zip(rows.par_iter())
+        .for_each(|(d, &(h2, h3))| {
+            let t2 = &table[h2 as usize * de..(h2 as usize + 1) * de];
+            let t3 = &table[h3 as usize * de..(h3 as usize + 1) * de];
+            for j in 0..de {
+                d[j] = 0.5f32 * (t2[j] + t3[j]);
+            }
+        });
     dev.memcpy_htod(&vals, out)?;
     Ok(rows)
 }
 
-fn loop_film<'a>(offs: &'a V17Offsets, bo: &'a V17BlockOffsets, w: &'a Buf, lp: usize) -> Option<Buf> {
+fn loop_film<'a>(
+    offs: &'a V17Offsets,
+    bo: &'a V17BlockOffsets,
+    w: &'a Buf,
+    lp: usize,
+) -> Option<Buf> {
     let p = bo.loop_film_attn?;
     let d = p.len / offs.cfg.max_loops.max(1);
     Some(w.slice(p.off + lp * d..p.off + (lp + 1) * d))
 }
 
-fn loop_film_mlp<'a>(offs: &'a V17Offsets, bo: &'a V17BlockOffsets, w: &'a Buf, lp: usize) -> Option<Buf> {
+fn loop_film_mlp<'a>(
+    offs: &'a V17Offsets,
+    bo: &'a V17BlockOffsets,
+    w: &'a Buf,
+    lp: usize,
+) -> Option<Buf> {
     let p = bo.loop_film_mlp?;
     let d = p.len / offs.cfg.max_loops.max(1);
     Some(w.slice(p.off + lp * d..p.off + (lp + 1) * d))
 }
-
 
 // ---------------------------------------------------------------------------
 // DeltaNet block forward: norm1(FiLM) -> q,k,v,g,alpha,beta -> DeltaNet ->
@@ -1712,43 +2083,147 @@ fn deltanet_block_forward(
         None
     };
     k_rmsnorm_fwd(
-        dev, &sc.ln_a, &sc.rstd_a, x_in, &bo.norm1_w.slice(w), film_a.as_ref(), nt, d, cfg.rms_eps,
+        dev,
+        &sc.ln_a,
+        &sc.rstd_a,
+        x_in,
+        &bo.norm1_w.slice(w),
+        film_a.as_ref(),
+        nt,
+        d,
+        cfg.rms_eps,
         if bf16 { 2 } else { 0 },
     )?;
     // q,k,v,g projections into t1,t2,t3,tmp? Use separate temp buffers.
     // We need q_flat,k_flat,v_flat,g_flat as [nt, qd].
-    linear_fwd(dev, &sc.ln_a, nt, d, &bo.dn_q.unwrap().slice(w), qd, &sc.t1, &sc.tmp_g, &sc.tmp_w, bf16, true, true)?;
+    linear_fwd(
+        dev,
+        &sc.ln_a,
+        nt,
+        d,
+        &bo.dn_q.unwrap().slice(w),
+        qd,
+        &sc.t1,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        true,
+        true,
+    )?;
     // k -> x1 (reuse x1, note x1 is [nt,d] but we need nt*qd; x1 allocated nt*d = nt*qd since qd=d)
     // qd == d for the default config (16*96=1536). Guard.
     if qd != d {
         bail!("DeltaNet inner dim != dim not supported");
     }
-    linear_fwd(dev, &sc.ln_a, nt, d, &bo.dn_k.unwrap().slice(w), qd, &sc.x1, &sc.tmp_g, &sc.tmp_w, bf16, true, true)?;
+    linear_fwd(
+        dev,
+        &sc.ln_a,
+        nt,
+        d,
+        &bo.dn_k.unwrap().slice(w),
+        qd,
+        &sc.x1,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        true,
+        true,
+    )?;
     // v -> sc.u1? u1 is nt*mlp; use first qd cols? no clean shape. Allocate a dedicated buffer.
     let v_flat = dev.alloc(nt * qd)?;
-    linear_fwd(dev, &sc.ln_a, nt, d, &bo.dn_v.unwrap().slice(w), qd, &v_flat, &sc.tmp_g, &sc.tmp_w, bf16, true, true)?;
+    linear_fwd(
+        dev,
+        &sc.ln_a,
+        nt,
+        d,
+        &bo.dn_v.unwrap().slice(w),
+        qd,
+        &v_flat,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        true,
+        true,
+    )?;
     let g_flat = dev.alloc(nt * qd)?;
-    linear_fwd(dev, &sc.ln_a, nt, d, &bo.dn_g.unwrap().slice(w), qd, &g_flat, &sc.tmp_g, &sc.tmp_w, bf16, true, true)?;
+    linear_fwd(
+        dev,
+        &sc.ln_a,
+        nt,
+        d,
+        &bo.dn_g.unwrap().slice(w),
+        qd,
+        &g_flat,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        true,
+        true,
+    )?;
     let alpha_flat = dev.alloc(nt * nh)?;
     linear_fwd_bias(
-        dev, &sc.ln_a, nt, d, &bo.dn_alpha_w.unwrap().slice(w), &bo.dn_alpha_b.unwrap().slice(w),
-        nh, &alpha_flat, &sc.tmp_g, &sc.tmp_w, bf16, true,
+        dev,
+        &sc.ln_a,
+        nt,
+        d,
+        &bo.dn_alpha_w.unwrap().slice(w),
+        &bo.dn_alpha_b.unwrap().slice(w),
+        nh,
+        &alpha_flat,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        true,
     )?;
     let beta_flat = dev.alloc(nt * nh)?;
     linear_fwd_bias(
-        dev, &sc.ln_a, nt, d, &bo.dn_beta_w.unwrap().slice(w), &bo.dn_beta_b.unwrap().slice(w),
-        nh, &beta_flat, &sc.tmp_g, &sc.tmp_w, bf16, true,
+        dev,
+        &sc.ln_a,
+        nt,
+        d,
+        &bo.dn_beta_w.unwrap().slice(w),
+        &bo.dn_beta_b.unwrap().slice(w),
+        nh,
+        &beta_flat,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        true,
     )?;
     // DeltaNet forward -> out_flat [nt*qd]
     let out_flat = dev.alloc(nt * qd)?;
     let tmp_hm = dev.alloc(nt * qd)?;
     crate::dn::dn_forward(
-        dev, dn, cfg, &sc.t1, &sc.x1, &v_flat, &g_flat, &alpha_flat, &beta_flat,
-        &bo.dn_o_norm.unwrap().slice(w), &out_flat, &tmp_hm, bf16,
+        dev,
+        dn,
+        cfg,
+        &sc.t1,
+        &sc.x1,
+        &v_flat,
+        &g_flat,
+        &alpha_flat,
+        &beta_flat,
+        &bo.dn_o_norm.unwrap().slice(w),
+        &out_flat,
+        &tmp_hm,
+        bf16,
     )?;
     // proj -> x_out (residual + x_in)
     let proj_out = dev.alloc(nt * d)?;
-    linear_fwd(dev, &out_flat, nt, qd, &bo.dn_proj.unwrap().slice(w), d, &proj_out, &sc.tmp_g, &sc.tmp_w, bf16, true, true)?;
+    linear_fwd(
+        dev,
+        &out_flat,
+        nt,
+        qd,
+        &bo.dn_proj.unwrap().slice(w),
+        d,
+        &proj_out,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        true,
+        true,
+    )?;
     k_add_inplace(dev, &proj_out, x_in, nt * d)?;
     // MLP: norm2(FiLM) -> swiglu -> residual
     let film_m = if loop_idx >= 0 && bo.has_film {
@@ -1759,13 +2234,60 @@ fn deltanet_block_forward(
         None
     };
     k_rmsnorm_fwd(
-        dev, &sc.ln_b, &sc.rstd_b, &proj_out, &bo.norm2_w.slice(w), film_m.as_ref(), nt, d,
-        cfg.rms_eps, if bf16 { 2 } else { 0 },
+        dev,
+        &sc.ln_b,
+        &sc.rstd_b,
+        &proj_out,
+        &bo.norm2_w.slice(w),
+        film_m.as_ref(),
+        nt,
+        d,
+        cfg.rms_eps,
+        if bf16 { 2 } else { 0 },
     )?;
-    linear_fwd(dev, &sc.ln_b, nt, d, &bo.gate_w.slice(w), cfg.mlp_hidden, &sc.u1, &sc.tmp_g, &sc.tmp_w, bf16, true, true)?;
-    linear_fwd(dev, &sc.ln_b, nt, d, &bo.up_w.slice(w), cfg.mlp_hidden, &sc.u2, &sc.tmp_g, &sc.tmp_w, bf16, true, true)?;
+    linear_fwd(
+        dev,
+        &sc.ln_b,
+        nt,
+        d,
+        &bo.gate_w.slice(w),
+        cfg.mlp_hidden,
+        &sc.u1,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        true,
+        true,
+    )?;
+    linear_fwd(
+        dev,
+        &sc.ln_b,
+        nt,
+        d,
+        &bo.up_w.slice(w),
+        cfg.mlp_hidden,
+        &sc.u2,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        true,
+        true,
+    )?;
     swiglu_fwd(dev, &sc.z, &sc.u1, &sc.u2, nt * cfg.mlp_hidden, bf16)?;
-    linear_fwd(dev, &sc.z, nt, cfg.mlp_hidden, &bo.down_w.slice(w), d, x_out, &sc.tmp_g, &sc.tmp_w, bf16, true, true)?;
+    linear_fwd(
+        dev,
+        &sc.z,
+        nt,
+        cfg.mlp_hidden,
+        &bo.down_w.slice(w),
+        d,
+        x_out,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        true,
+        true,
+    )?;
     k_add_inplace(dev, x_out, &proj_out, nt * d)?;
     // The block output must also be stored for backward recompute; the forward
     // intermediates (alpha_flat, beta_flat, v_flat, g_flat, tmp_hm) are recomputed
@@ -1813,8 +2335,32 @@ fn gqa_block_backward(
     let rmode = if bf16 { 2 } else { 0 };
 
     // ---- recompute forward up to needed intermediates ----
-    k_rmsnorm_fwd(dev, &sc.ln_a, &sc.rstd_a, x_in, &bo.norm1_w.slice(w), film_a, nt, d, cfg.rms_eps, rmode)?;
-    linear_fwd(dev, &sc.ln_a, nt, d, &bo.q_w.unwrap().slice(w), qd, &sc.t1, &sc.tmp_g, &sc.tmp_w, bf16, bf16, true)?;
+    k_rmsnorm_fwd(
+        dev,
+        &sc.ln_a,
+        &sc.rstd_a,
+        x_in,
+        &bo.norm1_w.slice(w),
+        film_a,
+        nt,
+        d,
+        cfg.rms_eps,
+        rmode,
+    )?;
+    linear_fwd(
+        dev,
+        &sc.ln_a,
+        nt,
+        d,
+        &bo.q_w.unwrap().slice(w),
+        qd,
+        &sc.t1,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        bf16,
+        true,
+    )?;
     flat_to_heads(dev, &sc.q, &sc.t1, b, t, nh, hd)?;
     let rows = b * nh * t;
     let rows_k = b * nkv * t;
@@ -1824,20 +2370,70 @@ fn gqa_block_backward(
     let q_pre_rope = dev.alloc(nt * qd)?;
     k_copy(dev, &q_pre_rope, &sc.q, nt * qd)?;
     if bo.has_qk_norm {
-        k_rmsnorm_fwd(dev, &sc.q, &rstd_q, &sc.q, &bo.q_norm.unwrap().slice(w), None, rows, hd, cfg.rms_eps, rmode)?;
+        k_rmsnorm_fwd(
+            dev,
+            &sc.q,
+            &rstd_q,
+            &sc.q,
+            &bo.q_norm.unwrap().slice(w),
+            None,
+            rows,
+            hd,
+            cfg.rms_eps,
+            rmode,
+        )?;
     }
     k_rope_fwd(dev, &sc.dq, &sc.q, &sc.cos, &sc.sin, b, t, nh, hd, bf16)?;
     k_copy(dev, &sc.q, &sc.dq, nt * qd)?;
-    linear_fwd(dev, &sc.ln_a, nt, d, &bo.k_w.unwrap().slice(w), kvd, &sc.t1, &sc.tmp_g, &sc.tmp_w, bf16, bf16, true)?;
+    linear_fwd(
+        dev,
+        &sc.ln_a,
+        nt,
+        d,
+        &bo.k_w.unwrap().slice(w),
+        kvd,
+        &sc.t1,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        bf16,
+        true,
+    )?;
     flat_to_heads(dev, &sc.k, &sc.t1, b, t, nkv, hd)?;
     let k_pre_rope = dev.alloc(nt * kvd)?;
     k_copy(dev, &k_pre_rope, &sc.k, nt * kvd)?;
     if bo.has_qk_norm {
-        k_rmsnorm_fwd(dev, &sc.k, &rstd_k, &sc.k, &bo.k_norm.unwrap().slice(w), None, rows_k, hd, cfg.rms_eps, rmode)?;
+        k_rmsnorm_fwd(
+            dev,
+            &sc.k,
+            &rstd_k,
+            &sc.k,
+            &bo.k_norm.unwrap().slice(w),
+            None,
+            rows_k,
+            hd,
+            cfg.rms_eps,
+            rmode,
+        )?;
     }
-    k_rope_fwd(dev, &sc.dk_exp, &sc.k, &sc.cos, &sc.sin, b, t, nkv, hd, bf16)?;
+    k_rope_fwd(
+        dev, &sc.dk_exp, &sc.k, &sc.cos, &sc.sin, b, t, nkv, hd, bf16,
+    )?;
     k_copy(dev, &sc.k, &sc.dk_exp, nt * kvd)?; // sc.k now post-rope
-    linear_fwd(dev, &sc.ln_a, nt, d, &bo.v_w.unwrap().slice(w), kvd, &sc.t1, &sc.tmp_g, &sc.tmp_w, bf16, bf16, true)?;
+    linear_fwd(
+        dev,
+        &sc.ln_a,
+        nt,
+        d,
+        &bo.v_w.unwrap().slice(w),
+        kvd,
+        &sc.t1,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        bf16,
+        true,
+    )?;
     flat_to_heads(dev, &sc.v, &sc.t1, b, t, nkv, hd)?; // raw v (pre-mix)
     let has_vres = bo.accept_value_residual && v0_in.is_some();
     let lam = if has_vres {
@@ -1848,47 +2444,177 @@ fn gqa_block_backward(
         0.0
     };
     if has_vres {
-        k_vres_mix_fwd_kernel(dev, &sc.dv_mix, &sc.v, v0_in.unwrap(), lam, true, bf16, nt * kvd)?;
+        k_vres_mix_fwd_kernel(
+            dev,
+            &sc.dv_mix,
+            &sc.v,
+            v0_in.unwrap(),
+            lam,
+            true,
+            bf16,
+            nt * kvd,
+        )?;
     } else {
         k_copy(dev, &sc.dv_mix, &sc.v, nt * kvd)?;
     }
     expand_kv_hm(dev, &sc.k_exp, &sc.k, b, t, nkv, nh, hd, cfg.n_rep())?;
     expand_kv_hm(dev, &sc.v_exp, &sc.dv_mix, b, t, nkv, nh, hd, cfg.n_rep())?;
-    attention_forward(dev, &sc.q, &sc.k_exp, &sc.v_exp, &sc.o, &sc.scores, b, t, nh, hd)?;
+    attention_forward(
+        dev, &sc.q, &sc.k_exp, &sc.v_exp, &sc.o, &sc.scores, b, t, nh, hd,
+    )?;
 
     // ---- MLP backward ----
     // recompute x1 = x_in + o_proj(attn)
     heads_to_flat(dev, &sc.o_flat, &sc.o, b, t, nh, hd, bf16)?;
-    linear_fwd(dev, &sc.o_flat, nt, qd, &bo.o_w.unwrap().slice(w), d, &sc.x1, &sc.tmp_g, &sc.tmp_w, bf16, true, true)?;
+    linear_fwd(
+        dev,
+        &sc.o_flat,
+        nt,
+        qd,
+        &bo.o_w.unwrap().slice(w),
+        d,
+        &sc.x1,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        true,
+        true,
+    )?;
     k_add_inplace(dev, &sc.x1, x_in, nt * d)?;
-    k_rmsnorm_fwd(dev, &sc.ln_b, &sc.rstd_b, &sc.x1, &bo.norm2_w.slice(w), film_m, nt, d, cfg.rms_eps, rmode)?;
-    linear_fwd(dev, &sc.ln_b, nt, d, &bo.gate_w.slice(w), cfg.mlp_hidden, &sc.u1, &sc.tmp_g, &sc.tmp_w, bf16, bf16, true)?;
-    linear_fwd(dev, &sc.ln_b, nt, d, &bo.up_w.slice(w), cfg.mlp_hidden, &sc.u2, &sc.tmp_g, &sc.tmp_w, bf16, bf16, true)?;
+    k_rmsnorm_fwd(
+        dev,
+        &sc.ln_b,
+        &sc.rstd_b,
+        &sc.x1,
+        &bo.norm2_w.slice(w),
+        film_m,
+        nt,
+        d,
+        cfg.rms_eps,
+        rmode,
+    )?;
+    linear_fwd(
+        dev,
+        &sc.ln_b,
+        nt,
+        d,
+        &bo.gate_w.slice(w),
+        cfg.mlp_hidden,
+        &sc.u1,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        bf16,
+        true,
+    )?;
+    linear_fwd(
+        dev,
+        &sc.ln_b,
+        nt,
+        d,
+        &bo.up_w.slice(w),
+        cfg.mlp_hidden,
+        &sc.u2,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        bf16,
+        true,
+    )?;
     swiglu_fwd(dev, &sc.z, &sc.u1, &sc.u2, nt * cfg.mlp_hidden, bf16)?;
     // dW_down and dZ
     let dz = dev.alloc(nt * cfg.mlp_hidden)?;
     k_copy(dev, &dz, &sc.z, nt * cfg.mlp_hidden)?;
     linear_bwd(
-        dev, dy, nt, &dz, cfg.mlp_hidden, &bo.down_w.slice(w), d,
-        &bo.down_w.slice(g), &dz, false, &sc.tmp_g, &sc.tmp_x, &sc.tmp_w, bf16, true, true,
+        dev,
+        dy,
+        nt,
+        &dz,
+        cfg.mlp_hidden,
+        &bo.down_w.slice(w),
+        d,
+        &bo.down_w.slice(g),
+        &dz,
+        false,
+        &sc.tmp_g,
+        &sc.tmp_x,
+        &sc.tmp_w,
+        bf16,
+        true,
+        true,
     )?;
     swiglu_bwd(dev, &sc.u1, &sc.u2, &dz, nt * cfg.mlp_hidden, bf16)?;
     // gate/up backward accumulate dx into sc.dx2
     k_zero(dev, &sc.dx2, nt * d)?;
     linear_bwd(
-        dev, &sc.u1, nt, &sc.ln_b, d, &bo.gate_w.slice(w), cfg.mlp_hidden,
-        &bo.gate_w.slice(g), &sc.dx2, true, &sc.tmp_g, &sc.tmp_x, &sc.tmp_w, bf16, true, true,
+        dev,
+        &sc.u1,
+        nt,
+        &sc.ln_b,
+        d,
+        &bo.gate_w.slice(w),
+        cfg.mlp_hidden,
+        &bo.gate_w.slice(g),
+        &sc.dx2,
+        true,
+        &sc.tmp_g,
+        &sc.tmp_x,
+        &sc.tmp_w,
+        bf16,
+        true,
+        true,
     )?;
     linear_bwd(
-        dev, &sc.u2, nt, &sc.ln_b, d, &bo.up_w.slice(w), cfg.mlp_hidden,
-        &bo.up_w.slice(g), &sc.dx2, true, &sc.tmp_g, &sc.tmp_x, &sc.tmp_w, bf16, true, true,
+        dev,
+        &sc.u2,
+        nt,
+        &sc.ln_b,
+        d,
+        &bo.up_w.slice(w),
+        cfg.mlp_hidden,
+        &bo.up_w.slice(g),
+        &sc.dx2,
+        true,
+        &sc.tmp_g,
+        &sc.tmp_x,
+        &sc.tmp_w,
+        bf16,
+        true,
+        true,
     )?;
     // norm2 backward params + dx -> add dy to form grad wrt x1
     let dx1 = dev.alloc(nt * d)?;
-    k_rmsnorm_bwd_dx(dev, &dx1, &sc.dx2, &sc.x1, &sc.rstd_b, &bo.norm2_w.slice(w), film_m, nt, d, false, false)?;
+    k_rmsnorm_bwd_dx(
+        dev,
+        &dx1,
+        &sc.dx2,
+        &sc.x1,
+        &sc.rstd_b,
+        &bo.norm2_w.slice(w),
+        film_m,
+        nt,
+        d,
+        false,
+        false,
+    )?;
     // norm2 weight + film grad
-    let d_fm = if film_m.is_some() { Some(dev.alloc(d)?) } else { None };
-    k_rmsnorm_bwd_w(dev, &bo.norm2_w.slice(g), d_fm.as_ref(), &sc.dx2, &sc.x1, &sc.rstd_b, &bo.norm2_w.slice(w), film_m, nt, d)?;
+    let d_fm = if film_m.is_some() {
+        Some(dev.alloc(d)?)
+    } else {
+        None
+    };
+    k_rmsnorm_bwd_w(
+        dev,
+        &bo.norm2_w.slice(g),
+        d_fm.as_ref(),
+        &sc.dx2,
+        &sc.x1,
+        &sc.rstd_b,
+        &bo.norm2_w.slice(w),
+        film_m,
+        nt,
+        d,
+    )?;
     if let (Some(dfm), Some(gm)) = (d_fm.as_ref(), film_m_g) {
         k_add_inplace(dev, gm, dfm, d)?;
     }
@@ -1904,8 +2630,22 @@ fn gqa_block_backward(
     // ---- o_proj backward ----
     let d_o_flat = dev.alloc(nt * qd)?;
     linear_bwd(
-        dev, &grad_x1, nt, &sc.o_flat, qd, &bo.o_w.unwrap().slice(w), d,
-        &bo.o_w.unwrap().slice(g), &d_o_flat, false, &sc.tmp_g, &sc.tmp_x, &sc.tmp_w, bf16, false, true,
+        dev,
+        &grad_x1,
+        nt,
+        &sc.o_flat,
+        qd,
+        &bo.o_w.unwrap().slice(w),
+        d,
+        &bo.o_w.unwrap().slice(g),
+        &d_o_flat,
+        false,
+        &sc.tmp_g,
+        &sc.tmp_x,
+        &sc.tmp_w,
+        bf16,
+        false,
+        true,
     )?;
     // convert d_o_flat [nt, nh*hd] -> head-major o gradient
     let d_o = dev.alloc(nt * qd)?;
@@ -1916,8 +2656,8 @@ fn gqa_block_backward(
     let dk_exp = dev.alloc(nt * qd)?;
     let dv_exp = dev.alloc(nt * qd)?;
     attention_backward(
-        dev, &sc.q, &sc.k_exp, &sc.v_exp, &d_o, &dq_out, &dk_exp, &dv_exp,
-        &sc.scores, &sc.dp, b, t, nh, hd,
+        dev, &sc.q, &sc.k_exp, &sc.v_exp, &d_o, &dq_out, &dk_exp, &dv_exp, &sc.scores, &sc.dp, b,
+        t, nh, hd,
     )?;
     // dk_exp/dv_exp are [B, nh*T, hd] head-major for all query heads; reduce to kv heads.
     let dk_red = dev.alloc(nt * kvd)?;
@@ -1932,8 +2672,31 @@ fn gqa_block_backward(
     k_rope_bwd(dev, &dq_hm, &dq_out, &sc.cos, &sc.sin, b, t, nh, hd, bf16)?;
     let dq_pre = dev.alloc(nt * qd)?;
     if bo.has_qk_norm {
-        k_rmsnorm_bwd_dx(dev, &dq_pre, &dq_hm, &q_pre_rope, &rstd_q, &bo.q_norm.unwrap().slice(w), None, rows, hd, false, false)?;
-        k_rmsnorm_bwd_w(dev, &bo.q_norm.unwrap().slice(g), None, &dq_hm, &q_pre_rope, &rstd_q, &bo.q_norm.unwrap().slice(w), None, rows, hd)?;
+        k_rmsnorm_bwd_dx(
+            dev,
+            &dq_pre,
+            &dq_hm,
+            &q_pre_rope,
+            &rstd_q,
+            &bo.q_norm.unwrap().slice(w),
+            None,
+            rows,
+            hd,
+            false,
+            false,
+        )?;
+        k_rmsnorm_bwd_w(
+            dev,
+            &bo.q_norm.unwrap().slice(g),
+            None,
+            &dq_hm,
+            &q_pre_rope,
+            &rstd_q,
+            &bo.q_norm.unwrap().slice(w),
+            None,
+            rows,
+            hd,
+        )?;
     } else {
         k_copy(dev, &dq_pre, &dq_hm, nt * qd)?;
     }
@@ -1942,8 +2705,31 @@ fn gqa_block_backward(
     k_rope_bwd(dev, &dk_hm, &dk_red, &sc.cos, &sc.sin, b, t, nkv, hd, bf16)?;
     let dk_pre = dev.alloc(nt * kvd)?;
     if bo.has_qk_norm {
-        k_rmsnorm_bwd_dx(dev, &dk_pre, &dk_hm, &k_pre_rope, &rstd_k, &bo.k_norm.unwrap().slice(w), None, rows_k, hd, false, false)?;
-        k_rmsnorm_bwd_w(dev, &bo.k_norm.unwrap().slice(g), None, &dk_hm, &k_pre_rope, &rstd_k, &bo.k_norm.unwrap().slice(w), None, rows_k, hd)?;
+        k_rmsnorm_bwd_dx(
+            dev,
+            &dk_pre,
+            &dk_hm,
+            &k_pre_rope,
+            &rstd_k,
+            &bo.k_norm.unwrap().slice(w),
+            None,
+            rows_k,
+            hd,
+            false,
+            false,
+        )?;
+        k_rmsnorm_bwd_w(
+            dev,
+            &bo.k_norm.unwrap().slice(g),
+            None,
+            &dk_hm,
+            &k_pre_rope,
+            &rstd_k,
+            &bo.k_norm.unwrap().slice(w),
+            None,
+            rows_k,
+            hd,
+        )?;
     } else {
         k_copy(dev, &dk_pre, &dk_hm, nt * kvd)?;
     }
@@ -1954,7 +2740,11 @@ fn gqa_block_backward(
         let dvr = dev.alloc(nt * kvd)?;
         let dv0l = dev.alloc(nt * kvd)?;
         k_zero(dev, &dv0l, nt * kvd)?;
-        let dalpha = if let Some(a) = d_vres_alpha_accum { a } else { &sc.norm_val };
+        let dalpha = if let Some(a) = d_vres_alpha_accum {
+            a
+        } else {
+            &sc.norm_val
+        };
         if d_vres_alpha_accum.is_none() {
             k_zero(dev, &sc.norm_val, 1)?;
         }
@@ -2005,24 +2795,93 @@ fn gqa_block_backward(
     // accumulate d(ln_a) over three projections into sc.dx (nt, d)
     k_zero(dev, &sc.dx, nt * d)?;
     linear_bwd(
-        dev, &dq_buf, nt, &sc.ln_a, d, &bo.q_w.unwrap().slice(w), qd,
-        &bo.q_w.unwrap().slice(g), &sc.dx, true, &sc.tmp_g, &sc.tmp_x, &sc.tmp_w, bf16, false, true,
+        dev,
+        &dq_buf,
+        nt,
+        &sc.ln_a,
+        d,
+        &bo.q_w.unwrap().slice(w),
+        qd,
+        &bo.q_w.unwrap().slice(g),
+        &sc.dx,
+        true,
+        &sc.tmp_g,
+        &sc.tmp_x,
+        &sc.tmp_w,
+        bf16,
+        false,
+        true,
     )?;
     linear_bwd(
-        dev, &dk_buf, nt, &sc.ln_a, d, &bo.k_w.unwrap().slice(w), kvd,
-        &bo.k_w.unwrap().slice(g), &sc.dx, true, &sc.tmp_g, &sc.tmp_x, &sc.tmp_w, bf16, false, true,
+        dev,
+        &dk_buf,
+        nt,
+        &sc.ln_a,
+        d,
+        &bo.k_w.unwrap().slice(w),
+        kvd,
+        &bo.k_w.unwrap().slice(g),
+        &sc.dx,
+        true,
+        &sc.tmp_g,
+        &sc.tmp_x,
+        &sc.tmp_w,
+        bf16,
+        false,
+        true,
     )?;
     linear_bwd(
-        dev, &dv_buf, nt, &sc.ln_a, d, &bo.v_w.unwrap().slice(w), kvd,
-        &bo.v_w.unwrap().slice(g), &sc.dx, true, &sc.tmp_g, &sc.tmp_x, &sc.tmp_w, bf16, false, true,
+        dev,
+        &dv_buf,
+        nt,
+        &sc.ln_a,
+        d,
+        &bo.v_w.unwrap().slice(w),
+        kvd,
+        &bo.v_w.unwrap().slice(g),
+        &sc.dx,
+        true,
+        &sc.tmp_g,
+        &sc.tmp_x,
+        &sc.tmp_w,
+        bf16,
+        false,
+        true,
     )?;
     // norm1 backward params and dx, then add grad_x1 (residual)
-    let d_fa = if film_a.is_some() { Some(dev.alloc(d)?) } else { None };
-    k_rmsnorm_bwd_w(dev, &bo.norm1_w.slice(g), d_fa.as_ref(), &sc.dx, x_in, &sc.rstd_a, &bo.norm1_w.slice(w), film_a, nt, d)?;
+    let d_fa = if film_a.is_some() {
+        Some(dev.alloc(d)?)
+    } else {
+        None
+    };
+    k_rmsnorm_bwd_w(
+        dev,
+        &bo.norm1_w.slice(g),
+        d_fa.as_ref(),
+        &sc.dx,
+        x_in,
+        &sc.rstd_a,
+        &bo.norm1_w.slice(w),
+        film_a,
+        nt,
+        d,
+    )?;
     if let (Some(dfa), Some(ga)) = (d_fa.as_ref(), film_a_g) {
         k_add_inplace(dev, ga, dfa, d)?;
     }
-    k_rmsnorm_bwd_dx(dev, dx_out, &sc.dx, x_in, &sc.rstd_a, &bo.norm1_w.slice(w), film_a, nt, d, false, false)?;
+    k_rmsnorm_bwd_dx(
+        dev,
+        dx_out,
+        &sc.dx,
+        x_in,
+        &sc.rstd_a,
+        &bo.norm1_w.slice(w),
+        film_a,
+        nt,
+        d,
+        false,
+        false,
+    )?;
     k_add_inplace(dev, dx_out, &grad_x1, nt * d)?;
     Ok(())
 }
@@ -2063,55 +2922,274 @@ fn deltanet_block_backward(
     }
 
     // ---- recompute forward ----
-    k_rmsnorm_fwd(dev, &sc.ln_a, &sc.rstd_a, x_in, &bo.norm1_w.slice(w), film_a, nt, d, cfg.rms_eps, rmode)?;
+    k_rmsnorm_fwd(
+        dev,
+        &sc.ln_a,
+        &sc.rstd_a,
+        x_in,
+        &bo.norm1_w.slice(w),
+        film_a,
+        nt,
+        d,
+        cfg.rms_eps,
+        rmode,
+    )?;
     let q_flat = dev.alloc(nt * qd)?;
     let k_flat = dev.alloc(nt * qd)?;
     let v_flat = dev.alloc(nt * qd)?;
     let g_flat = dev.alloc(nt * qd)?;
     let alpha_flat = dev.alloc(nt * nh)?;
     let beta_flat = dev.alloc(nt * nh)?;
-    linear_fwd(dev, &sc.ln_a, nt, d, &bo.dn_q.unwrap().slice(w), qd, &q_flat, &sc.tmp_g, &sc.tmp_w, bf16, bf16, true)?;
-    linear_fwd(dev, &sc.ln_a, nt, d, &bo.dn_k.unwrap().slice(w), qd, &k_flat, &sc.tmp_g, &sc.tmp_w, bf16, bf16, true)?;
-    linear_fwd(dev, &sc.ln_a, nt, d, &bo.dn_v.unwrap().slice(w), qd, &v_flat, &sc.tmp_g, &sc.tmp_w, bf16, bf16, true)?;
-    linear_fwd(dev, &sc.ln_a, nt, d, &bo.dn_g.unwrap().slice(w), qd, &g_flat, &sc.tmp_g, &sc.tmp_w, bf16, bf16, true)?;
-    linear_fwd_bias(dev, &sc.ln_a, nt, d, &bo.dn_alpha_w.unwrap().slice(w), &bo.dn_alpha_b.unwrap().slice(w), nh, &alpha_flat, &sc.tmp_g, &sc.tmp_w, bf16, bf16)?;
-    linear_fwd_bias(dev, &sc.ln_a, nt, d, &bo.dn_beta_w.unwrap().slice(w), &bo.dn_beta_b.unwrap().slice(w), nh, &beta_flat, &sc.tmp_g, &sc.tmp_w, bf16, bf16)?;
+    linear_fwd(
+        dev,
+        &sc.ln_a,
+        nt,
+        d,
+        &bo.dn_q.unwrap().slice(w),
+        qd,
+        &q_flat,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        bf16,
+        true,
+    )?;
+    linear_fwd(
+        dev,
+        &sc.ln_a,
+        nt,
+        d,
+        &bo.dn_k.unwrap().slice(w),
+        qd,
+        &k_flat,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        bf16,
+        true,
+    )?;
+    linear_fwd(
+        dev,
+        &sc.ln_a,
+        nt,
+        d,
+        &bo.dn_v.unwrap().slice(w),
+        qd,
+        &v_flat,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        bf16,
+        true,
+    )?;
+    linear_fwd(
+        dev,
+        &sc.ln_a,
+        nt,
+        d,
+        &bo.dn_g.unwrap().slice(w),
+        qd,
+        &g_flat,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        bf16,
+        true,
+    )?;
+    linear_fwd_bias(
+        dev,
+        &sc.ln_a,
+        nt,
+        d,
+        &bo.dn_alpha_w.unwrap().slice(w),
+        &bo.dn_alpha_b.unwrap().slice(w),
+        nh,
+        &alpha_flat,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        bf16,
+    )?;
+    linear_fwd_bias(
+        dev,
+        &sc.ln_a,
+        nt,
+        d,
+        &bo.dn_beta_w.unwrap().slice(w),
+        &bo.dn_beta_b.unwrap().slice(w),
+        nh,
+        &beta_flat,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        bf16,
+    )?;
     let out_flat = dev.alloc(nt * qd)?;
     let tmp_hm = dev.alloc(nt * qd)?;
     crate::dn::dn_forward(
-        dev, dn, cfg, &q_flat, &k_flat, &v_flat, &g_flat, &alpha_flat, &beta_flat,
-        &bo.dn_o_norm.unwrap().slice(w), &out_flat, &tmp_hm, bf16,
+        dev,
+        dn,
+        cfg,
+        &q_flat,
+        &k_flat,
+        &v_flat,
+        &g_flat,
+        &alpha_flat,
+        &beta_flat,
+        &bo.dn_o_norm.unwrap().slice(w),
+        &out_flat,
+        &tmp_hm,
+        bf16,
     )?;
     // recompute proj residual and x1 = x_in + proj(out_flat)
     let proj_out = dev.alloc(nt * d)?;
-    linear_fwd(dev, &out_flat, nt, qd, &bo.dn_proj.unwrap().slice(w), d, &proj_out, &sc.tmp_g, &sc.tmp_w, bf16, true, true)?;
+    linear_fwd(
+        dev,
+        &out_flat,
+        nt,
+        qd,
+        &bo.dn_proj.unwrap().slice(w),
+        d,
+        &proj_out,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        true,
+        true,
+    )?;
     k_add_inplace(dev, &proj_out, x_in, nt * d)?; // proj_out now x1
 
     // ---- MLP backward ----
-    k_rmsnorm_fwd(dev, &sc.ln_b, &sc.rstd_b, &proj_out, &bo.norm2_w.slice(w), film_m, nt, d, cfg.rms_eps, rmode)?;
-    linear_fwd(dev, &sc.ln_b, nt, d, &bo.gate_w.slice(w), mlp, &sc.u1, &sc.tmp_g, &sc.tmp_w, bf16, bf16, true)?;
-    linear_fwd(dev, &sc.ln_b, nt, d, &bo.up_w.slice(w), mlp, &sc.u2, &sc.tmp_g, &sc.tmp_w, bf16, bf16, true)?;
+    k_rmsnorm_fwd(
+        dev,
+        &sc.ln_b,
+        &sc.rstd_b,
+        &proj_out,
+        &bo.norm2_w.slice(w),
+        film_m,
+        nt,
+        d,
+        cfg.rms_eps,
+        rmode,
+    )?;
+    linear_fwd(
+        dev,
+        &sc.ln_b,
+        nt,
+        d,
+        &bo.gate_w.slice(w),
+        mlp,
+        &sc.u1,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        bf16,
+        true,
+    )?;
+    linear_fwd(
+        dev,
+        &sc.ln_b,
+        nt,
+        d,
+        &bo.up_w.slice(w),
+        mlp,
+        &sc.u2,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        bf16,
+        true,
+    )?;
     swiglu_fwd(dev, &sc.z, &sc.u1, &sc.u2, nt * mlp, bf16)?;
     let dz = dev.alloc(nt * mlp)?;
     k_copy(dev, &dz, &sc.z, nt * mlp)?;
     linear_bwd(
-        dev, dy, nt, &dz, mlp, &bo.down_w.slice(w), d,
-        &bo.down_w.slice(g), &dz, false, &sc.tmp_g, &sc.tmp_x, &sc.tmp_w, bf16, true, true,
+        dev,
+        dy,
+        nt,
+        &dz,
+        mlp,
+        &bo.down_w.slice(w),
+        d,
+        &bo.down_w.slice(g),
+        &dz,
+        false,
+        &sc.tmp_g,
+        &sc.tmp_x,
+        &sc.tmp_w,
+        bf16,
+        true,
+        true,
     )?;
     swiglu_bwd(dev, &sc.u1, &sc.u2, &dz, nt * mlp, bf16)?;
     k_zero(dev, &sc.dx2, nt * d)?;
     linear_bwd(
-        dev, &sc.u1, nt, &sc.ln_b, d, &bo.gate_w.slice(w), mlp,
-        &bo.gate_w.slice(g), &sc.dx2, true, &sc.tmp_g, &sc.tmp_x, &sc.tmp_w, bf16, true, true,
+        dev,
+        &sc.u1,
+        nt,
+        &sc.ln_b,
+        d,
+        &bo.gate_w.slice(w),
+        mlp,
+        &bo.gate_w.slice(g),
+        &sc.dx2,
+        true,
+        &sc.tmp_g,
+        &sc.tmp_x,
+        &sc.tmp_w,
+        bf16,
+        true,
+        true,
     )?;
     linear_bwd(
-        dev, &sc.u2, nt, &sc.ln_b, d, &bo.up_w.slice(w), mlp,
-        &bo.up_w.slice(g), &sc.dx2, true, &sc.tmp_g, &sc.tmp_x, &sc.tmp_w, bf16, true, true,
+        dev,
+        &sc.u2,
+        nt,
+        &sc.ln_b,
+        d,
+        &bo.up_w.slice(w),
+        mlp,
+        &bo.up_w.slice(g),
+        &sc.dx2,
+        true,
+        &sc.tmp_g,
+        &sc.tmp_x,
+        &sc.tmp_w,
+        bf16,
+        true,
+        true,
     )?;
     let dx1 = dev.alloc(nt * d)?;
-    k_rmsnorm_bwd_dx(dev, &dx1, &sc.dx2, &proj_out, &sc.rstd_b, &bo.norm2_w.slice(w), film_m, nt, d, false, false)?;
-    let d_fm = if film_m.is_some() { Some(dev.alloc(d)?) } else { None };
-    k_rmsnorm_bwd_w(dev, &bo.norm2_w.slice(g), d_fm.as_ref(), &sc.dx2, &proj_out, &sc.rstd_b, &bo.norm2_w.slice(w), film_m, nt, d)?;
+    k_rmsnorm_bwd_dx(
+        dev,
+        &dx1,
+        &sc.dx2,
+        &proj_out,
+        &sc.rstd_b,
+        &bo.norm2_w.slice(w),
+        film_m,
+        nt,
+        d,
+        false,
+        false,
+    )?;
+    let d_fm = if film_m.is_some() {
+        Some(dev.alloc(d)?)
+    } else {
+        None
+    };
+    k_rmsnorm_bwd_w(
+        dev,
+        &bo.norm2_w.slice(g),
+        d_fm.as_ref(),
+        &sc.dx2,
+        &proj_out,
+        &sc.rstd_b,
+        &bo.norm2_w.slice(w),
+        film_m,
+        nt,
+        d,
+    )?;
     if let (Some(dfm), Some(gm)) = (d_fm.as_ref(), film_m_g) {
         k_add_inplace(dev, gm, dfm, d)?;
     }
@@ -2122,8 +3200,22 @@ fn deltanet_block_backward(
     // ---- DeltaNet proj backward ----
     let d_out_flat = dev.alloc(nt * qd)?;
     linear_bwd(
-        dev, &grad_x1, nt, &out_flat, qd, &bo.dn_proj.unwrap().slice(w), d,
-        &bo.dn_proj.unwrap().slice(g), &d_out_flat, false, &sc.tmp_g, &sc.tmp_x, &sc.tmp_w, bf16, false, true,
+        dev,
+        &grad_x1,
+        nt,
+        &out_flat,
+        qd,
+        &bo.dn_proj.unwrap().slice(w),
+        d,
+        &bo.dn_proj.unwrap().slice(g),
+        &d_out_flat,
+        false,
+        &sc.tmp_g,
+        &sc.tmp_x,
+        &sc.tmp_w,
+        bf16,
+        false,
+        true,
     )?;
     // ---- DeltaNet internals backward ----
     let dq_flat = dev.alloc(nt * qd)?;
@@ -2135,46 +3227,166 @@ fn deltanet_block_backward(
     let d_onorm = dev.alloc(cfg.head_dim)?;
     k_zero(dev, &d_onorm, cfg.head_dim)?;
     crate::dn::dn_backward(
-        dev, dn, cfg, &d_out_flat, &bo.dn_o_norm.unwrap().slice(w),
-        &dq_flat, &dk_flat, &dv_flat, &dg_flat, &dalpha, &dbeta, &d_onorm, bf16,
+        dev,
+        dn,
+        cfg,
+        &d_out_flat,
+        &bo.dn_o_norm.unwrap().slice(w),
+        &dq_flat,
+        &dk_flat,
+        &dv_flat,
+        &dg_flat,
+        &dalpha,
+        &dbeta,
+        &d_onorm,
+        bf16,
     )?;
     k_add_inplace(dev, &bo.dn_o_norm.unwrap().slice(g), &d_onorm, cfg.head_dim)?;
 
     // ---- projection linears backward accumulate into sc.dx (d ln_a) ----
     k_zero(dev, &sc.dx, nt * d)?;
     linear_bwd(
-        dev, &dq_flat, nt, &sc.ln_a, d, &bo.dn_q.unwrap().slice(w), qd,
-        &bo.dn_q.unwrap().slice(g), &sc.dx, true, &sc.tmp_g, &sc.tmp_x, &sc.tmp_w, bf16, false, true,
+        dev,
+        &dq_flat,
+        nt,
+        &sc.ln_a,
+        d,
+        &bo.dn_q.unwrap().slice(w),
+        qd,
+        &bo.dn_q.unwrap().slice(g),
+        &sc.dx,
+        true,
+        &sc.tmp_g,
+        &sc.tmp_x,
+        &sc.tmp_w,
+        bf16,
+        false,
+        true,
     )?;
     linear_bwd(
-        dev, &dk_flat, nt, &sc.ln_a, d, &bo.dn_k.unwrap().slice(w), qd,
-        &bo.dn_k.unwrap().slice(g), &sc.dx, true, &sc.tmp_g, &sc.tmp_x, &sc.tmp_w, bf16, false, true,
+        dev,
+        &dk_flat,
+        nt,
+        &sc.ln_a,
+        d,
+        &bo.dn_k.unwrap().slice(w),
+        qd,
+        &bo.dn_k.unwrap().slice(g),
+        &sc.dx,
+        true,
+        &sc.tmp_g,
+        &sc.tmp_x,
+        &sc.tmp_w,
+        bf16,
+        false,
+        true,
     )?;
     linear_bwd(
-        dev, &dv_flat, nt, &sc.ln_a, d, &bo.dn_v.unwrap().slice(w), qd,
-        &bo.dn_v.unwrap().slice(g), &sc.dx, true, &sc.tmp_g, &sc.tmp_x, &sc.tmp_w, bf16, false, true,
+        dev,
+        &dv_flat,
+        nt,
+        &sc.ln_a,
+        d,
+        &bo.dn_v.unwrap().slice(w),
+        qd,
+        &bo.dn_v.unwrap().slice(g),
+        &sc.dx,
+        true,
+        &sc.tmp_g,
+        &sc.tmp_x,
+        &sc.tmp_w,
+        bf16,
+        false,
+        true,
     )?;
     linear_bwd(
-        dev, &dg_flat, nt, &sc.ln_a, d, &bo.dn_g.unwrap().slice(w), qd,
-        &bo.dn_g.unwrap().slice(g), &sc.dx, true, &sc.tmp_g, &sc.tmp_x, &sc.tmp_w, bf16, false, true,
+        dev,
+        &dg_flat,
+        nt,
+        &sc.ln_a,
+        d,
+        &bo.dn_g.unwrap().slice(w),
+        qd,
+        &bo.dn_g.unwrap().slice(g),
+        &sc.dx,
+        true,
+        &sc.tmp_g,
+        &sc.tmp_x,
+        &sc.tmp_w,
+        bf16,
+        false,
+        true,
     )?;
     linear_bwd_bias(
-        dev, &dalpha, nt, &sc.ln_a, d, &bo.dn_alpha_w.unwrap().slice(w), nh,
-        &bo.dn_alpha_w.unwrap().slice(g), &bo.dn_alpha_b.unwrap().slice(g),
-        &sc.dx, true, &sc.tmp_g, &sc.tmp_x, &sc.tmp_w, bf16, true,
+        dev,
+        &dalpha,
+        nt,
+        &sc.ln_a,
+        d,
+        &bo.dn_alpha_w.unwrap().slice(w),
+        nh,
+        &bo.dn_alpha_w.unwrap().slice(g),
+        &bo.dn_alpha_b.unwrap().slice(g),
+        &sc.dx,
+        true,
+        &sc.tmp_g,
+        &sc.tmp_x,
+        &sc.tmp_w,
+        bf16,
+        true,
     )?;
     linear_bwd_bias(
-        dev, &dbeta, nt, &sc.ln_a, d, &bo.dn_beta_w.unwrap().slice(w), nh,
-        &bo.dn_beta_w.unwrap().slice(g), &bo.dn_beta_b.unwrap().slice(g),
-        &sc.dx, true, &sc.tmp_g, &sc.tmp_x, &sc.tmp_w, bf16, true,
+        dev,
+        &dbeta,
+        nt,
+        &sc.ln_a,
+        d,
+        &bo.dn_beta_w.unwrap().slice(w),
+        nh,
+        &bo.dn_beta_w.unwrap().slice(g),
+        &bo.dn_beta_b.unwrap().slice(g),
+        &sc.dx,
+        true,
+        &sc.tmp_g,
+        &sc.tmp_x,
+        &sc.tmp_w,
+        bf16,
+        true,
     )?;
     // norm1 backward params + dx, plus residual grad_x1
-    let d_fa = if film_a.is_some() { Some(dev.alloc(d)?) } else { None };
-    k_rmsnorm_bwd_w(dev, &bo.norm1_w.slice(g), d_fa.as_ref(), &sc.dx, x_in, &sc.rstd_a, &bo.norm1_w.slice(w), film_a, nt, d)?;
+    let d_fa = if film_a.is_some() {
+        Some(dev.alloc(d)?)
+    } else {
+        None
+    };
+    k_rmsnorm_bwd_w(
+        dev,
+        &bo.norm1_w.slice(g),
+        d_fa.as_ref(),
+        &sc.dx,
+        x_in,
+        &sc.rstd_a,
+        &bo.norm1_w.slice(w),
+        film_a,
+        nt,
+        d,
+    )?;
     if let (Some(dfa), Some(ga)) = (d_fa.as_ref(), film_a_g) {
         k_add_inplace(dev, ga, dfa, d)?;
     }
-    k_rmsnorm_bwd_dx(dev, dx_out, &sc.dx, x_in, &sc.rstd_a, &bo.norm1_w.slice(w), film_a, nt, d, false, false)?;
+    k_rmsnorm_bwd_dx(
+        dev,
+        dx_out,
+        &sc.dx,
+        x_in,
+        &sc.rstd_a,
+        &bo.norm1_w.slice(w),
+        film_a,
+        nt,
+        d,
+        false,
+        false,
+    )?;
     k_add_inplace(dev, dx_out, &grad_x1, nt * d)?;
     Ok(())
 }
@@ -2261,7 +3473,9 @@ fn head_forward_backward(
                 wte.slice(v0 * d..(v0 + vlen) * d)
             };
             let c_slice = sc.logits.slice(v0..(rows - 1) * vocab + v0 + vlen);
-            dev.gemm_ld(false, true, rows, vlen, d, 1.0, &xr, d, &wr, d, 0.0, &c_slice, vocab)?;
+            dev.gemm_ld(
+                false, true, rows, vlen, d, 1.0, &xr, d, &wr, d, 0.0, &c_slice, vocab,
+            )?;
             v0 += vlen;
         }
         dev.launch(
@@ -2294,7 +3508,9 @@ fn head_forward_backward(
                 wte.slice(v0 * d..(v0 + vlen) * d)
             };
             let g_slice = sc.logits.slice(v0..(rows - 1) * vocab + v0 + vlen);
-            dev.gemm_ld(false, false, rows, d, vlen, 1.0, &g_slice, vocab, &wr, d, 1.0, &dxv, d)?;
+            dev.gemm_ld(
+                false, false, rows, d, vlen, 1.0, &g_slice, vocab, &wr, d, 1.0, &dxv, d,
+            )?;
             v0 += vlen;
         }
         if bf16 {
@@ -2306,7 +3522,7 @@ fn head_forward_backward(
             (rows as u32, 1, 1),
             (256, 1, 1),
             &[
-                Arg::buf(&if dxe_accum { dxe.clone() } else { dxe.clone() }),
+                Arg::buf(dxe),
                 Arg::buf(&dxv),
                 i32a(1),
                 i32a(nt as i32),
@@ -2325,7 +3541,9 @@ fn head_forward_backward(
             let vlen = vch.min(vocab - v0);
             let g_slice = sc.logits.slice(v0..(rows - 1) * vocab + v0 + vlen);
             let dw = sc.tmp_w.slice(0..vlen * d);
-            dev.gemm_ld(true, false, vlen, d, rows, 1.0, &g_slice, vocab, &xr, d, 0.0, &dw, d)?;
+            dev.gemm_ld(
+                true, false, vlen, d, rows, 1.0, &g_slice, vocab, &xr, d, 0.0, &dw, d,
+            )?;
             let gw_s = g_wte.slice(v0 * d..(v0 + vlen) * d);
             if bf16 {
                 k_add_round(dev, &gw_s, &dw, vlen * d)?;
@@ -2336,7 +3554,11 @@ fn head_forward_backward(
         }
     }
     let lv = dev.clone_dtoh(&sc.loss_val.slice(0..2))?;
-    sc.last_ce = if ls_scale != 0.0 { lv[1] / ls_scale } else { f32::NAN };
+    sc.last_ce = if ls_scale != 0.0 {
+        lv[1] / ls_scale
+    } else {
+        f32::NAN
+    };
     Ok(lv[0])
 }
 
@@ -2362,21 +3584,64 @@ fn mtp_forward(
     let ne = dev.alloc(rows * d)?;
     let rstd = dev.alloc(rows)?;
     let rstd2 = dev.alloc(rows)?;
-    k_rmsnorm_fwd(dev, &nh, &rstd, h_pack, &offs.mtp_norm_h.unwrap().slice(w), None, rows, d, cfg.rms_eps, rmode)?;
-    k_rmsnorm_fwd(dev, &ne, &rstd2, next_emb, &offs.mtp_norm_e.unwrap().slice(w), None, rows, d, cfg.rms_eps, rmode)?;
+    k_rmsnorm_fwd(
+        dev,
+        &nh,
+        &rstd,
+        h_pack,
+        &offs.mtp_norm_h.unwrap().slice(w),
+        None,
+        rows,
+        d,
+        cfg.rms_eps,
+        rmode,
+    )?;
+    k_rmsnorm_fwd(
+        dev,
+        &ne,
+        &rstd2,
+        next_emb,
+        &offs.mtp_norm_e.unwrap().slice(w),
+        None,
+        rows,
+        d,
+        cfg.rms_eps,
+        rmode,
+    )?;
     // fused = cat(norm_h(h), norm_e(e)) [rows, 2D]; proj_out = fused @ W^T (W is [D, 2D]).
     let fused = dev.alloc(rows * 2 * d)?;
     concat_halves(dev, &fused, &nh, &ne, rows, d)?;
     let proj_out = dev.alloc(rows * d)?;
     linear_fwd(
-        dev, &fused, rows, 2 * d, &offs.mtp_proj.unwrap().slice(w), d, &proj_out,
-        &sc.tmp_g, &sc.tmp_w, bf16, bf16, true,
+        dev,
+        &fused,
+        rows,
+        2 * d,
+        &offs.mtp_proj.unwrap().slice(w),
+        d,
+        &proj_out,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        bf16,
+        true,
     )?;
     // sum = h_pack + proj_out (fp32), out_norm(sum)
     let sum = dev.alloc(rows * d)?;
     k_add_out_impl(dev, &sum, h_pack, &proj_out, rows * d)?;
     let rstd3 = dev.alloc(rows)?;
-    k_rmsnorm_fwd(dev, mtp_hidden, &rstd3, &sum, &offs.mtp_out_norm.unwrap().slice(w), None, rows, d, cfg.rms_eps, rmode)?;
+    k_rmsnorm_fwd(
+        dev,
+        mtp_hidden,
+        &rstd3,
+        &sum,
+        &offs.mtp_out_norm.unwrap().slice(w),
+        None,
+        rows,
+        d,
+        cfg.rms_eps,
+        rmode,
+    )?;
     Ok(())
 }
 
@@ -2406,20 +3671,63 @@ fn mtp_backward(
     let ne = dev.alloc(rows * d)?;
     let rstd = dev.alloc(rows)?;
     let rstd2 = dev.alloc(rows)?;
-    k_rmsnorm_fwd(dev, &nh, &rstd, h_pack, &offs.mtp_norm_h.unwrap().slice(w), None, rows, d, cfg.rms_eps, rmode)?;
-    k_rmsnorm_fwd(dev, &ne, &rstd2, next_emb, &offs.mtp_norm_e.unwrap().slice(w), None, rows, d, cfg.rms_eps, rmode)?;
+    k_rmsnorm_fwd(
+        dev,
+        &nh,
+        &rstd,
+        h_pack,
+        &offs.mtp_norm_h.unwrap().slice(w),
+        None,
+        rows,
+        d,
+        cfg.rms_eps,
+        rmode,
+    )?;
+    k_rmsnorm_fwd(
+        dev,
+        &ne,
+        &rstd2,
+        next_emb,
+        &offs.mtp_norm_e.unwrap().slice(w),
+        None,
+        rows,
+        d,
+        cfg.rms_eps,
+        rmode,
+    )?;
     // recompute fused, proj and sum
     let fused = dev.alloc(rows * 2 * d)?;
     concat_halves(dev, &fused, &nh, &ne, rows, d)?;
     let proj_out = dev.alloc(rows * d)?;
     linear_fwd(
-        dev, &fused, rows, 2 * d, &offs.mtp_proj.unwrap().slice(w), d, &proj_out,
-        &sc.tmp_g, &sc.tmp_w, bf16, bf16, true,
+        dev,
+        &fused,
+        rows,
+        2 * d,
+        &offs.mtp_proj.unwrap().slice(w),
+        d,
+        &proj_out,
+        &sc.tmp_g,
+        &sc.tmp_w,
+        bf16,
+        bf16,
+        true,
     )?;
     let sum = dev.alloc(rows * d)?;
     k_add_out_impl(dev, &sum, h_pack, &proj_out, rows * d)?;
     let rstd3 = dev.alloc(rows)?;
-    k_rmsnorm_fwd(dev, &sc.t3.slice(0..rows * d), &rstd3, &sum, &offs.mtp_out_norm.unwrap().slice(w), None, rows, d, cfg.rms_eps, rmode)?;
+    k_rmsnorm_fwd(
+        dev,
+        &sc.t3.slice(0..rows * d),
+        &rstd3,
+        &sum,
+        &offs.mtp_out_norm.unwrap().slice(w),
+        None,
+        rows,
+        d,
+        cfg.rms_eps,
+        rmode,
+    )?;
     // d sum = out_norm_bwd(d mtp_hidden) (the grad is rounded to bf16 in bf16 mode)
     let dsum = dev.alloc(rows * d)?;
     let dy = if bf16 {
@@ -2429,8 +3737,31 @@ fn mtp_backward(
     } else {
         mtp_hidden_grad.clone()
     };
-    k_rmsnorm_bwd_dx(dev, &dsum, &dy, &sum, &rstd3, &offs.mtp_out_norm.unwrap().slice(w), None, rows, d, false, false)?;
-    k_rmsnorm_bwd_w(dev, &offs.mtp_out_norm.unwrap().slice(g), None, &dy, &sum, &rstd3, &offs.mtp_out_norm.unwrap().slice(w), None, rows, d)?;
+    k_rmsnorm_bwd_dx(
+        dev,
+        &dsum,
+        &dy,
+        &sum,
+        &rstd3,
+        &offs.mtp_out_norm.unwrap().slice(w),
+        None,
+        rows,
+        d,
+        false,
+        false,
+    )?;
+    k_rmsnorm_bwd_w(
+        dev,
+        &offs.mtp_out_norm.unwrap().slice(g),
+        None,
+        &dy,
+        &sum,
+        &rstd3,
+        &offs.mtp_out_norm.unwrap().slice(w),
+        None,
+        rows,
+        d,
+    )?;
     // grad wrt h_pack residual = dsum (+ dh_pack)
     if accum_h {
         k_add_inplace(dev, dh_pack, &dsum, rows * d)?;
@@ -2440,20 +3771,79 @@ fn mtp_backward(
     // proj backward: dW += dsum^T @ fused ; dfused = dsum @ W, split into (dnh, dne)
     let dfused = dev.alloc(rows * 2 * d)?;
     linear_bwd(
-        dev, &dsum, rows, &fused, 2 * d, &offs.mtp_proj.unwrap().slice(w), d,
-        &offs.mtp_proj.unwrap().slice(g), &dfused, false, &sc.tmp_g, &sc.tmp_x, &sc.tmp_w,
-        bf16, false, bf16,
+        dev,
+        &dsum,
+        rows,
+        &fused,
+        2 * d,
+        &offs.mtp_proj.unwrap().slice(w),
+        d,
+        &offs.mtp_proj.unwrap().slice(g),
+        &dfused,
+        false,
+        &sc.tmp_g,
+        &sc.tmp_x,
+        &sc.tmp_w,
+        bf16,
+        false,
+        bf16,
     )?;
     let dnh = dev.alloc(rows * d)?;
     let dne = dev.alloc(rows * d)?;
     split_halves(dev, &dnh, &dne, &dfused, rows, d)?;
     // norm_h bwd -> dh_pack += ; norm_e bwd -> dnext_emb
     let dnh_input = dev.alloc(rows * d)?;
-    k_rmsnorm_bwd_dx(dev, &dnh_input, &dnh, h_pack, &rstd, &offs.mtp_norm_h.unwrap().slice(w), None, rows, d, false, false)?;
-    k_rmsnorm_bwd_w(dev, &offs.mtp_norm_h.unwrap().slice(g), None, &dnh, h_pack, &rstd, &offs.mtp_norm_h.unwrap().slice(w), None, rows, d)?;
+    k_rmsnorm_bwd_dx(
+        dev,
+        &dnh_input,
+        &dnh,
+        h_pack,
+        &rstd,
+        &offs.mtp_norm_h.unwrap().slice(w),
+        None,
+        rows,
+        d,
+        false,
+        false,
+    )?;
+    k_rmsnorm_bwd_w(
+        dev,
+        &offs.mtp_norm_h.unwrap().slice(g),
+        None,
+        &dnh,
+        h_pack,
+        &rstd,
+        &offs.mtp_norm_h.unwrap().slice(w),
+        None,
+        rows,
+        d,
+    )?;
     k_add_inplace(dev, dh_pack, &dnh_input, rows * d)?;
-    k_rmsnorm_bwd_dx(dev, dnext_emb, &dne, next_emb, &rstd2, &offs.mtp_norm_e.unwrap().slice(w), None, rows, d, false, false)?;
-    k_rmsnorm_bwd_w(dev, &offs.mtp_norm_e.unwrap().slice(g), None, &dne, next_emb, &rstd2, &offs.mtp_norm_e.unwrap().slice(w), None, rows, d)?;
+    k_rmsnorm_bwd_dx(
+        dev,
+        dnext_emb,
+        &dne,
+        next_emb,
+        &rstd2,
+        &offs.mtp_norm_e.unwrap().slice(w),
+        None,
+        rows,
+        d,
+        false,
+        false,
+    )?;
+    k_rmsnorm_bwd_w(
+        dev,
+        &offs.mtp_norm_e.unwrap().slice(g),
+        None,
+        &dne,
+        next_emb,
+        &rstd2,
+        &offs.mtp_norm_e.unwrap().slice(w),
+        None,
+        rows,
+        d,
+    )?;
     Ok(())
 }
 
@@ -2464,7 +3854,15 @@ fn concat_halves(dev: &Device, out: &Buf, a: &Buf, b: &Buf, rows: usize, d: usiz
             "k_unpack_rows",
             (rows as u32, 1, 1),
             (256, 1, 1),
-            &[Arg::buf(out), Arg::buf(src), i32a(rows as i32), i32a(2), i32a(d as i32), i32a(half), i32a(1)],
+            &[
+                Arg::buf(out),
+                Arg::buf(src),
+                i32a(rows as i32),
+                i32a(2),
+                i32a(d as i32),
+                i32a(half),
+                i32a(1),
+            ],
         )?;
     }
     Ok(())
@@ -2477,7 +3875,15 @@ fn split_halves(dev: &Device, a: &Buf, b: &Buf, inp: &Buf, rows: usize, d: usize
             "k_pack_rows",
             (rows as u32, 1, 1),
             (256, 1, 1),
-            &[Arg::buf(dst), Arg::buf(inp), i32a(rows as i32), i32a(2), i32a(d as i32), i32a(half), i32a(1)],
+            &[
+                Arg::buf(dst),
+                Arg::buf(inp),
+                i32a(rows as i32),
+                i32a(2),
+                i32a(d as i32),
+                i32a(half),
+                i32a(1),
+            ],
         )?;
     }
     Ok(())
@@ -2491,7 +3897,6 @@ fn k_add_out_impl(dev: &Device, out: &Buf, a: &Buf, b: &Buf, n: usize) -> Result
         &[Arg::buf(out), Arg::buf(a), Arg::buf(b), Arg::I64(n as i64)],
     )
 }
-
 
 // ---------------------------------------------------------------------------
 // Training step: forward, CE + z-loss + MTP, full backward, optimizer
@@ -2532,7 +3937,11 @@ pub struct V17Prof {
 
 impl V17Prof {
     fn new(on: bool) -> Self {
-        V17Prof { on, last: std::time::Instant::now(), acc: Vec::new() }
+        V17Prof {
+            on,
+            last: std::time::Instant::now(),
+            acc: Vec::new(),
+        }
     }
     fn start(&mut self, dev: &Device) -> Result<()> {
         if self.on {
@@ -2558,11 +3967,16 @@ impl V17Prof {
 }
 
 fn debug_on() -> bool {
-    std::env::var_os("CROWDGPT_V17_DEBUG").is_some()
+    crate::env_flag("CROWDGPT_V17_DEBUG")
 }
 
 fn buf_norm(dev: &Device, b: &Buf) -> Result<f64> {
-    Ok(dev.clone_dtoh(b)?.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt())
+    Ok(dev
+        .clone_dtoh(b)?
+        .iter()
+        .map(|&v| (v as f64) * (v as f64))
+        .sum::<f64>()
+        .sqrt())
 }
 
 impl V17Engine {
@@ -2602,8 +4016,19 @@ impl V17Engine {
         let g_wte = offs.embed.slice(&g);
         let dxe = self.grad_a.slice(0..nt * d);
         let mut total = head_forward_backward(
-            &dev, &cfg, &wte, &g_wte, &mut self.sc, &self.h_final, y, nt, ls,
-            cfg.z_loss_weight, &dxe, false, bf16,
+            &dev,
+            &cfg,
+            &wte,
+            &g_wte,
+            &mut self.sc,
+            &self.h_final,
+            y,
+            nt,
+            ls,
+            cfg.z_loss_weight,
+            &dxe,
+            false,
+            bf16,
         )?;
         self.last_ce = self.sc.last_ce;
         prof.mark(&dev, "head CE fwd+bwd")?;
@@ -2631,29 +4056,84 @@ impl V17Engine {
                 "k_pack_mtp_rows",
                 (rows as u32, 1, 1),
                 (256, 1, 1),
-                &[Arg::buf(&h_pack), Arg::buf(&self.h_final), i32a(b as i32), i32a(t as i32), i32a(d as i32)],
+                &[
+                    Arg::buf(&h_pack),
+                    Arg::buf(&self.h_final),
+                    i32a(b as i32),
+                    i32a(t as i32),
+                    i32a(d as i32),
+                ],
             )?;
             k_embed_gather_kernel(&dev, &e_pack, &wte, &mtp_ids, rows, d)?;
-            mtp_forward(&dev, &cfg, &offs, &w, &mut self.sc, &h_pack, &e_pack, &hid, rows, bf16)?;
-            let mtp_l = head_forward_backward(
-                &dev, &cfg, &wte, &g_wte, &mut self.sc, &hid, &y_next, rows,
-                ls * cfg.mtp_weight, 0.0, &dhid, false, bf16,
+            mtp_forward(
+                &dev,
+                &cfg,
+                &offs,
+                &w,
+                &mut self.sc,
+                &h_pack,
+                &e_pack,
+                &hid,
+                rows,
+                bf16,
             )?;
-            if std::env::var_os("CROWDGPT_V17_DEBUG").is_some() {
-                let hn: f64 = dev.clone_dtoh(&hid)?.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
-                eprintln!("[v17] main {:.8} mtp {:.8} mtp_hidden_norm {hn:.6e}", total / ls, mtp_l / (ls * cfg.mtp_weight));
+            let mtp_l = head_forward_backward(
+                &dev,
+                &cfg,
+                &wte,
+                &g_wte,
+                &mut self.sc,
+                &hid,
+                &y_next,
+                rows,
+                ls * cfg.mtp_weight,
+                0.0,
+                &dhid,
+                false,
+                bf16,
+            )?;
+            if crate::env_flag("CROWDGPT_V17_DEBUG") {
+                let hn: f64 = dev
+                    .clone_dtoh(&hid)?
+                    .iter()
+                    .map(|&v| (v as f64) * (v as f64))
+                    .sum::<f64>()
+                    .sqrt();
+                eprintln!(
+                    "[v17] main {:.8} mtp {:.8} mtp_hidden_norm {hn:.6e}",
+                    total / ls,
+                    mtp_l / (ls * cfg.mtp_weight)
+                );
             }
             total += mtp_l;
             // hid is free now: reuse it for d(h_pack).
             mtp_backward(
-                &dev, &cfg, &offs, &w, &g, &mut self.sc, &h_pack, &e_pack, &dhid, &hid, &de,
-                rows, bf16, false,
+                &dev,
+                &cfg,
+                &offs,
+                &w,
+                &g,
+                &mut self.sc,
+                &h_pack,
+                &e_pack,
+                &dhid,
+                &hid,
+                &de,
+                rows,
+                bf16,
+                false,
             )?;
             dev.launch(
                 "k_unpack_mtp_add",
                 (rows as u32, 1, 1),
                 (256, 1, 1),
-                &[Arg::buf(&dxe), Arg::buf(&hid), i32a(b as i32), i32a(t as i32), i32a(d as i32)],
+                &[
+                    Arg::buf(&dxe),
+                    Arg::buf(&hid),
+                    i32a(b as i32),
+                    i32a(t as i32),
+                    i32a(d as i32),
+                ],
             )?;
             k_embed_bwd_kernel(&dev, &de, &g_wte, &mtp_ids, rows, d)?;
         }
@@ -2665,8 +4145,31 @@ impl V17Engine {
         let mut other = self.grad_a.slice(0..nt * d);
         {
             let x_last = self.ckpt[n_eff].slice(0..nt * d);
-            k_rmsnorm_bwd_dx(&dev, &cur, &dxe, &x_last, &self.h_final_rstd, &offs.norm_w.slice(&w), None, nt, d, false, false)?;
-            k_rmsnorm_bwd_w(&dev, &offs.norm_w.slice(&g), None, &dxe, &x_last, &self.h_final_rstd, &offs.norm_w.slice(&w), None, nt, d)?;
+            k_rmsnorm_bwd_dx(
+                &dev,
+                &cur,
+                &dxe,
+                &x_last,
+                &self.h_final_rstd,
+                &offs.norm_w.slice(&w),
+                None,
+                nt,
+                d,
+                false,
+                false,
+            )?;
+            k_rmsnorm_bwd_w(
+                &dev,
+                &offs.norm_w.slice(&g),
+                None,
+                &dxe,
+                &x_last,
+                &self.h_final_rstd,
+                &offs.norm_w.slice(&w),
+                None,
+                nt,
+                d,
+            )?;
         }
 
         let v0 = self.v0.slice(0..nt * kvd);
@@ -2688,10 +4191,26 @@ impl V17Engine {
             let xin = self.ckpt[exit_base + ei].slice(0..nt * d);
             let dal = bo.v_res_alpha.map(|p| p.slice(&g));
             gqa_block_backward(
-                &dev, &cfg, bo, &w, &g, &mut self.sc, &xin, &cur, &other, b, t, bf16,
-                None, None, None, None,
+                &dev,
+                &cfg,
+                bo,
+                &w,
+                &g,
+                &mut self.sc,
+                &xin,
+                &cur,
+                &other,
+                b,
+                t,
+                bf16,
+                None,
+                None,
+                None,
+                None,
                 if use_vres { Some(&v0) } else { None },
-                Some(&dv0), dal.as_ref(), None,
+                Some(&dv0),
+                dal.as_ref(),
+                None,
             )?;
             prof.mark(&dev, "bwd GQA block")?;
             std::mem::swap(&mut cur, &mut other);
@@ -2711,17 +4230,49 @@ impl V17Engine {
                 let fmg = film_slice(&cfg, bo.loop_film_mlp, &g, lp);
                 if bo.use_deltanet {
                     deltanet_block_backward(
-                        &dev, &cfg, bo, &w, &g, &mut self.sc, &mut self.dn, &xin, &cur, &other,
-                        b, t, bf16, lp as i32, fa.as_ref(), fm.as_ref(), fag.as_ref(), fmg.as_ref(),
+                        &dev,
+                        &cfg,
+                        bo,
+                        &w,
+                        &g,
+                        &mut self.sc,
+                        &mut self.dn,
+                        &xin,
+                        &cur,
+                        &other,
+                        b,
+                        t,
+                        bf16,
+                        lp as i32,
+                        fa.as_ref(),
+                        fm.as_ref(),
+                        fag.as_ref(),
+                        fmg.as_ref(),
                     )?;
                     prof.mark(&dev, "bwd DeltaNet block")?;
                 } else {
                     let dal = bo.v_res_alpha.map(|p| p.slice(&g));
                     gqa_block_backward(
-                        &dev, &cfg, bo, &w, &g, &mut self.sc, &xin, &cur, &other, b, t, bf16,
-                        fa.as_ref(), fm.as_ref(), fag.as_ref(), fmg.as_ref(),
+                        &dev,
+                        &cfg,
+                        bo,
+                        &w,
+                        &g,
+                        &mut self.sc,
+                        &xin,
+                        &cur,
+                        &other,
+                        b,
+                        t,
+                        bf16,
+                        fa.as_ref(),
+                        fm.as_ref(),
+                        fag.as_ref(),
+                        fmg.as_ref(),
                         if use_vres { Some(&v0) } else { None },
-                        Some(&dv0), dal.as_ref(), None,
+                        Some(&dv0),
+                        dal.as_ref(),
+                        None,
                     )?;
                     prof.mark(&dev, "bwd GQA block")?;
                 }
@@ -2740,11 +4291,42 @@ impl V17Engine {
                 let rstd = self.loop_rstd[lp].slice(0..nt);
                 let prev = self.loop_prev[lp].slice(0..nt * d);
                 // other = d mixed
-                k_rmsnorm_bwd_dx(&dev, &other, &cur, &mixed, &rstd, &offs.loop_norm_w.slice(&w), None, nt, d, false, false)?;
-                k_rmsnorm_bwd_w(&dev, &offs.loop_norm_w.slice(&g), None, &cur, &mixed, &rstd, &offs.loop_norm_w.slice(&w), None, nt, d)?;
+                k_rmsnorm_bwd_dx(
+                    &dev,
+                    &other,
+                    &cur,
+                    &mixed,
+                    &rstd,
+                    &offs.loop_norm_w.slice(&w),
+                    None,
+                    nt,
+                    d,
+                    false,
+                    false,
+                )?;
+                k_rmsnorm_bwd_w(
+                    &dev,
+                    &offs.loop_norm_w.slice(&g),
+                    None,
+                    &cur,
+                    &mixed,
+                    &rstd,
+                    &offs.loop_norm_w.slice(&w),
+                    None,
+                    nt,
+                    d,
+                )?;
                 // d alpha_raw = sigmoid' * sum(d mixed * (prev - x_entry))
                 let diff = self.sc.t2.slice(0..nt * d);
-                k_lincomb(&dev, &diff, &prev, &self.x_entry.slice(0..nt * d), 1.0, -1.0, nt * d)?;
+                k_lincomb(
+                    &dev,
+                    &diff,
+                    &prev,
+                    &self.x_entry.slice(0..nt * d),
+                    1.0,
+                    -1.0,
+                    nt * d,
+                )?;
                 let s = dot_dev(&dev, &self.sc.norm_val, &other, &diff, nt * d)?;
                 add_scalar_grad(&dev, &g, offs.loop_alpha.off + lp, s * a * (1.0 - a))?;
                 k_lincomb(&dev, &dx_entry, &dx_entry, &other, 1.0, 1.0 - a, nt * d)?;
@@ -2771,8 +4353,22 @@ impl V17Engine {
             let consumer = i > 0 && use_vres;
             let producer = i == 0 && use_vres;
             gqa_block_backward(
-                &dev, &cfg, bo, &w, &g, &mut self.sc, &xin, &cur, &other, b, t, bf16,
-                None, None, None, None,
+                &dev,
+                &cfg,
+                bo,
+                &w,
+                &g,
+                &mut self.sc,
+                &xin,
+                &cur,
+                &other,
+                b,
+                t,
+                bf16,
+                None,
+                None,
+                None,
+                None,
                 if consumer { Some(&v0) } else { None },
                 if consumer { Some(&dv0) } else { None },
                 dal.as_ref(),
@@ -2816,14 +4412,50 @@ impl V17Engine {
         k_scale(&dev, &dp, nt * d, tg)?;
         let d_en = self.sc.dx2.slice(0..nt * de);
         linear_bwd(
-            &dev, &dp, nt, &en, de, &offs.engram_proj.unwrap().slice(w), d,
-            &offs.engram_proj.unwrap().slice(g), &d_en, false, &self.sc.tmp_g, &self.sc.tmp_x,
-            &self.sc.tmp_w, bf16, false, bf16,
+            &dev,
+            &dp,
+            nt,
+            &en,
+            de,
+            &offs.engram_proj.unwrap().slice(w),
+            d,
+            &offs.engram_proj.unwrap().slice(g),
+            &d_en,
+            false,
+            &self.sc.tmp_g,
+            &self.sc.tmp_x,
+            &self.sc.tmp_w,
+            bf16,
+            false,
+            bf16,
         )?;
         let d_e = self.sc.dx.slice(0..nt * de);
         let nw = offs.engram_norm.unwrap();
-        k_rmsnorm_bwd_dx(&dev, &d_e, &d_en, &e, &rstd, &nw.slice(w), None, nt, de, false, false)?;
-        k_rmsnorm_bwd_w(&dev, &nw.slice(g), None, &d_en, &e, &rstd, &nw.slice(w), None, nt, de)?;
+        k_rmsnorm_bwd_dx(
+            &dev,
+            &d_e,
+            &d_en,
+            &e,
+            &rstd,
+            &nw.slice(w),
+            None,
+            nt,
+            de,
+            false,
+            false,
+        )?;
+        k_rmsnorm_bwd_w(
+            &dev,
+            &nw.slice(g),
+            None,
+            &d_en,
+            &e,
+            &rstd,
+            &nw.slice(w),
+            None,
+            nt,
+            de,
+        )?;
         // e = 0.5 * (table[h2] + table[h3]) -> each row gets 0.5 * d_e
         let host = dev.clone_dtoh(&d_e)?;
         let mut grads = std::mem::take(&mut self.engram_grads);
@@ -2895,7 +4527,22 @@ impl V17Engine {
         let out = dev.alloc(nt * d)?;
         let xin = self.ckpt[0].slice(0..nt * d);
         let bo = self.offs.entry[0].clone();
-        gqa_block_forward(&dev, &cfg, &bo, &self.w_gpu, &mut self.sc, &xin, &out, b, t, false, None, None, None, None)?;
+        gqa_block_forward(
+            &dev,
+            &cfg,
+            &bo,
+            &self.w_gpu,
+            &mut self.sc,
+            &xin,
+            &out,
+            b,
+            t,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )?;
         let sc = &self.sc;
         for (name, buf, len) in [
             ("ln_a", &sc.ln_a, nt * d),
@@ -2918,7 +4565,10 @@ impl V17Engine {
         let nt_d = self.nt * self.cfg.dim;
         let norm = |b: &Buf| -> Result<f64> {
             let h = self.gpu.clone_dtoh(&b.slice(0..nt_d))?;
-            Ok(h.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt())
+            Ok(h.iter()
+                .map(|&v| (v as f64) * (v as f64))
+                .sum::<f64>()
+                .sqrt())
         };
         let n_eff = self.cfg.effective_layers();
         let mut v = Vec::with_capacity(n_eff);
@@ -2944,7 +4594,11 @@ impl V17Engine {
     /// Ends an accumulation window. `accum_count < accum_target` rescales the
     /// partial window to a full-window mean first. Returns
     /// `(seconds, pre-clip grad norm, finite)`; a non-finite window is skipped.
-    pub fn window_end_scaled(&mut self, accum_count: usize, accum_target: usize) -> Result<(f64, f32, bool)> {
+    pub fn window_end_scaled(
+        &mut self,
+        accum_count: usize,
+        accum_target: usize,
+    ) -> Result<(f64, f32, bool)> {
         use crate::params::{BASE_BETA1, BASE_BETA2, BASE_EPS, BASE_WD};
         use rayon::prelude::*;
         let start = std::time::Instant::now();
@@ -2968,11 +4622,20 @@ impl V17Engine {
             "k_sumsq",
             (grid_for(total), 1, 1),
             (256, 1, 1),
-            &[Arg::buf(&self.g_gpu), Arg::I64(total as i64), Arg::buf(&self.sc.norm_val)],
+            &[
+                Arg::buf(&self.g_gpu),
+                Arg::I64(total as i64),
+                Arg::buf(&self.sc.norm_val),
+            ],
         )?;
-        let norm = dev.clone_dtoh(&self.sc.norm_val.slice(0..1))?[0].max(0.0).sqrt();
+        let norm = dev.clone_dtoh(&self.sc.norm_val.slice(0..1))?[0]
+            .max(0.0)
+            .sqrt();
         let finite = norm.is_finite()
-            && self.engram_grads.values().all(|g| g.iter().all(|v| v.is_finite()));
+            && self
+                .engram_grads
+                .values()
+                .all(|g| g.iter().all(|v| v.is_finite()));
         if finite {
             let coef = (1.0f32 / (norm + 1e-6)).min(1.0);
             if coef < 1.0 {
@@ -3026,7 +4689,12 @@ impl V17Engine {
                         }
                     };
                     const CH: usize = 16384;
-                    let (ws, ms, vs, gs) = (&mut w[r.clone()], &mut m[r.clone()], &mut v[r.clone()], &g[r]);
+                    let (ws, ms, vs, gs) = (
+                        &mut w[r.clone()],
+                        &mut m[r.clone()],
+                        &mut v[r.clone()],
+                        &g[r],
+                    );
                     if ws.len() >= 2 * CH {
                         ws.par_chunks_mut(CH)
                             .zip(ms.par_chunks_mut(CH))
