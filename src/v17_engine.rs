@@ -8,7 +8,7 @@
 use anyhow::{Result, bail};
 use std::collections::HashMap;
 
-use crate::backend::{Arg, Buf, Device, Precision};
+use crate::backend::{Arg, Bf16Copy, Buf, Device, Precision};
 use crate::params::{FlatSafetensors, P};
 use crate::v17::*;
 
@@ -484,8 +484,6 @@ pub struct V17Scratch {
     /// Unscaled mean next-token CE of the last `head_forward_backward` call.
     pub last_ce: f32,
     pub norm_val: Buf,
-    pub wte_bf16: Option<Buf>,
-    pub wte_bf16_valid: bool,
     pub qk_rstd: Buf,
     pub dx: Buf, // [nt, d] general grad scratch
     pub dx2: Buf,
@@ -546,8 +544,6 @@ impl V17Scratch {
             loss_val: dev.alloc(2)?,
             last_ce: f32::NAN,
             norm_val: dev.alloc(1)?,
-            wte_bf16: None,
-            wte_bf16_valid: false,
             qk_rstd: dev.alloc(b * nh * t + b * cfg.n_kv_heads * t)?,
             dx: dev.alloc(nt * qd)?,
             dx2: dev.alloc(nt * d)?,
@@ -578,6 +574,18 @@ pub fn precompute_sin_v17(tmax: usize, hd: usize, base: f32) -> Vec<f32> {
         }
     }
     out
+}
+
+/// A bf16 copy of `x[..len]` that the next native bf16 GEMMs read, for an
+/// operand several GEMMs share: one conversion instead of one per GEMM.
+/// `x` must not be written while the copy lives. None when the GEMMs are
+/// not native bf16.
+fn bf16_operand(dev: &Device, bf16: bool, x: &Buf, len: usize) -> Result<Option<Bf16Copy>> {
+    if bf16 && dev.native_bf16_gemm() {
+        dev.bf16_copy(x, len, true)
+    } else {
+        Ok(None)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -643,11 +651,14 @@ pub(crate) fn linear_bwd(
 ) -> Result<()> {
     if bf16 && dev.native_bf16_gemm() {
         let _ = (tmp_g, grad_y_bf16, x_bf16);
+        // dY feeds both GEMMs: convert it once.
+        let gy_copy = bf16_operand(dev, bf16, grad_y, m * n)?;
         let dw = tmp_w.slice(n * k..2 * n * k);
         dev.gemm_bf16_ld(true, false, n, k, m, 1.0, grad_y, n, x, k, 0.0, &dw, k)?;
         k_add_round(dev, grad_w, &dw, n * k)?;
         let dxc = tmp_x.slice(0..m * k);
         dev.gemm_bf16_ld(false, false, m, k, n, 1.0, grad_y, n, w, k, 0.0, &dxc, k)?;
+        drop(gy_copy);
         if dx_accum {
             k_add_round(dev, dx_buf, &dxc, m * k)?;
         } else {
@@ -1073,6 +1084,8 @@ pub(crate) fn gqa_block_forward(
         cfg.rms_eps,
         rmode,
     )?;
+    // ln_a feeds several projections: convert it once.
+    let ln_a_copy = bf16_operand(dev, bf16, &sc.ln_a, nt * d)?;
     // Note: in bf16 mode, linear input is the bf16-rounded RMSNorm output. Our rmode=2
     // already bf16-rounded normalized*weight. x_bf16=true.
     linear_fwd(
@@ -1120,6 +1133,7 @@ pub(crate) fn gqa_block_forward(
         true,
     )?;
     flat_to_heads(dev, &sc.v, &sc.t1, b, t, nkv, hd)?;
+    drop(ln_a_copy);
     if bo.has_qk_norm {
         let rows = b * nh * t;
         let rows_k = b * nkv * t;
@@ -1213,6 +1227,8 @@ pub(crate) fn gqa_block_forward(
         cfg.rms_eps,
         rmode,
     )?;
+    // ln_b feeds several projections: convert it once.
+    let ln_b_copy = bf16_operand(dev, bf16, &sc.ln_b, nt * d)?;
     linear_fwd(
         dev,
         &sc.ln_b,
@@ -1241,6 +1257,7 @@ pub(crate) fn gqa_block_forward(
         bf16,
         true,
     )?;
+    drop(ln_b_copy);
     swiglu_fwd(dev, &sc.z, &sc.u1, &sc.u2, nt * cfg.mlp_hidden, bf16)?;
     linear_fwd(
         dev,
@@ -1478,6 +1495,10 @@ pub struct V17Engine {
     /// `plan_attn_keep`). None: the backward recomputes the attention.
     attn_keep: Vec<Option<Buf>>,
     attn_keep_planned: bool,
+    /// bf16 copies of the weight matrices for native bf16 GEMMs, made again
+    /// after each optimizer step, so the GEMMs of a window do not convert the
+    /// weights each time (see `plan_bf16_weights`).
+    w_bf16: Vec<Bf16Copy>,
 }
 
 fn k_embed_bwd_kernel(
@@ -1751,16 +1772,6 @@ impl V17Engine {
             Vec::new()
         };
         dev.sync()?;
-        let mut sc = sc;
-        if precision == Precision::Bf16 {
-            let need_gb = (cfg.vocab * d * 4) as f64 / 1024.0f64.powi(3);
-            let (free_gb, _) = dev.mem_info_gb();
-            if free_gb > need_gb + 1.5
-                && let Ok(b) = dev.alloc(cfg.vocab * d)
-            {
-                sc.wte_bf16 = Some(b);
-            }
-        }
         Ok(Self {
             gpu: dev,
             cfg,
@@ -1821,6 +1832,7 @@ impl V17Engine {
             prof: V17Prof::new(crate::env_flag("CROWDGPT_V17_PROF")),
             attn_keep: Vec::new(),
             attn_keep_planned: false,
+            w_bf16: Vec::new(),
         })
     }
 
@@ -2194,6 +2206,8 @@ fn deltanet_block_forward(
         cfg.rms_eps,
         if bf16 { 2 } else { 0 },
     )?;
+    // ln_a feeds several projections: convert it once.
+    let ln_a_copy = bf16_operand(dev, bf16, &sc.ln_a, nt * d)?;
     // q,k,v,g projections into t1,t2,t3,tmp? Use separate temp buffers.
     // We need q_flat,k_flat,v_flat,g_flat as [nt, qd].
     linear_fwd(
@@ -2290,6 +2304,7 @@ fn deltanet_block_forward(
         bf16,
         true,
     )?;
+    drop(ln_a_copy);
     // DeltaNet forward -> out_flat [nt*qd]
     let out_flat = dev.alloc_uninit(nt * qd)?;
     let tmp_hm = dev.alloc_uninit(nt * qd)?;
@@ -2345,6 +2360,8 @@ fn deltanet_block_forward(
         cfg.rms_eps,
         if bf16 { 2 } else { 0 },
     )?;
+    // ln_b feeds several projections: convert it once.
+    let ln_b_copy = bf16_operand(dev, bf16, &sc.ln_b, nt * d)?;
     linear_fwd(
         dev,
         &sc.ln_b,
@@ -2373,6 +2390,7 @@ fn deltanet_block_forward(
         true,
         true,
     )?;
+    drop(ln_b_copy);
     swiglu_fwd(dev, &sc.z, &sc.u1, &sc.u2, nt * cfg.mlp_hidden, bf16)?;
     linear_fwd(
         dev,
@@ -2448,6 +2466,8 @@ fn gqa_block_backward(
         cfg.rms_eps,
         rmode,
     )?;
+    // ln_a feeds several projections: convert it once.
+    let ln_a_copy = bf16_operand(dev, bf16, &sc.ln_a, nt * d)?;
     linear_fwd(
         dev,
         &sc.ln_a,
@@ -2536,6 +2556,7 @@ fn gqa_block_backward(
         true,
     )?;
     flat_to_heads(dev, &sc.v, &sc.t1, b, t, nkv, hd)?; // raw v (pre-mix)
+    drop(ln_a_copy);
     let has_vres = bo.accept_value_residual && v0_in.is_some();
     let lam = if has_vres {
         let ap = bo.v_res_alpha.unwrap();
@@ -2602,6 +2623,8 @@ fn gqa_block_backward(
         cfg.rms_eps,
         rmode,
     )?;
+    // ln_b feeds several projections: convert it once.
+    let ln_b_copy = bf16_operand(dev, bf16, &sc.ln_b, nt * d)?;
     linear_fwd(
         dev,
         &sc.ln_b,
@@ -2630,6 +2653,7 @@ fn gqa_block_backward(
         bf16,
         true,
     )?;
+    drop(ln_b_copy);
     swiglu_fwd(dev, &sc.z, &sc.u1, &sc.u2, nt * cfg.mlp_hidden, bf16)?;
     // dW_down and dZ
     // dZ overwrites z in place: linear_bwd reads x for dW before writing dx.
@@ -2654,6 +2678,7 @@ fn gqa_block_backward(
     swiglu_bwd(dev, &sc.u1, &sc.u2, &sc.z, nt * cfg.mlp_hidden, bf16)?;
     // gate/up backward accumulate dx into sc.dx2
     k_zero(dev, &sc.dx2, nt * d)?;
+    let ln_b_copy = bf16_operand(dev, bf16, &sc.ln_b, nt * d)?;
     linear_bwd(
         dev,
         &sc.u1,
@@ -2690,6 +2715,7 @@ fn gqa_block_backward(
         true,
         true,
     )?;
+    drop(ln_b_copy);
     // norm2 backward params + dx -> add dy to form grad wrt x1
     let dx1 = dev.alloc_uninit(nt * d)?;
     k_rmsnorm_bwd_dx(
@@ -2902,6 +2928,7 @@ fn gqa_block_backward(
     heads_to_flat(dev, &dv_buf, &dv_raw, b, t, nkv, hd, false)?;
     // accumulate d(ln_a) over three projections into sc.dx (nt, d)
     k_zero(dev, &sc.dx, nt * d)?;
+    let ln_a_copy = bf16_operand(dev, bf16, &sc.ln_a, nt * d)?;
     linear_bwd(
         dev,
         &dq_buf,
@@ -2956,6 +2983,7 @@ fn gqa_block_backward(
         false,
         true,
     )?;
+    drop(ln_a_copy);
     // norm1 backward params and dx, then add grad_x1 (residual)
     let d_fa = if film_a.is_some() {
         Some(dev.alloc(d)?)
@@ -3042,6 +3070,8 @@ fn deltanet_block_backward(
         cfg.rms_eps,
         rmode,
     )?;
+    // ln_a feeds several projections: convert it once.
+    let ln_a_copy = bf16_operand(dev, bf16, &sc.ln_a, nt * d)?;
     let q_flat = dev.alloc_uninit(nt * qd)?;
     let k_flat = dev.alloc_uninit(nt * qd)?;
     let v_flat = dev.alloc_uninit(nt * qd)?;
@@ -3132,6 +3162,7 @@ fn deltanet_block_backward(
         bf16,
         bf16,
     )?;
+    drop(ln_a_copy);
     let out_flat = dev.alloc_uninit(nt * qd)?;
     let tmp_hm = dev.alloc_uninit(nt * qd)?;
     crate::dn::dn_forward(
@@ -3180,6 +3211,8 @@ fn deltanet_block_backward(
         cfg.rms_eps,
         rmode,
     )?;
+    // ln_b feeds several projections: convert it once.
+    let ln_b_copy = bf16_operand(dev, bf16, &sc.ln_b, nt * d)?;
     linear_fwd(
         dev,
         &sc.ln_b,
@@ -3208,6 +3241,7 @@ fn deltanet_block_backward(
         bf16,
         true,
     )?;
+    drop(ln_b_copy);
     swiglu_fwd(dev, &sc.z, &sc.u1, &sc.u2, nt * mlp, bf16)?;
     // dZ overwrites z in place: linear_bwd reads x for dW before writing dx.
     linear_bwd(
@@ -3230,6 +3264,7 @@ fn deltanet_block_backward(
     )?;
     swiglu_bwd(dev, &sc.u1, &sc.u2, &sc.z, nt * mlp, bf16)?;
     k_zero(dev, &sc.dx2, nt * d)?;
+    let ln_b_copy = bf16_operand(dev, bf16, &sc.ln_b, nt * d)?;
     linear_bwd(
         dev,
         &sc.u1,
@@ -3266,6 +3301,7 @@ fn deltanet_block_backward(
         true,
         true,
     )?;
+    drop(ln_b_copy);
     let dx1 = dev.alloc_uninit(nt * d)?;
     k_rmsnorm_bwd_dx(
         dev,
@@ -3352,6 +3388,7 @@ fn deltanet_block_backward(
 
     // ---- projection linears backward accumulate into sc.dx (d ln_a) ----
     k_zero(dev, &sc.dx, nt * d)?;
+    let ln_a_copy = bf16_operand(dev, bf16, &sc.ln_a, nt * d)?;
     linear_bwd(
         dev,
         &dq_flat,
@@ -3460,6 +3497,7 @@ fn deltanet_block_backward(
         bf16,
         true,
     )?;
+    drop(ln_a_copy);
     // norm1 backward params + dx, plus residual grad_x1
     let d_fa = if film_a.is_some() {
         Some(dev.alloc(d)?)
@@ -3562,6 +3600,8 @@ fn head_forward_backward(
         let logv_full = sc.logits.slice(0..rows * vocab);
         // Native bf16 GEMM: operands are rounded while being packed.
         let native = bf16 && dev.native_bf16_gemm();
+        // The chunk's hidden rows feed 2 GEMMs per vocab slice: convert once.
+        let _x_copy = bf16_operand(dev, bf16, &xv, rows * d)?;
         let xr = if bf16 && !native {
             let xr = sc.tmp_x.slice(0..rows * d);
             k_copy_round(dev, &xr, &xv, rows * d)?;
@@ -3603,6 +3643,9 @@ fn head_forward_backward(
                 i32a(bf16 as i32),
             ],
         )?;
+        // The logits gradient feeds 2 GEMMs per vocab slice, each reading a
+        // strided slice of it: convert the whole of it once.
+        let _g_copy = bf16_operand(dev, bf16, &logv_full, rows * vocab)?;
         // dX = grad @ wte (fp32 accumulate over vocab slices), rounded once before adding to dxe
         let dxv = sc.dx_chunk.slice(0..rows * d);
         k_zero(dev, &dxv, rows * d)?;
@@ -4516,6 +4559,7 @@ impl V17Engine {
         if !self.attn_keep_planned {
             self.attn_keep_planned = true;
             self.plan_attn_keep()?;
+            self.plan_bf16_weights()?;
         }
         Ok(total / ls)
     }
@@ -4575,6 +4619,63 @@ impl V17Engine {
                 "attention kept for {kept} of {} GQA layers ({:.0} MiB)",
                 gqa.len(),
                 (kept as u64 * per) as f64 / 1048576.0
+            );
+        }
+        Ok(())
+    }
+
+    /// With native bf16 GEMMs, keep bf16 copies of the weight matrices when
+    /// they fit in the memory left after the first micro-step (2 bytes per
+    /// parameter). GEMMs then read the weights from them rather than
+    /// converting them every time; each copy is made again at its first use
+    /// after an optimizer step. The result is the same: every GEMM rounded
+    /// the same f32 weights to bf16 before. Each matrix gets its own copy:
+    /// in `w_gpu` the parameters are packed, and a 1-element one leaves the
+    /// matrices after it misaligned for the tensor-core GEMMs.
+    /// `CROWDGPT_BF16_WEIGHT_COPY=0` turns it off.
+    fn plan_bf16_weights(&mut self) -> Result<()> {
+        if self.precision != Precision::Bf16 || !self.gpu.native_bf16_gemm() {
+            return Ok(());
+        }
+        let mode = std::env::var("CROWDGPT_BF16_WEIGHT_COPY").unwrap_or_default();
+        if matches!(
+            mode.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        ) {
+            return Ok(());
+        }
+        // Matrices only: vectors (norm weights, biases, gates) are no GEMM operands.
+        const MIN_LEN: usize = 16384;
+        let params: Vec<P> = self
+            .offs
+            .all
+            .iter()
+            .map(|&(p, _)| p)
+            .filter(|p| p.len >= MIN_LEN)
+            .collect();
+        let need: u64 = params
+            .iter()
+            .map(|p| ((p.len * 2).div_ceil(512) * 512) as u64)
+            .sum();
+        let margin_mb: u64 = std::env::var("CROWDGPT_ATTN_KEEP_MARGIN_MB")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(256);
+        let (free, _) = self.gpu.mem_info_driver();
+        if free.saturating_sub(margin_mb << 20) >= need {
+            for p in &params {
+                match self.gpu.bf16_copy(&p.slice(&self.w_gpu), p.len, false)? {
+                    Some(c) => self.w_bf16.push(c),
+                    None => break,
+                }
+            }
+        }
+        if crate::env_flag("CROWDGPT_ATTN_KEEP_LOG") {
+            eprintln!(
+                "bf16 weight copies: {} of {} matrices ({:.0} MiB)",
+                self.w_bf16.len(),
+                params.len(),
+                need as f64 / 1048576.0
             );
         }
         Ok(())
@@ -4912,7 +5013,9 @@ impl V17Engine {
             }
             let wv = self.w_gpu.slice(0..total);
             dev.memcpy_htod(&self.w_host[..], &wv)?;
-            self.sc.wte_bf16_valid = false;
+            for c in &self.w_bf16 {
+                c.stale();
+            }
             if self.use_engram {
                 let et = self.engram_t + 1;
                 sparse_adam_rows(

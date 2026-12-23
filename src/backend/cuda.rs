@@ -37,6 +37,29 @@ pub struct CudaBackend {
     gemm_tune: bool,
     gemm_tune_log: bool,
     gemm_plans: Mutex<HashMap<GemmKey, TuneState>>,
+    /// bf16 copies that native bf16 GEMMs read in place of converting an
+    /// operand (see `Backend::bf16_copy_add`). `CROWDGPT_BF16_COPIES=0`
+    /// turns them off: every GEMM converts its operands.
+    bf16_copies: Mutex<Bf16Copies>,
+    bf16_copies_off: bool,
+}
+
+/// f32 memory with a bf16 copy for native bf16 GEMMs.
+struct Bf16Region {
+    id: u64,
+    /// The f32 values: device address and length in elements.
+    base: u64,
+    len: usize,
+    /// The bf16 copy, `len` packed values in the same layout.
+    copy: u64,
+    /// The f32 values changed since the copy was made.
+    stale: bool,
+}
+
+#[derive(Default)]
+struct Bf16Copies {
+    next_id: u64,
+    regions: Vec<Bf16Region>,
 }
 
 /// Autotuner state of one GEMM shape. Candidates measured back to back can
@@ -238,6 +261,15 @@ impl CudaBackend {
                 ..Default::default()
             })),
             bf16_cvt: None,
+            bf16_copies: Mutex::new(Bf16Copies::default()),
+            bf16_copies_off: matches!(
+                std::env::var("CROWDGPT_BF16_COPIES")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "0" | "false" | "no" | "off"
+            ),
             kprof: crate::env_flag("CROWDGPT_KPROF").then(|| Mutex::new(KProf::default())),
             kprof_shapes: std::env::var("CROWDGPT_KPROF").is_ok_and(|v| v.trim() == "2"),
             transpose_fn: module.load_function("k_transpose_f32").ok(),
@@ -433,20 +465,35 @@ impl CudaBackend {
         } else {
             (b_rows - 1) * ldb + b_cols
         };
-        let a_bytes = (a_n * 2).div_ceil(256) * 256;
-        let scratch = self.raw_alloc(a_bytes + b_n * 2)?;
-        let a16 = scratch;
-        let b16 = scratch + a_bytes as u64;
+        // An operand with a bf16 copy is read from it; the others are
+        // converted into scratch.
+        let a_copy = self.bf16_copy_of(f, a, a_n)?;
+        let b_copy = self.bf16_copy_of(f, b, b_n)?;
+        let a_bytes = if a_copy.is_some() {
+            0
+        } else {
+            (a_n * 2).div_ceil(256) * 256
+        };
+        let b_bytes = if b_copy.is_some() { 0 } else { b_n * 2 };
+        let scratch = if a_bytes + b_bytes > 0 {
+            Some(self.raw_alloc(a_bytes + b_bytes)?)
+        } else {
+            None
+        };
+        let a16 = a_copy.unwrap_or_else(|| scratch.unwrap_or(0));
+        let b16 = b_copy.unwrap_or_else(|| scratch.unwrap_or(0) + a_bytes as u64);
         let res = (|| -> Result<()> {
             self.ctx.bind_to_thread().ok();
-            let t = self.kp_begin();
-            if a_n > 0 {
-                self.to_bf16_bits(f, a16, a, a_n)?;
+            if scratch.is_some() {
+                let t = self.kp_begin();
+                if a_copy.is_none() && a_n > 0 {
+                    self.to_bf16_bits(f, a16, a, a_n)?;
+                }
+                if b_copy.is_none() && b_n > 0 {
+                    self.to_bf16_bits(f, b16, b, b_n)?;
+                }
+                self.kp_end(t, || "k_f32_to_bf16_bits (gemm operands)".into());
             }
-            if b_n > 0 {
-                self.to_bf16_bits(f, b16, b, b_n)?;
-            }
-            self.kp_end(t, || "k_f32_to_bf16_bits (gemm operands)".into());
             let t = self.kp_begin();
             let transa = if op_b {
                 blas_sys::cublasOperation_t::CUBLAS_OP_T
@@ -486,8 +533,35 @@ impl CudaBackend {
         })();
         // The block goes back to the cache; work enqueued later on the one
         // stream runs after this GEMM, so reusing it is safe.
-        self.free_raw(scratch)?;
+        if let Some(scratch) = scratch {
+            self.free_raw(scratch)?;
+        }
         res
+    }
+
+    /// The bf16 copy of the `n` f32 values at `ptr`, when a registered copy
+    /// holds all of them; a stale copy is made again first.
+    fn bf16_copy_of(&self, f: &CudaFunction, ptr: u64, n: usize) -> Result<Option<u64>> {
+        if n == 0 {
+            return Ok(None);
+        }
+        let mut copies = self.bf16_copies.lock().unwrap();
+        let end = ptr + (n * 4) as u64;
+        let Some(r) = copies
+            .regions
+            .iter_mut()
+            .find(|r| r.base <= ptr && end <= r.base + (r.len * 4) as u64)
+        else {
+            return Ok(None);
+        };
+        if r.stale {
+            self.ctx.bind_to_thread().ok();
+            let t = self.kp_begin();
+            self.to_bf16_bits(f, r.copy, r.base, r.len)?;
+            self.kp_end(t, || "k_f32_to_bf16_bits (bf16 copies)".into());
+            r.stale = false;
+        }
+        Ok(Some(r.copy + (ptr - r.base) / 2))
     }
 
     /// One small bf16 GEMM checked against the exact result.
@@ -1128,6 +1202,58 @@ impl Backend for CudaBackend {
 
     fn native_bf16_gemm(&self) -> bool {
         self.bf16_cvt.is_some()
+    }
+
+    fn bf16_copy_add(&self, ptr: u64, len: usize, now: bool) -> Result<Option<u64>> {
+        let Some(f) = self.bf16_cvt.as_ref() else {
+            return Ok(None);
+        };
+        if len == 0 || self.bf16_copies_off {
+            return Ok(None);
+        }
+        // Without memory for the copy, GEMMs keep converting the operand.
+        let Ok(copy) = self.raw_alloc(len * 2) else {
+            return Ok(None);
+        };
+        if now {
+            self.ctx.bind_to_thread().ok();
+            let t = self.kp_begin();
+            let r = self.to_bf16_bits(f, copy, ptr, len);
+            self.kp_end(t, || "k_f32_to_bf16_bits (bf16 copies)".into());
+            if let Err(e) = r {
+                self.free_raw(copy).ok();
+                return Err(e);
+            }
+        }
+        let mut copies = self.bf16_copies.lock().unwrap();
+        copies.next_id += 1;
+        let id = copies.next_id;
+        copies.regions.push(Bf16Region {
+            id,
+            base: ptr,
+            len,
+            copy,
+            stale: !now,
+        });
+        Ok(Some(id))
+    }
+
+    fn bf16_copy_stale(&self, id: u64) {
+        let mut copies = self.bf16_copies.lock().unwrap();
+        if let Some(r) = copies.regions.iter_mut().find(|r| r.id == id) {
+            r.stale = true;
+        }
+    }
+
+    fn bf16_copy_remove(&self, id: u64) {
+        let mut copies = self.bf16_copies.lock().unwrap();
+        if let Some(i) = copies.regions.iter().position(|r| r.id == id) {
+            let r = copies.regions.swap_remove(i);
+            drop(copies);
+            // Like GEMM scratch: later work on the one stream runs after the
+            // GEMMs that read the copy.
+            self.free_raw(r.copy).ok();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
