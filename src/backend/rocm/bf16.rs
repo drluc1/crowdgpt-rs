@@ -354,6 +354,74 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires ROCm"]
+    fn rocm_v17_bf16_rounding_boundaries() -> Result<()> {
+        use crate::v17_engine::{k_rmsnorm_fwd, k_rope_bwd, k_rope_fwd};
+        let dev = Device::rocm()?;
+        let round = |x| half::bf16::from_f32(x).to_f32();
+        for d in [96, 1536] {
+            let x = (0..d)
+                .map(|i| round((i % 19 + 1) as f32 * 0.0625))
+                .collect::<Vec<_>>();
+            let w = (0..d)
+                .map(|i| 0.872 + (i % 13) as f32 * 0.018)
+                .collect::<Vec<_>>();
+            let dx = dev.clone_htod(&x)?;
+            let dw = dev.clone_htod(&w)?;
+            let out = dev.alloc(d)?;
+            let rs = dev.alloc(1)?;
+            for mode in [0, 1, 2] {
+                k_rmsnorm_fwd(&dev, &out, &rs, &dx, &dw, None, 1, d, 1e-6, mode)?;
+                let inv = dev.clone_dtoh(&rs)?[0];
+                ensure!(
+                    (inv - (x.iter().map(|z| z * z).sum::<f32>() / (d as f32) + 1e-6)
+                        .sqrt()
+                        .recip())
+                    .abs()
+                        < 1e-5
+                );
+                let mut distinguishes_double_rounding = false;
+                for (i, a) in dev.clone_dtoh(&out)?.into_iter().enumerate() {
+                    let weight = if mode == 2 { round(w[i]) } else { w[i] };
+                    let y = x[i] * inv * weight;
+                    let want = if mode == 0 { y } else { round(y) };
+                    distinguishes_double_rounding |= round(round(x[i] * inv) * weight) != want;
+                    ensure!(
+                        (a - want).abs() < 1e-6,
+                        "RMSNorm d={d} mode={mode} i={i}, got {a} expected {want}"
+                    );
+                }
+                assert!(distinguishes_double_rounding);
+            }
+        }
+        let x = (0..96)
+            .map(|i| (i as f32 - 45.0) / 29.0)
+            .collect::<Vec<_>>();
+        let dx = dev.clone_htod(&x)?;
+        let out = dev.alloc(96)?;
+        let c = dev.clone_htod(&[0.754; 48])?;
+        let s = dev.clone_htod(&[0.657; 48])?;
+        for backward in [false, true] {
+            let kernel = if backward { k_rope_bwd } else { k_rope_fwd };
+            kernel(&dev, &out, &dx, &c, &s, 1, 1, 1, 96, true)?;
+            let got = dev.clone_dtoh(&out)?;
+            for i in (0..96).step_by(2) {
+                let a = round(x[i]);
+                let b = round(x[i + 1]);
+                let cc = round(0.754);
+                let ss = if backward {
+                    -round(0.657)
+                } else {
+                    round(0.657)
+                };
+                assert_eq!(got[i], round(round(a * cc) - round(b * ss)));
+                assert_eq!(got[i + 1], round(round(a * ss) + round(b * cc)));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn operand_span_excludes_trailing_padding() {
         assert_eq!(span(3, 5, 8, 21).unwrap(), 21);
         assert!(span(3, 5, 8, 20).is_err());

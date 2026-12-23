@@ -482,7 +482,7 @@ kernel void k_rmsnorm_fwd(device float* out [[buffer(0)]], device float* rstd_ou
         float yv;
         if (rnd == 2) {
             float wn = bf16_rne(we);
-            float an = bf16_rne(xr[d] * rs);
+            float an = xr[d] * rs;
             yv = bf16_rne(an * wn);
         } else {
             yv = xr[d] * rs * we;
@@ -541,7 +541,8 @@ kernel void k_rope_interleaved_fwd(device float* out [[buffer(0)]], device const
         if (rnd) { x1 = bf16_rne(x1); x2 = bf16_rne(x2); }
         float c = cos_tab[t * half + j], s = sin_tab[t * half + j];
         if (rnd) { c = bf16_rne(c); s = bf16_rne(s); }
-        float y1 = x1 * c - x2 * s, y2 = x1 * s + x2 * c;
+        float y1 = rnd ? bf16_rne(x1 * c) - bf16_rne(x2 * s) : x1 * c - x2 * s;
+        float y2 = rnd ? bf16_rne(x1 * s) + bf16_rne(x2 * c) : x1 * s + x2 * c;
         int64_t o = (((int64_t)b * H + h) * T + t) * Dh;
         out[o + 2 * j] = rnd ? bf16_rne(y1) : y1;
         out[o + 2 * j + 1] = rnd ? bf16_rne(y2) : y2;
@@ -559,8 +560,8 @@ kernel void k_rope_interleaved_bwd_flat(device float* out [[buffer(0)]], device 
         if (rnd) { g1 = bf16_rne(g1); g2 = bf16_rne(g2); }
         float c = cos_tab[t * half + j], s = sin_tab[t * half + j];
         if (rnd) { c = bf16_rne(c); s = bf16_rne(s); }
-        dst[2 * j] = g1 * c + g2 * s;
-        dst[2 * j + 1] = -g1 * s + g2 * c;
+        dst[2 * j] = rnd ? bf16_rne(bf16_rne(g1 * c) + bf16_rne(g2 * s)) : g1 * c + g2 * s;
+        dst[2 * j + 1] = rnd ? bf16_rne(bf16_rne(g2 * c) - bf16_rne(g1 * s)) : -g1 * s + g2 * c;
     }
 }
 kernel void k_l2norm_fwd(device float* out [[buffer(0)]], device float* norm_out [[buffer(1)]], device const float* x [[buffer(2)]], constant int& rows [[buffer(3)]], constant int& D [[buffer(4)]], constant float& eps [[buffer(5)]], uint tg [[threadgroup_position_in_grid]], uint lid [[thread_position_in_threadgroup]], uint lsz [[threads_per_threadgroup]]) {

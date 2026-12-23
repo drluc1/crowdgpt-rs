@@ -1070,6 +1070,7 @@ pub(crate) fn gqa_block_forward(
     let hd = cfg.head_dim;
     let qd = cfg.q_dim();
     let kvd = cfg.kv_dim();
+    // Q/K have BF16 inputs and weights. The residual stream, including FiLM, stays FP32.
     let rmode = if bf16 { 2 } else { 0 };
 
     k_rmsnorm_fwd(
@@ -1082,12 +1083,11 @@ pub(crate) fn gqa_block_forward(
         nt,
         d,
         cfg.rms_eps,
-        rmode,
+        if bf16 { 1 } else { 0 },
     )?;
     // ln_a feeds several projections: convert it once.
     let ln_a_copy = bf16_operand(dev, bf16, &sc.ln_a, nt * d)?;
-    // Note: in bf16 mode, linear input is the bf16-rounded RMSNorm output. Our rmode=2
-    // already bf16-rounded normalized*weight. x_bf16=true.
+    // The FP32 residual is normalized and scaled before the BF16 linear cast.
     linear_fwd(
         dev,
         &sc.ln_a,
@@ -1225,7 +1225,7 @@ pub(crate) fn gqa_block_forward(
         nt,
         d,
         cfg.rms_eps,
-        rmode,
+        if bf16 { 1 } else { 0 },
     )?;
     // ln_b feeds several projections: convert it once.
     let ln_b_copy = bf16_operand(dev, bf16, &sc.ln_b, nt * d)?;
@@ -1935,7 +1935,7 @@ impl V17Engine {
                     nt,
                     cfg.engram_dim,
                     cfg.rms_eps,
-                    if bf16 { 2 } else { 0 },
+                    if bf16 { 1 } else { 0 },
                 )?;
                 linear_fwd(
                     &dev,
@@ -1988,7 +1988,7 @@ impl V17Engine {
                     nt,
                     d,
                     cfg.rms_eps,
-                    if bf16 { 2 } else { 0 },
+                    0,
                 )?;
             }
             // x += loop_emb[lp]
@@ -2081,7 +2081,7 @@ impl V17Engine {
             nt,
             d,
             cfg.rms_eps,
-            if bf16 { 2 } else { 0 },
+            0, // h_final also feeds the FP32 MTP residual. The LM head casts its own input.
         )?;
         Ok(())
     }
@@ -2204,7 +2204,7 @@ fn deltanet_block_forward(
         nt,
         d,
         cfg.rms_eps,
-        if bf16 { 2 } else { 0 },
+        if bf16 { 1 } else { 0 },
     )?;
     // ln_a feeds several projections: convert it once.
     let ln_a_copy = bf16_operand(dev, bf16, &sc.ln_a, nt * d)?;
@@ -2358,7 +2358,7 @@ fn deltanet_block_forward(
         nt,
         d,
         cfg.rms_eps,
-        if bf16 { 2 } else { 0 },
+        if bf16 { 1 } else { 0 },
     )?;
     // ln_b feeds several projections: convert it once.
     let ln_b_copy = bf16_operand(dev, bf16, &sc.ln_b, nt * d)?;
@@ -2464,7 +2464,7 @@ fn gqa_block_backward(
         nt,
         d,
         cfg.rms_eps,
-        rmode,
+        if bf16 { 1 } else { 0 },
     )?;
     // ln_a feeds several projections: convert it once.
     let ln_a_copy = bf16_operand(dev, bf16, &sc.ln_a, nt * d)?;
@@ -2621,7 +2621,7 @@ fn gqa_block_backward(
         nt,
         d,
         cfg.rms_eps,
-        rmode,
+        if bf16 { 1 } else { 0 },
     )?;
     // ln_b feeds several projections: convert it once.
     let ln_b_copy = bf16_operand(dev, bf16, &sc.ln_b, nt * d)?;
@@ -3052,7 +3052,7 @@ fn deltanet_block_backward(
     let qd = cfg.q_dim();
     let nh = cfg.n_heads;
     let mlp = cfg.mlp_hidden;
-    let rmode = if bf16 { 2 } else { 0 };
+    let rmode = if bf16 { 1 } else { 0 };
     if qd != d {
         bail!("DeltaNet inner dim != dim not supported");
     }
@@ -3734,7 +3734,7 @@ fn mtp_forward(
     bf16: bool,
 ) -> Result<()> {
     let d = cfg.dim;
-    let rmode = if bf16 { 2 } else { 0 };
+    let rmode = if bf16 { 1 } else { 0 };
     // norm_h(h) -> nh ; norm_e(next_emb) -> ne ; concat -> fused [rows, 2D]
     let nh = dev.alloc(rows * d)?;
     let ne = dev.alloc(rows * d)?;
@@ -3822,7 +3822,7 @@ fn mtp_backward(
     accum_h: bool,
 ) -> Result<()> {
     let d = cfg.dim;
-    let rmode = if bf16 { 2 } else { 0 };
+    let rmode = if bf16 { 1 } else { 0 };
     let nh = dev.alloc(rows * d)?;
     let ne = dev.alloc(rows * d)?;
     let rstd = dev.alloc(rows)?;

@@ -902,7 +902,8 @@ extern "C" __global__ void k_rmsnorm_fwd(float* out, float* rstd_out, const floa
         float yv;
         if (rnd == 2) {
             float wn = bf16_rne(we);
-            float an = bf16_rne(xr[d] * rs);
+            // Fused RMSNorm rounds the weight and final value, not x * rs.
+            float an = xr[d] * rs;
             yv = bf16_rne(an * wn);
         } else {
             yv = xr[d] * rs * we;
@@ -1032,7 +1033,7 @@ extern "C" __global__ void k_rmsnorm_fwd_wr(float* out, float* rstd_out, const f
             float yv;
             if (rnd == 2) {
                 float wn = bf16_rne(we);
-                float an = bf16_rne(v[i] * rs);
+                float an = v[i] * rs;
                 yv = bf16_rne(an * wn);
             } else {
                 yv = v[i] * rs * we;
@@ -1182,8 +1183,9 @@ extern "C" __global__ void k_rope_interleaved_fwd(float* out, const float* in,
         if (rnd) { x1 = bf16_rne(x1); x2 = bf16_rne(x2); }
         float c = cos_tab[t * half + j], s = sin_tab[t * half + j];
         if (rnd) { c = bf16_rne(c); s = bf16_rne(s); }
-        float y1 = x1 * c - x2 * s;
-        float y2 = x1 * s + x2 * c;
+        // Eager BF16 RoPE rounds both products before combining the pair.
+        float y1 = rnd ? bf16_rne(x1 * c) - bf16_rne(x2 * s) : x1 * c - x2 * s;
+        float y2 = rnd ? bf16_rne(x1 * s) + bf16_rne(x2 * c) : x1 * s + x2 * c;
         dst[2 * j] = rnd ? bf16_rne(y1) : y1;
         dst[2 * j + 1] = rnd ? bf16_rne(y2) : y2;
     }
@@ -1205,8 +1207,8 @@ extern "C" __global__ void k_rope_interleaved_bwd_flat(float* out, const float* 
         if (rnd) { g1 = bf16_rne(g1); g2 = bf16_rne(g2); }
         float c = cos_tab[t * half + j], s = sin_tab[t * half + j];
         if (rnd) { c = bf16_rne(c); s = bf16_rne(s); }
-        dst[2 * j] = g1 * c + g2 * s;
-        dst[2 * j + 1] = -g1 * s + g2 * c;
+        dst[2 * j] = rnd ? bf16_rne(bf16_rne(g1 * c) + bf16_rne(g2 * s)) : g1 * c + g2 * s;
+        dst[2 * j + 1] = rnd ? bf16_rne(bf16_rne(g2 * c) - bf16_rne(g1 * s)) : -g1 * s + g2 * c;
     }
 }
 // Sum query-head grads [B,H,T,Dh] -> [B,Nkv,T,Dh] (head-major); optionally round each grad.
