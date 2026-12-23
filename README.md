@@ -44,10 +44,31 @@ round-to-nearest-even at every point where autocast inserts a bf16 cast:
 - every micro-batch gradient contribution is rounded to bf16 before being added
   to the fp32 master gradient.
 
-All device tensors stay fp32, so the same code runs on every backend and on
-cards without native bf16 tensor cores (including Pascal and Metal). This is
-verified by comparing model losses and per-parameter gradient norms against the
-official Python client on identical inputs.
+The tensors the model keeps stay fp32, so the same code runs on every backend.
+How the bf16 matrix products run depends on the GPU:
+
+- **Native (CUDA, compute capability 8.0 and newer: Ampere, Ada, Hopper,
+  Blackwell).** The linear layers and the LM head run on cuBLAS bf16 GEMMs
+  (tensor cores) with fp32 accumulation. An operand that several GEMMs read
+  is converted to packed bf16 once: dY once per linear backward, a normed input
+  once per group of projections, and the weight matrices once per optimizer
+  step when their bf16 copies fit in memory (about 1.3 GB for v1.7). Attention keeps the fp32 math on
+  bf16-rounded Q/K/V.
+- **Emulated (older CUDA cards such as Pascal and Turing, ROCm, Metal).** The
+  operands are rounded to bf16 values in fp32 tensors and multiplied with fp32
+  GEMMs. On cards without bf16 tensor cores this is also the fastest path.
+
+Both paths round at the same points, so they differ only in the order of the
+fp32 accumulation, at the level of float rounding. The bf16 mode is verified by
+comparing model losses and per-parameter gradient norms against the official
+Python client on identical inputs.
+
+To compare the paths on one card, `CROWDGPT_BF16_GEMM=emulate` forces the
+emulated path and `=native` forces cuBLAS bf16 GEMMs (also on pre-Ampere cards,
+where cuBLAS runs them without tensor cores, so slower). On the native path,
+`CROWDGPT_BF16_WEIGHT_COPY=0` drops the bf16 weight copies (less memory; the
+weights are then converted at each GEMM) and `CROWDGPT_BF16_COPIES=0` turns off
+every bf16 copy, converting both operands at every GEMM.
 
 ## Testing and build
 
@@ -150,6 +171,9 @@ anything but `0`, `false`, `no`, `off` or empty:
 | Variable | Effect |
 |---|---|
 | `CROWDGPT_DN_STREAMED` | v1.7: use the streamed DeltaNet path (one chunk at a time, less memory, slower) instead of the batched one |
+| `CROWDGPT_BF16_GEMM` | CUDA bf16 mode: `native` (or `1`/`true`/`yes`/`on`) forces cuBLAS bf16 GEMMs, `emulate` (or `0`/`false`/`no`/`off`) the fp32 emulation; default native on compute capability 8.0+ (see [bf16 mode](#bf16-mode)) |
+| `CROWDGPT_BF16_WEIGHT_COPY` | Native bf16, v1.7: on by default; `0` drops the bf16 copies of the weight matrices |
+| `CROWDGPT_BF16_COPIES` | Native bf16: on by default; `0` turns off every bf16 operand copy |
 | `CROWDGPT_NO_ALLOC_CACHE` | CUDA: free device memory immediately instead of caching freed blocks |
 | `CROWDGPT_TRACE_ALLOC` / `CROWDGPT_TRACE_ALLOC_ALL` | Log device allocations of 1 MiB and more / all of them |
 | `CROWDGPT_V17_PROF` | v1.7: print per-phase times (syncs the device at each phase) |
