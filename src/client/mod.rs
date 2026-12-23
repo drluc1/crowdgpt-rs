@@ -854,17 +854,7 @@ fn resolve_auth_token(cfg: &ClientConfig, http: &HttpClient) -> Result<Option<St
 fn is_unified_memory(total_bytes: u64) -> bool {
     // ROCm APUs expose most of system RAM as "VRAM". Treat a device whose
     // total memory is >= 80% of physical RAM as unified memory.
-    let total_ram_kb = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("MemTotal:"))
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|v| v.parse::<f64>().ok())
-        })
-        .unwrap_or(0.0);
-    let total_ram = total_ram_kb * 1024.0;
-    total_ram > 0.0 && total_bytes as f64 >= 0.8 * total_ram
+    crate::backend::ram_total_bytes().is_some_and(|ram| total_bytes as f64 >= 0.8 * ram as f64)
 }
 
 /// Choose fp32 or bf16, matching `_pick_autocast` plus local overrides.

@@ -1204,6 +1204,12 @@ impl Backend for CudaBackend {
         self.bf16_cvt.is_some()
     }
 
+    fn integrated(&self) -> bool {
+        self.ctx
+            .attribute(cu_sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_INTEGRATED)
+            .is_ok_and(|v| v != 0)
+    }
+
     fn bf16_copy_add(&self, ptr: u64, len: usize, now: bool) -> Result<Option<u64>> {
         let Some(f) = self.bf16_cvt.as_ref() else {
             return Ok(None);
