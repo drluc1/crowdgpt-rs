@@ -117,7 +117,7 @@ framework ships with the OS.
 - NVIDIA: GPU compute capability 5.0 or newer; kernels are compiled at start-up
   by NVRTC for the detected card, so the NVRTC library must know that
   architecture. Run on Pascal (sm_61) through Blackwell (sm_120). About
-  6â€“7 GB free VRAM for v1.6 at bs 2 Ã— seq 2048; v1.7 needs more (its weights
+  6–7 GB free VRAM for v1.6 at bs 2 × seq 2048; v1.7 needs more (its weights
   alone are ~2.6 GB in fp32), see `peakReservedGb` in the benchmark JSON.
 - AMD: ROCm 6 or 7 with HIP, hipBLAS and hipRTC (`libamdhip64`,
   `libhipblas`, `libhiprtc`). The kernels are compiled by hipRTC for the
@@ -165,7 +165,7 @@ for, and a delta it does not expect can be rejected.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `CROWDGPT_ORCHESTRATORS` | â€” | Comma-separated extra coordinator URLs, tried in turn when one fails |
+| `CROWDGPT_ORCHESTRATORS` | — | Comma-separated extra coordinator URLs, tried in turn when one fails |
 | `CROWDGPT_DELTA_CODEC` | from server, else `off` | Force the base delta codec: `off` (dense bf16), `sparse` or `ngd1` |
 | `CROWDGPT_SPARSE_FRAC` | from server, else `0.02` | Fraction of entries kept by the sparse codec |
 | `CROWDGPT_SPARSE_MIN_ENTRIES` | `1` | Minimum entries the sparse codec emits |
@@ -177,8 +177,8 @@ for, and a delta it does not expect can be rejected.
 | `CROWDGPT_EMB_SHARED` | `0.1` | Shared-embedding projection factor; `1` turns the projection off |
 | `CROWDGPT_EMB_SHARED_AT` | `2026-12-05T18:00:00Z` | Tasks created before this UTC time train without the projection |
 | `CROWDGPT_DILOCO_INNER` | `0` | Value reported as `dilocoInner` in the submit metadata |
-| `CROWDGPT_ROCM_VRAM_FRACTION` | â€” | `0.5`â€“`1.0`: scale the memory budget on discrete AMD GPUs |
-| `CROWDGPT_EMAIL` | â€” | Email for `--register` |
+| `CROWDGPT_ROCM_VRAM_FRACTION` | — | `0.5`–`1.0`: scale the memory budget on discrete AMD GPUs |
+| `CROWDGPT_EMAIL` | — | Email for `--register` |
 | `CROWDGPT_VENV_NVIDIA` | Python venv path | `run.sh`: `site-packages/nvidia` dir of the CrowdGPT venv |
 
 Settings that also have a command-line option or are described above:
