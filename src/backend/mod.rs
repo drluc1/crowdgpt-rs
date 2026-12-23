@@ -16,7 +16,7 @@
 //! numerically identical to autocast matmuls (bf16 inputs, f32 accumulate, bf16
 //! output) on every backend and, on GPUs without bf16 tensor cores (e.g.
 //! Pascal), also the fastest path. Where the backend has a native bf16 GEMM
-//! ([`Backend::native_bf16_gemm`], CUDA on compute capability >= 8.0) the
+//! ([`Backend::native_bf16_gemm`], CUDA or supported ROCm devices) the
 //! linear layers and the LM head pass f32 operands to
 //! [`Backend::gemm_bf16_ld`], which rounds them to packed bf16 and runs the
 //! product on the tensor cores with f32 accumulation.
@@ -566,6 +566,8 @@ pub struct Device {
 /// A bf16 copy of device memory that native bf16 GEMMs read (see
 /// [`Device::bf16_copy`]). Dropping it frees the copy.
 pub struct Bf16Copy {
+    // Keep lazy conversion sources alive until their registration is removed.
+    _source: Buf,
     dev: Device,
     id: u64,
 }
@@ -636,9 +638,7 @@ impl Device {
 
     #[cfg(target_os = "linux")]
     pub fn rocm() -> Result<Self> {
-        Ok(Self {
-            inner: Arc::new(rocm::RocmBackend::new()?),
-        })
+        rocm::RocmBackend::device()
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -944,6 +944,7 @@ impl Device {
             .inner
             .bf16_copy_add(buf.ptr(), len, now)?
             .map(|id| Bf16Copy {
+                _source: buf.clone(),
                 dev: self.clone(),
                 id,
             }))

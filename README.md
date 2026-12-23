@@ -33,7 +33,7 @@ client. A cohort task can override this with `crossCheck.targetAutocast`
 
 ### bf16 mode
 
-The bf16 path is **bit-compatible with PyTorch bf16 autocast**, using explicit
+The bf16 path follows PyTorch bf16 autocast, using explicit
 round-to-nearest-even at every point where autocast inserts a bf16 cast:
 
 - linear projections round inputs, weights and output to bf16 while accumulating
@@ -44,10 +44,19 @@ round-to-nearest-even at every point where autocast inserts a bf16 cast:
 - every micro-batch gradient contribution is rounded to bf16 before being added
   to the fp32 master gradient.
 
-All device tensors stay fp32, so the same code runs on every backend and on
-cards without native bf16 tensor cores (including Pascal and Metal). This is
-verified by comparing model losses and per-parameter gradient norms against the
-official Python client on identical inputs.
+Master weights, gradients and accumulation stay fp32. On Linux ROCm with
+hipBLAS 3.x, `CROWDGPT_BF16_GEMM=native` requests packed bf16 inputs for
+eligible GEMMs via `hipblasGemmEx`. Check the startup log for the selected
+path. Missing support or a failed startup probe falls back to fp32 SGEMM
+on rounded operands. `CROWDGPT_BF16_GEMM=emulate` forces that path.
+The automatic ROCm selection enables native GEMMs on gfx1201 only.
+`CROWDGPT_BF16_WEIGHT_COPY=0` disables the optional v1.7 weight cache
+and `CROWDGPT_BF16_COPIES=0` disables all registered copies.
+The native path still uses conversion scratch. Batched SGEMMs and the
+optimizer are unchanged. Different reduction orders can affect the low bits.
+
+Run the ROCm checks on an idle GPU with
+`CROWDGPT_BACKEND=rocm CROWDGPT_BF16_GEMM=native cargo test --release bf16 -- --ignored --test-threads=1`.
 
 ## Testing and build
 

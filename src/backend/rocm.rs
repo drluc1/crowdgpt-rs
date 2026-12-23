@@ -9,9 +9,11 @@ use libloading::Library;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::{Arg, Backend, BackendKind, Buf};
+
+mod bf16;
 
 // HIP ABI types.
 type HipError = c_int;
@@ -145,6 +147,7 @@ struct HipApi {
     rtc_destroy: FnRtcDestroy,
     blas_create: unsafe extern "C" fn(*mut HipblasHandle) -> c_int,
     blas_destroy: unsafe extern "C" fn(HipblasHandle) -> c_int,
+    blas_gemm_ex: Option<bf16::GemmEx>,
     blas_sgemm: unsafe extern "C" fn(
         HipblasHandle,
         c_int,
@@ -198,7 +201,7 @@ impl HipApi {
             "libamdhip64.so.6",
             "libamdhip64.so.5",
         ])?;
-        let (blas, _) = find_rocm_lib(&[
+        let (blas, blas_path) = find_rocm_lib(&[
             "libhipblas.so",
             "libhipblas.so.3",
             "libhipblas.so.2",
@@ -234,6 +237,13 @@ impl HipApi {
                 rtc_destroy: sym(&rtc, "hiprtcDestroyProgram")?,
                 blas_create: sym(&blas, "hipblasCreate")?,
                 blas_destroy: sym(&blas, "hipblasDestroy")?,
+                // Older hipBLAS exposes the same symbol with different datatype
+                // and compute enums. Only call the v3 ABI when verified.
+                blas_gemm_ex: if bf16::is_v3(&blas_path) {
+                    sym(&blas, "hipblasGemmEx").ok()
+                } else {
+                    None
+                },
                 blas_sgemm: sym(&blas, "hipblasSgemm")?,
                 blas_sgemm_strided_batched: sym(&blas, "hipblasSgemmStridedBatched")?,
                 _hip: hip,
@@ -271,10 +281,12 @@ pub struct RocmBackend {
     name: String,
     cc: (i32, i32),
     gfx: String,
+    native: bool,
+    bf16: Mutex<bf16::State>,
 }
 
 impl RocmBackend {
-    pub fn new() -> Result<Self> {
+    fn new() -> Result<Self> {
         let api = Arc::new(HipApi::load()?);
         unsafe {
             let mut count: c_int = 0;
@@ -299,12 +311,12 @@ impl RocmBackend {
             }
             let _ = total;
             let arch = format!("--gpu-architecture={gfx}");
-            let src = include_str!("../kernels.cu");
+            let src = CString::new(include_str!("../kernels.cu"))?;
             let cs_path = CString::new("kernels.cu")?;
             let mut prog: *mut c_void = std::ptr::null_mut();
             let r = (api.rtc_create)(
                 &mut prog,
-                src.as_ptr() as *const c_char,
+                src.as_ptr(),
                 cs_path.as_ptr(),
                 0,
                 std::ptr::null(),
@@ -338,7 +350,11 @@ impl RocmBackend {
             }
             let mut funcs = HashMap::new();
             let mut loaded: Vec<(&'static str, HipFunction)> = Vec::new();
-            for &kname in super::KERNEL_NAMES.iter().chain(super::EXTRA_KERNEL_NAMES) {
+            for &kname in super::KERNEL_NAMES
+                .iter()
+                .chain(super::EXTRA_KERNEL_NAMES)
+                .chain(&["k_f32_to_bf16_bits"])
+            {
                 let ck = CString::new(kname)?;
                 let mut f: HipFunction = std::ptr::null_mut();
                 let r = (api.module_get_function)(&mut f, module, ck.as_ptr());
@@ -368,6 +384,8 @@ impl RocmBackend {
                 name,
                 cc,
                 gfx,
+                native: false,
+                bf16: Mutex::new(bf16::State::default()),
             })
         }
     }
@@ -435,6 +453,46 @@ impl Backend for RocmBackend {
 
     fn supports_bf16(&self) -> bool {
         true
+    }
+
+    fn native_bf16_gemm(&self) -> bool {
+        self.native
+    }
+
+    fn bf16_copy_add(&self, ptr: u64, len: usize, now: bool) -> Result<Option<u64>> {
+        if !self.native || len == 0 {
+            return Ok(None);
+        }
+        self.bf16.lock().unwrap().add(self, ptr, len, now)
+    }
+
+    fn bf16_copy_stale(&self, id: u64) {
+        self.bf16.lock().unwrap().stale(id);
+    }
+
+    fn bf16_copy_remove(&self, id: u64) {
+        self.bf16.lock().unwrap().remove(id);
+    }
+
+    fn gemm_bf16_ld(
+        &self,
+        op_a: bool,
+        op_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &Buf,
+        lda: usize,
+        b: &Buf,
+        ldb: usize,
+        beta: f32,
+        c: &Buf,
+        ldc: usize,
+    ) -> Result<()> {
+        self.bf16.lock().unwrap().gemm(
+            self, op_a, op_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc,
+        )
     }
 
     fn version(&self) -> String {

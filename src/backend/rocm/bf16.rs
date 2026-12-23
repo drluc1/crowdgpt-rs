@@ -1,0 +1,410 @@
+//! hipBLAS 3.x BF16 inputs, FP32 accumulator and output. All conversions
+//! and BLAS calls use the same HIP default stream. One lock covers lookup,
+//! conversion, submission and recycling, including on concurrent callers.
+
+use super::*;
+use crate::backend::Device;
+use anyhow::ensure;
+use std::path::Path;
+
+const HIP_R_16BF: c_int = 14;
+const HIP_R_32F: c_int = 0;
+const HIPBLAS_COMPUTE_32F: c_int = 2;
+const HIPBLAS_GEMM_DEFAULT: c_int = 160;
+
+pub(super) type GemmEx = unsafe extern "C" fn(
+    HipblasHandle,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    *const c_void,
+    *const c_void,
+    c_int,
+    c_int,
+    *const c_void,
+    c_int,
+    c_int,
+    *const c_void,
+    *mut c_void,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+) -> c_int;
+
+pub(super) fn is_v3(path: &Path) -> bool {
+    path.canonicalize().ok().is_some_and(|p| {
+        p.file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s == "libhipblas.so.3" || s.starts_with("libhipblas.so.3."))
+    })
+}
+
+impl RocmBackend {
+    pub(crate) fn device() -> Result<Device> {
+        let mut backend = Self::new()?;
+        let mode = std::env::var("CROWDGPT_BF16_GEMM").unwrap_or_default();
+        let wanted = match mode.trim().to_ascii_lowercase().as_str() {
+            "native" | "1" | "on" => true,
+            "emulate" | "emulated" | "0" | "off" | "no" | "false" => false,
+            _ => backend.gfx.split(':').next() == Some("gfx1201"),
+        };
+        backend.native = wanted;
+        let mut backend = Arc::new(backend);
+        if wanted {
+            let result = probe(&Device {
+                inner: backend.clone(),
+            });
+            if let Err(e) = result {
+                eprintln!("ROCm native bf16 GEMM unavailable ({e}), falling back to emulation");
+                Arc::get_mut(&mut backend)
+                    .ok_or_else(|| anyhow!("probe retained a device handle"))?
+                    .native = false;
+            }
+        }
+        eprintln!(
+            "ROCm bf16 GEMM: {}",
+            if backend.native {
+                "hipblasGemmEx (FP32 accumulate)"
+            } else {
+                "emulated (SGEMM)"
+            }
+        );
+        Ok(Device { inner: backend })
+    }
+
+    fn pack(&self, dst: u64, src: u64, len: usize) -> Result<()> {
+        self.launch(
+            "k_f32_to_bf16_bits",
+            (len.div_ceil(1024).clamp(1, 4096) as u32, 1, 1),
+            (256, 1, 1),
+            &[Arg::Ptr(dst), Arg::Ptr(src), Arg::I64(len as i64)],
+        )
+    }
+}
+
+// Probe the whole path, including rounding, row-major translation and FP32 C.
+fn probe(dev: &Device) -> Result<()> {
+    let (m, n, k) = (16, 32, 16);
+    let a = dev.clone_htod(&vec![1.001; m * k])?;
+    let b = dev.clone_htod(
+        &(0..n * k)
+            .map(|i| (i / k) as f32 - 15.0)
+            .collect::<Vec<_>>(),
+    )?;
+    let c = dev.clone_htod(&vec![0.125; m * n])?;
+    dev.gemm_bf16_ld(false, true, m, n, k, 1.0, &a, k, &b, k, 0.5, &c, n)?;
+    for (i, v) in dev.clone_dtoh(&c)?.into_iter().enumerate() {
+        ensure!(
+            v == ((i % n) as f32 - 15.0) * k as f32 + 0.0625,
+            "invalid BF16 probe result {v} at {i}"
+        );
+    }
+    Ok(())
+}
+
+// Own raw storage without keeping a Device -> Buf -> Device cycle.
+struct Packed {
+    api: Arc<HipApi>,
+    ptr: u64,
+    len: usize,
+}
+
+impl Packed {
+    fn new(gpu: &RocmBackend, len: usize) -> Result<Option<Self>> {
+        let mut ptr = std::ptr::null_mut();
+        let bytes = len
+            .checked_mul(2)
+            .ok_or_else(|| anyhow!("BF16 allocation overflow"))?;
+        let r = unsafe { (gpu.api.malloc)(&mut ptr, bytes) };
+        if r == 2 {
+            return Ok(None);
+        } // hipErrorOutOfMemory
+        ensure!(
+            r == HIP_SUCCESS,
+            "hipMalloc({bytes} BF16 bytes): status {r}"
+        );
+        Ok(Some(Self {
+            api: gpu.api.clone(),
+            ptr: ptr as u64,
+            len,
+        }))
+    }
+}
+
+impl Drop for Packed {
+    fn drop(&mut self) {
+        unsafe {
+            (self.api.free)(self.ptr as *mut c_void);
+        }
+    }
+}
+
+struct CopyRegion {
+    base: u64,
+    len: usize,
+    stale: bool,
+    storage: Packed,
+}
+
+pub(super) struct State {
+    copies: bool,
+    regions: Vec<CopyRegion>,
+    // Reuse a high-water buffer per GEMM operand and one transient copy.
+    // hipFree on the hot path would synchronize the whole device.
+    scratch: [Option<Packed>; 2],
+    spare: Option<Packed>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            copies: !matches!(
+                std::env::var("CROWDGPT_BF16_COPIES")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "0" | "off" | "false" | "no"
+            ),
+            regions: Vec::new(),
+            scratch: [None, None],
+            spare: None,
+        }
+    }
+}
+
+fn span(rows: usize, cols: usize, ld: usize, len: usize) -> Result<usize> {
+    ensure!(
+        ld >= cols && ld <= c_int::MAX as usize,
+        "invalid BF16 stride {ld} for {cols} columns"
+    );
+    if rows == 0 || cols == 0 {
+        return Ok(0);
+    }
+    let n = (rows - 1)
+        .checked_mul(ld)
+        .and_then(|x| x.checked_add(cols))
+        .ok_or_else(|| anyhow!("BF16 operand span overflow"))?;
+    ensure!(
+        n <= len,
+        "BF16 operand needs {n} elements, buffer has {len}"
+    );
+    Ok(n)
+}
+
+impl State {
+    pub(super) fn add(
+        &mut self,
+        gpu: &RocmBackend,
+        base: u64,
+        len: usize,
+        now: bool,
+    ) -> Result<Option<u64>> {
+        if !self.copies {
+            return Ok(None);
+        }
+        let storage = match self.spare.take() {
+            Some(s) if s.len >= len => s,
+            old => {
+                drop(old);
+                let Some(s) = Packed::new(gpu, len)? else {
+                    return Ok(None);
+                };
+                s
+            }
+        };
+        let id = storage.ptr;
+        if now {
+            gpu.pack(id, base, len)?;
+        }
+        self.regions.push(CopyRegion {
+            base,
+            len,
+            stale: !now,
+            storage,
+        });
+        Ok(Some(id))
+    }
+
+    pub(super) fn stale(&mut self, id: u64) {
+        if let Some(r) = self.regions.iter_mut().find(|r| r.storage.ptr == id) {
+            r.stale = true;
+        }
+    }
+
+    pub(super) fn remove(&mut self, id: u64) {
+        if let Some(i) = self.regions.iter().position(|r| r.storage.ptr == id) {
+            let r = self.regions.swap_remove(i);
+            if r.storage.len <= 32 * 1024 * 1024
+                && self.spare.as_ref().is_none_or(|s| s.len < r.storage.len)
+            {
+                self.spare = Some(r.storage);
+            }
+        }
+    }
+
+    fn operand(&mut self, gpu: &RocmBackend, slot: usize, src: u64, len: usize) -> Result<u64> {
+        for r in self.regions.iter_mut().rev() {
+            let Some(delta) = src.checked_sub(r.base) else {
+                continue;
+            };
+            let offset = (delta / 4) as usize;
+            if offset > r.len || len > r.len - offset {
+                continue;
+            }
+            if r.stale {
+                gpu.pack(r.storage.ptr, r.base, r.len)?;
+                r.stale = false;
+            }
+            return Ok(r.storage.ptr + delta / 2);
+        }
+        let buf = &mut self.scratch[slot];
+        if buf.as_ref().is_none_or(|s| s.len < len) {
+            *buf = None;
+            *buf = Packed::new(gpu, len)?;
+            if buf.is_none() && self.spare.take().is_some() {
+                *buf = Packed::new(gpu, len)?;
+            }
+        }
+        let dst = buf
+            .as_ref()
+            .ok_or_else(|| anyhow!("out of memory for {len} BF16 elements"))?
+            .ptr;
+        gpu.pack(dst, src, len)?;
+        Ok(dst)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn gemm(
+        &mut self,
+        gpu: &RocmBackend,
+        op_a: bool,
+        op_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &Buf,
+        lda: usize,
+        b: &Buf,
+        ldb: usize,
+        beta: f32,
+        c: &Buf,
+        ldc: usize,
+    ) -> Result<()> {
+        ensure!(gpu.native, "ROCm native BF16 disabled");
+        let call = gpu
+            .api
+            .blas_gemm_ex
+            .ok_or_else(|| anyhow!("hipBLAS 3.x hipblasGemmEx required"))?;
+        if m == 0 || n == 0 {
+            return Ok(());
+        }
+        ensure!(
+            m.max(n).max(k) <= c_int::MAX as usize,
+            "BF16 matrix dimension overflow"
+        );
+        let (ar, ac) = if op_a { (k, m) } else { (m, k) };
+        let (br, bc) = if op_b { (n, k) } else { (k, n) };
+        let an = span(ar, ac, lda, a.len())?;
+        let bn = span(br, bc, ldb, b.len())?;
+        span(m, n, ldc, c.len())?;
+        if k == 0 {
+            return gpu.gemm_ld(op_a, op_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+        }
+        let a16 = self.operand(gpu, 0, a.ptr(), an)?;
+        let b16 = self.operand(gpu, 1, b.ptr(), bn)?;
+        // C^T = op(B)^T * op(A)^T. hipBLAS uses column-major storage.
+        let status = unsafe {
+            call(
+                gpu.blas,
+                if op_b { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
+                if op_a { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
+                n as c_int,
+                m as c_int,
+                k as c_int,
+                (&raw const alpha).cast(),
+                b16 as *const c_void,
+                HIP_R_16BF,
+                ldb as c_int,
+                a16 as *const c_void,
+                HIP_R_16BF,
+                lda as c_int,
+                (&raw const beta).cast(),
+                c.ptr() as *mut c_void,
+                HIP_R_32F,
+                ldc as c_int,
+                HIPBLAS_COMPUTE_32F,
+                HIPBLAS_GEMM_DEFAULT,
+            )
+        };
+        ensure!(
+            status == HIPBLAS_STATUS_SUCCESS,
+            "hipblasGemmEx BF16 {m}x{n}x{k} failed: status {status}"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operand_span_excludes_trailing_padding() {
+        assert_eq!(span(3, 5, 8, 21).unwrap(), 21);
+        assert!(span(3, 5, 8, 20).is_err());
+        assert!(span(3, 5, 4, 21).is_err());
+        assert!(span(usize::MAX, 5, 8, usize::MAX).is_err());
+        assert_eq!(span(0, 5, 8, 0).unwrap(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires ROCm and CROWDGPT_BF16_GEMM=native"]
+    fn rocm_native_bf16_strides_and_transposes() -> Result<()> {
+        let dev = Device::rocm()?;
+        ensure!(dev.native_bf16_gemm(), "emulation cannot pass this test");
+        let (m, n, k) = (16, 32, 48);
+        let round = |x| half::bf16::from_f32(x).to_f32();
+        for ta in [false, true] {
+            for tb in [false, true] {
+                let (ar, ac) = if ta { (k, m) } else { (m, k) };
+                let (br, bc) = if tb { (n, k) } else { (k, n) };
+                let (lda, ldb, ldc) = (ac + 8, bc + 16, n + 8);
+                let make = |rows: usize, ld: usize, cols: usize| {
+                    (0..(rows - 1) * ld + cols)
+                        .map(|i| ((i * 7 % 23) as f32 - 11.0) * 0.125 + 0.001)
+                        .collect::<Vec<_>>()
+                };
+                let a = make(ar, lda, ac);
+                let b = make(br, ldb, bc);
+                let mut want = vec![0.125; m * ldc];
+                let da = dev.clone_htod(&a)?;
+                let db = dev.clone_htod(&b)?;
+                let dc = dev.clone_htod(&want)?;
+                dev.gemm_bf16_ld(ta, tb, m, n, k, 0.5, &da, lda, &db, ldb, -0.25, &dc, ldc)?;
+                for i in 0..m {
+                    for j in 0..n {
+                        let mut dot = 0.0;
+                        for l in 0..k {
+                            dot += round(a[if ta { l * lda + i } else { i * lda + l }])
+                                * round(b[if tb { j * ldb + l } else { l * ldb + j }]);
+                        }
+                        want[i * ldc + j] = 0.5 * dot - 0.25 * want[i * ldc + j];
+                    }
+                }
+                let got = dev.clone_dtoh(&dc)?;
+                for (i, (x, y)) in got.iter().zip(want).enumerate() {
+                    ensure!(
+                        (x - y).abs() < 2e-5,
+                        "op_a={ta} op_b={tb} at {i}: got {x} expected {y}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}

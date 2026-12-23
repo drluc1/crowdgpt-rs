@@ -16,7 +16,9 @@
 // bf16 tensor cores and only one code path across CUDA/ROCm/Metal.
 
 #ifdef __HIP_PLATFORM_AMD__
+#ifndef __HIPCC_RTC__
 #include <hip/hip_runtime.h>
+#endif
 #define WARP_SHFL_DOWN(v, o) __shfl_down((v), (o))
 #define WARP_SHFL(v, l) __shfl((v), (l))
 #else
