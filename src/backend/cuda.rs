@@ -286,15 +286,16 @@ impl CudaBackend {
         };
         // CROWDGPT_BF16_GEMM=native forces cuBLAS bf16 GEMMs (e.g. to check them
         // on a pre-Ampere card, where cuBLAS runs them without tensor cores);
-        // =emulate keeps the f32 SGEMM path. Default: native on cc >= 8.0.
+        // =emulate keeps the f32 SGEMM path. Like the boolean switches, the
+        // usual on/off words are accepted. Default: native on cc >= 8.0.
         let want_native = match std::env::var("CROWDGPT_BF16_GEMM")
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase()
             .as_str()
         {
-            "native" | "1" | "on" => true,
-            "emulate" | "emulated" | "0" | "off" => false,
+            "native" | "1" | "true" | "yes" | "on" => true,
+            "emulate" | "emulated" | "0" | "false" | "no" | "off" => false,
             _ => major >= 8,
         };
         if want_native {
