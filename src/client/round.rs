@@ -1184,9 +1184,15 @@ fn run_round_with_heartbeat(
                 seed,
                 precision,
             )
-            .map(|e| TrainEngine::V17 {
-                eng: Box::new(e),
-                rows,
+            .map(|mut e| {
+                // Buffers the engine plans from free memory stay within --vram-gb.
+                if client.cfg.vram_gb > 0.0 {
+                    e.set_mem_cap((client.cfg.vram_gb * 1024f64.powi(3)) as u64);
+                }
+                TrainEngine::V17 {
+                    eng: Box::new(e),
+                    rows,
+                }
             })
         }
         None => Engine::from_flat(gpu, &model_base, engram_arg, bs, sl, seed, precision)

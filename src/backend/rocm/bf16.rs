@@ -73,7 +73,7 @@ impl RocmBackend {
         let mut backend = Self::new()?;
         let mode = std::env::var("CROWDGPT_BF16_GEMM").unwrap_or_default();
         let wanted = match mode.trim().to_ascii_lowercase().as_str() {
-            "native" | "1" | "on" => true,
+            "native" | "1" | "true" | "yes" | "on" => true,
             "emulate" | "emulated" | "0" | "off" | "no" | "false" => false,
             _ => backend.gfx.split(':').next() == Some("gfx1201"),
         };

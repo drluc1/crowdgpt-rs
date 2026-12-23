@@ -588,6 +588,58 @@ fn bf16_operand(dev: &Device, bf16: bool, x: &Buf, len: usize) -> Result<Option<
     }
 }
 
+/// Activations a block's forward keeps for its backward, which then skips
+/// the GEMMs of its recompute and replays only the cheap steps around them
+/// (norms, RoPE, value mix, SwiGLU, the DeltaNet recurrence). The values are
+/// those the recompute would produce. See `V17Engine::plan_act_keep`.
+pub(crate) struct ActKeep {
+    /// GQA: the raw q, k, v heads (head-major, before qk-norm and RoPE).
+    /// DeltaNet: the q, k, v, g projections (flat), then alpha and beta.
+    proj: Vec<Buf>,
+    /// x1 = x_in + the attention (or DeltaNet) output projection.
+    x1: Buf,
+    /// The MLP gate and up projections. The backward overwrites them with
+    /// their gradients; the next forward writes them again.
+    u1: Buf,
+    u2: Buf,
+}
+
+impl ActKeep {
+    /// Element counts of the kept buffers of a block: proj..., x1, u1, u2.
+    fn lens(cfg: &V17Config, deltanet: bool, nt: usize) -> Vec<usize> {
+        let mut v = if deltanet {
+            vec![
+                nt * cfg.q_dim(),
+                nt * cfg.q_dim(),
+                nt * cfg.q_dim(),
+                nt * cfg.q_dim(),
+                nt * cfg.n_heads,
+                nt * cfg.n_heads,
+            ]
+        } else {
+            vec![nt * cfg.q_dim(), nt * cfg.kv_dim(), nt * cfg.kv_dim()]
+        };
+        v.extend([nt * cfg.dim, nt * cfg.mlp_hidden, nt * cfg.mlp_hidden]);
+        v
+    }
+
+    fn alloc(dev: &Device, lens: &[usize]) -> Result<Self> {
+        let mut bufs = lens
+            .iter()
+            .map(|&n| dev.alloc_uninit(n))
+            .collect::<Result<Vec<_>>>()?;
+        let u2 = bufs.pop().unwrap();
+        let u1 = bufs.pop().unwrap();
+        let x1 = bufs.pop().unwrap();
+        Ok(Self {
+            proj: bufs,
+            x1,
+            u1,
+            u2,
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn linear_fwd(
     dev: &Device,
@@ -1096,6 +1148,7 @@ pub(crate) fn gqa_block_forward(
     v0_in: Option<&Buf>,
     v0_out: Option<&Buf>,
     o_keep: Option<&Buf>,
+    act: Option<&ActKeep>,
 ) -> Result<()> {
     let nt = b * t;
     let d = cfg.dim;
@@ -1137,6 +1190,9 @@ pub(crate) fn gqa_block_forward(
         true,
     )?;
     flat_to_heads(dev, &sc.q, &sc.t1, b, t, nh, hd)?;
+    if let Some(a) = act {
+        k_copy(dev, &a.proj[0], &sc.q, nt * qd)?;
+    }
     linear_fwd(
         dev,
         &sc.ln_a,
@@ -1152,6 +1208,9 @@ pub(crate) fn gqa_block_forward(
         true,
     )?;
     flat_to_heads(dev, &sc.k, &sc.t1, b, t, nkv, hd)?;
+    if let Some(a) = act {
+        k_copy(dev, &a.proj[1], &sc.k, nt * kvd)?;
+    }
     linear_fwd(
         dev,
         &sc.ln_a,
@@ -1167,6 +1226,9 @@ pub(crate) fn gqa_block_forward(
         true,
     )?;
     flat_to_heads(dev, &sc.v, &sc.t1, b, t, nkv, hd)?;
+    if let Some(a) = act {
+        k_copy(dev, &a.proj[2], &sc.v, nt * kvd)?;
+    }
     drop(ln_a_copy);
     if bo.has_qk_norm {
         let rows = b * nh * t;
@@ -1234,6 +1296,11 @@ pub(crate) fn gqa_block_forward(
     // which then skips recomputing the attention.
     let o_flat = o_keep.cloned().unwrap_or_else(|| sc.o_flat.clone());
     heads_to_flat(dev, &o_flat, &sc.o, b, t, nh, hd, bf16)?;
+    // With kept activations x1 and the MLP projections are written where
+    // the backward reads them.
+    let x1 = act.map_or_else(|| sc.x1.clone(), |a| a.x1.clone());
+    let u1 = act.map_or_else(|| sc.u1.clone(), |a| a.u1.clone());
+    let u2 = act.map_or_else(|| sc.u2.clone(), |a| a.u2.clone());
     linear_fwd(
         dev,
         &o_flat,
@@ -1241,19 +1308,19 @@ pub(crate) fn gqa_block_forward(
         qd,
         &bo.o_w.unwrap().slice(w),
         d,
-        &sc.x1,
+        &x1,
         &sc.tmp_g,
         &sc.tmp_w,
         bf16,
         true,
         true,
     )?;
-    k_add_inplace(dev, &sc.x1, x_in, nt * d)?;
+    k_add_inplace(dev, &x1, x_in, nt * d)?;
     k_rmsnorm_fwd(
         dev,
         &sc.ln_b,
         &sc.rstd_b,
-        &sc.x1,
+        &x1,
         &bo.norm2_w.slice(w),
         film_m,
         nt,
@@ -1270,7 +1337,7 @@ pub(crate) fn gqa_block_forward(
         d,
         &bo.gate_w.slice(w),
         cfg.mlp_hidden,
-        &sc.u1,
+        &u1,
         &sc.tmp_g,
         &sc.tmp_w,
         bf16,
@@ -1284,7 +1351,7 @@ pub(crate) fn gqa_block_forward(
         d,
         &bo.up_w.slice(w),
         cfg.mlp_hidden,
-        &sc.u2,
+        &u2,
         &sc.tmp_g,
         &sc.tmp_w,
         bf16,
@@ -1292,7 +1359,7 @@ pub(crate) fn gqa_block_forward(
         true,
     )?;
     drop(ln_b_copy);
-    swiglu_fwd(dev, &sc.z, &sc.u1, &sc.u2, nt * cfg.mlp_hidden, bf16)?;
+    swiglu_fwd(dev, &sc.z, &u1, &u2, nt * cfg.mlp_hidden, bf16)?;
     linear_fwd(
         dev,
         &sc.z,
@@ -1307,7 +1374,7 @@ pub(crate) fn gqa_block_forward(
         true,
         true,
     )?;
-    k_add_inplace(dev, x_out, &sc.x1, nt * d)?;
+    k_add_inplace(dev, x_out, &x1, nt * d)?;
     Ok(())
 }
 
@@ -1533,6 +1600,11 @@ pub struct V17Engine {
     /// after each optimizer step, so the GEMMs of a window do not convert the
     /// weights each time (see `plan_bf16_weights`).
     w_bf16: Vec<Bf16Copy>,
+    /// Per effective layer: activations its forward keeps so that its
+    /// backward skips the GEMMs of the recompute (see `plan_act_keep`).
+    act_keep: Vec<Option<ActKeep>>,
+    /// Device bytes this engine may hold (`--vram-gb`), if capped.
+    mem_cap: Option<u64>,
 }
 
 fn k_embed_bwd_kernel(
@@ -1867,6 +1939,8 @@ impl V17Engine {
             attn_keep: Vec::new(),
             attn_keep_planned: false,
             w_bf16: Vec::new(),
+            act_keep: Vec::new(),
+            mem_cap: None,
         })
     }
 
@@ -1949,8 +2023,10 @@ impl V17Engine {
             let v0_out = if return_v { Some(&v0_buf) } else { None };
             let sc = &mut self.sc;
             let keep = self.attn_keep.get(eff_idx).and_then(|o| o.as_ref());
+            let act = self.act_keep.get(eff_idx).and_then(|o| o.as_ref());
             gqa_block_forward(
                 &dev, &cfg, bo, &w, sc, &xin, &xout, b, t, bf16, None, None, v0_in, v0_out, keep,
+                act,
             )?;
             eff_idx += 1;
             if i == eng_layer_idx && has_engram {
@@ -2049,8 +2125,9 @@ impl V17Engine {
                 if bo.use_deltanet {
                     let sc = &mut self.sc;
                     let dn = &mut self.dn;
+                    let act = self.act_keep.get(eff_idx).and_then(|o| o.as_ref());
                     deltanet_block_forward(
-                        &dev, &cfg, bo, &w, sc, dn, &xin, &xout, b, t, bf16, lp as i32,
+                        &dev, &cfg, bo, &w, sc, dn, &xin, &xout, b, t, bf16, lp as i32, act,
                     )?;
                 } else {
                     let v0_buf = self.v0.slice(0..nt * cfg.kv_dim());
@@ -2063,6 +2140,7 @@ impl V17Engine {
                     let fm = loop_film_mlp(&offs, bo, &w, lp);
                     let sc = &mut self.sc;
                     let keep = self.attn_keep.get(eff_idx).and_then(|o| o.as_ref());
+                    let act = self.act_keep.get(eff_idx).and_then(|o| o.as_ref());
                     gqa_block_forward(
                         &dev,
                         &cfg,
@@ -2079,6 +2157,7 @@ impl V17Engine {
                         v0_in,
                         None,
                         keep,
+                        act,
                     )?;
                 }
                 eff_idx += 1;
@@ -2098,8 +2177,9 @@ impl V17Engine {
             };
             let sc = &mut self.sc;
             let keep = self.attn_keep.get(eff_idx).and_then(|o| o.as_ref());
+            let act = self.act_keep.get(eff_idx).and_then(|o| o.as_ref());
             gqa_block_forward(
-                &dev, &cfg, bo, &w, sc, &xin, &xout, b, t, bf16, None, None, v0_in, None, keep,
+                &dev, &cfg, bo, &w, sc, &xin, &xout, b, t, bf16, None, None, v0_in, None, keep, act,
             )?;
             eff_idx += 1;
         }
@@ -2215,6 +2295,7 @@ fn deltanet_block_forward(
     t: usize,
     bf16: bool,
     loop_idx: i32,
+    act: Option<&ActKeep>,
 ) -> Result<()> {
     let nt = b * t;
     let d = cfg.dim;
@@ -2240,6 +2321,11 @@ fn deltanet_block_forward(
         cfg.rms_eps,
         if bf16 { 1 } else { 0 },
     )?;
+    // With kept activations the projections, x1 and the MLP projections
+    // are written where the backward reads them.
+    let kept = |i: usize| act.map(|a| a.proj[i].clone());
+    let q_out = kept(0).unwrap_or_else(|| sc.t1.clone());
+    let k_out = kept(1).unwrap_or_else(|| sc.x1.clone());
     // ln_a feeds several projections: convert it once.
     let ln_a_copy = bf16_operand(dev, bf16, &sc.ln_a, nt * d)?;
     // q,k,v,g projections into t1,t2,t3,tmp? Use separate temp buffers.
@@ -2251,7 +2337,7 @@ fn deltanet_block_forward(
         d,
         &bo.dn_q.unwrap().slice(w),
         qd,
-        &sc.t1,
+        &q_out,
         &sc.tmp_g,
         &sc.tmp_w,
         bf16,
@@ -2270,7 +2356,7 @@ fn deltanet_block_forward(
         d,
         &bo.dn_k.unwrap().slice(w),
         qd,
-        &sc.x1,
+        &k_out,
         &sc.tmp_g,
         &sc.tmp_w,
         bf16,
@@ -2278,7 +2364,10 @@ fn deltanet_block_forward(
         true,
     )?;
     // v -> sc.u1? u1 is nt*mlp; use first qd cols? no clean shape. Allocate a dedicated buffer.
-    let v_flat = dev.alloc_uninit(nt * qd)?;
+    let v_flat = match kept(2) {
+        Some(b) => b,
+        None => dev.alloc_uninit(nt * qd)?,
+    };
     linear_fwd(
         dev,
         &sc.ln_a,
@@ -2293,7 +2382,10 @@ fn deltanet_block_forward(
         true,
         true,
     )?;
-    let g_flat = dev.alloc_uninit(nt * qd)?;
+    let g_flat = match kept(3) {
+        Some(b) => b,
+        None => dev.alloc_uninit(nt * qd)?,
+    };
     linear_fwd(
         dev,
         &sc.ln_a,
@@ -2308,7 +2400,10 @@ fn deltanet_block_forward(
         true,
         true,
     )?;
-    let alpha_flat = dev.alloc(nt * nh)?;
+    let alpha_flat = match kept(4) {
+        Some(b) => b,
+        None => dev.alloc(nt * nh)?,
+    };
     linear_fwd_bias(
         dev,
         &sc.ln_a,
@@ -2323,7 +2418,10 @@ fn deltanet_block_forward(
         bf16,
         true,
     )?;
-    let beta_flat = dev.alloc(nt * nh)?;
+    let beta_flat = match kept(5) {
+        Some(b) => b,
+        None => dev.alloc(nt * nh)?,
+    };
     linear_fwd_bias(
         dev,
         &sc.ln_a,
@@ -2346,8 +2444,8 @@ fn deltanet_block_forward(
         dev,
         dn,
         cfg,
-        &sc.t1,
-        &sc.x1,
+        &q_out,
+        &k_out,
         &v_flat,
         &g_flat,
         &alpha_flat,
@@ -2358,7 +2456,10 @@ fn deltanet_block_forward(
         bf16,
     )?;
     // proj -> x_out (residual + x_in)
-    let proj_out = dev.alloc_uninit(nt * d)?;
+    let proj_out = match act {
+        Some(a) => a.x1.clone(),
+        None => dev.alloc_uninit(nt * d)?,
+    };
     linear_fwd(
         dev,
         &out_flat,
@@ -2394,6 +2495,8 @@ fn deltanet_block_forward(
         cfg.rms_eps,
         if bf16 { 1 } else { 0 },
     )?;
+    let u1 = act.map_or_else(|| sc.u1.clone(), |a| a.u1.clone());
+    let u2 = act.map_or_else(|| sc.u2.clone(), |a| a.u2.clone());
     // ln_b feeds several projections: convert it once.
     let ln_b_copy = bf16_operand(dev, bf16, &sc.ln_b, nt * d)?;
     linear_fwd(
@@ -2403,7 +2506,7 @@ fn deltanet_block_forward(
         d,
         &bo.gate_w.slice(w),
         cfg.mlp_hidden,
-        &sc.u1,
+        &u1,
         &sc.tmp_g,
         &sc.tmp_w,
         bf16,
@@ -2417,7 +2520,7 @@ fn deltanet_block_forward(
         d,
         &bo.up_w.slice(w),
         cfg.mlp_hidden,
-        &sc.u2,
+        &u2,
         &sc.tmp_g,
         &sc.tmp_w,
         bf16,
@@ -2425,7 +2528,7 @@ fn deltanet_block_forward(
         true,
     )?;
     drop(ln_b_copy);
-    swiglu_fwd(dev, &sc.z, &sc.u1, &sc.u2, nt * cfg.mlp_hidden, bf16)?;
+    swiglu_fwd(dev, &sc.z, &u1, &u2, nt * cfg.mlp_hidden, bf16)?;
     linear_fwd(
         dev,
         &sc.z,
@@ -2477,6 +2580,7 @@ fn gqa_block_backward(
     d_vres_alpha_accum: Option<&Buf>,
     dv_raw_extra: Option<&Buf>,
     o_keep: Option<&Buf>,
+    act: Option<&ActKeep>,
 ) -> Result<()> {
     let nt = b * t;
     let d = cfg.dim;
@@ -2500,23 +2604,32 @@ fn gqa_block_backward(
         cfg.rms_eps,
         if bf16 { 1 } else { 0 },
     )?;
+    // With kept activations the projections are copied, not recomputed.
     // ln_a feeds several projections: convert it once.
-    let ln_a_copy = bf16_operand(dev, bf16, &sc.ln_a, nt * d)?;
-    linear_fwd(
-        dev,
-        &sc.ln_a,
-        nt,
-        d,
-        &bo.q_w.unwrap().slice(w),
-        qd,
-        &sc.t1,
-        &sc.tmp_g,
-        &sc.tmp_w,
-        bf16,
-        bf16,
-        true,
-    )?;
-    flat_to_heads(dev, &sc.q, &sc.t1, b, t, nh, hd)?;
+    let ln_a_copy = if act.is_none() {
+        bf16_operand(dev, bf16, &sc.ln_a, nt * d)?
+    } else {
+        None
+    };
+    if let Some(a) = act {
+        k_copy(dev, &sc.q, &a.proj[0], nt * qd)?;
+    } else {
+        linear_fwd(
+            dev,
+            &sc.ln_a,
+            nt,
+            d,
+            &bo.q_w.unwrap().slice(w),
+            qd,
+            &sc.t1,
+            &sc.tmp_g,
+            &sc.tmp_w,
+            bf16,
+            bf16,
+            true,
+        )?;
+        flat_to_heads(dev, &sc.q, &sc.t1, b, t, nh, hd)?;
+    }
     let rows = b * nh * t;
     let rows_k = b * nkv * t;
     let rstd_q = sc.qk_rstd.slice(0..rows);
@@ -2540,21 +2653,25 @@ fn gqa_block_backward(
     }
     k_rope_fwd(dev, &sc.dq, &sc.q, &sc.cos, &sc.sin, b, t, nh, hd, bf16)?;
     k_copy(dev, &sc.q, &sc.dq, nt * qd)?;
-    linear_fwd(
-        dev,
-        &sc.ln_a,
-        nt,
-        d,
-        &bo.k_w.unwrap().slice(w),
-        kvd,
-        &sc.t1,
-        &sc.tmp_g,
-        &sc.tmp_w,
-        bf16,
-        bf16,
-        true,
-    )?;
-    flat_to_heads(dev, &sc.k, &sc.t1, b, t, nkv, hd)?;
+    if let Some(a) = act {
+        k_copy(dev, &sc.k, &a.proj[1], nt * kvd)?;
+    } else {
+        linear_fwd(
+            dev,
+            &sc.ln_a,
+            nt,
+            d,
+            &bo.k_w.unwrap().slice(w),
+            kvd,
+            &sc.t1,
+            &sc.tmp_g,
+            &sc.tmp_w,
+            bf16,
+            bf16,
+            true,
+        )?;
+        flat_to_heads(dev, &sc.k, &sc.t1, b, t, nkv, hd)?;
+    }
     let k_pre_rope = dev.alloc_uninit(nt * kvd)?;
     k_copy(dev, &k_pre_rope, &sc.k, nt * kvd)?;
     if bo.has_qk_norm {
@@ -2575,21 +2692,25 @@ fn gqa_block_backward(
         dev, &sc.dk_exp, &sc.k, &sc.cos, &sc.sin, b, t, nkv, hd, bf16,
     )?;
     k_copy(dev, &sc.k, &sc.dk_exp, nt * kvd)?; // sc.k now post-rope
-    linear_fwd(
-        dev,
-        &sc.ln_a,
-        nt,
-        d,
-        &bo.v_w.unwrap().slice(w),
-        kvd,
-        &sc.t1,
-        &sc.tmp_g,
-        &sc.tmp_w,
-        bf16,
-        bf16,
-        true,
-    )?;
-    flat_to_heads(dev, &sc.v, &sc.t1, b, t, nkv, hd)?; // raw v (pre-mix)
+    if let Some(a) = act {
+        k_copy(dev, &sc.v, &a.proj[2], nt * kvd)?;
+    } else {
+        linear_fwd(
+            dev,
+            &sc.ln_a,
+            nt,
+            d,
+            &bo.v_w.unwrap().slice(w),
+            kvd,
+            &sc.t1,
+            &sc.tmp_g,
+            &sc.tmp_w,
+            bf16,
+            bf16,
+            true,
+        )?;
+        flat_to_heads(dev, &sc.v, &sc.t1, b, t, nkv, hd)?; // raw v (pre-mix)
+    }
     drop(ln_a_copy);
     let has_vres = bo.accept_value_residual && v0_in.is_some();
     let lam = if has_vres {
@@ -2629,27 +2750,33 @@ fn gqa_block_backward(
     };
 
     // ---- MLP backward ----
-    // recompute x1 = x_in + o_proj(attn)
-    linear_fwd(
-        dev,
-        &o_flat,
-        nt,
-        qd,
-        &bo.o_w.unwrap().slice(w),
-        d,
-        &sc.x1,
-        &sc.tmp_g,
-        &sc.tmp_w,
-        bf16,
-        true,
-        true,
-    )?;
-    k_add_inplace(dev, &sc.x1, x_in, nt * d)?;
+    let x1 = match act {
+        Some(a) => a.x1.clone(),
+        None => {
+            // recompute x1 = x_in + o_proj(attn)
+            linear_fwd(
+                dev,
+                &o_flat,
+                nt,
+                qd,
+                &bo.o_w.unwrap().slice(w),
+                d,
+                &sc.x1,
+                &sc.tmp_g,
+                &sc.tmp_w,
+                bf16,
+                true,
+                true,
+            )?;
+            k_add_inplace(dev, &sc.x1, x_in, nt * d)?;
+            sc.x1.clone()
+        }
+    };
     k_rmsnorm_fwd(
         dev,
         &sc.ln_b,
         &sc.rstd_b,
-        &sc.x1,
+        &x1,
         &bo.norm2_w.slice(w),
         film_m,
         nt,
@@ -2657,38 +2784,44 @@ fn gqa_block_backward(
         cfg.rms_eps,
         if bf16 { 1 } else { 0 },
     )?;
-    // ln_b feeds several projections: convert it once.
-    let ln_b_copy = bf16_operand(dev, bf16, &sc.ln_b, nt * d)?;
-    linear_fwd(
-        dev,
-        &sc.ln_b,
-        nt,
-        d,
-        &bo.gate_w.slice(w),
-        cfg.mlp_hidden,
-        &sc.u1,
-        &sc.tmp_g,
-        &sc.tmp_w,
-        bf16,
-        bf16,
-        true,
-    )?;
-    linear_fwd(
-        dev,
-        &sc.ln_b,
-        nt,
-        d,
-        &bo.up_w.slice(w),
-        cfg.mlp_hidden,
-        &sc.u2,
-        &sc.tmp_g,
-        &sc.tmp_w,
-        bf16,
-        bf16,
-        true,
-    )?;
-    drop(ln_b_copy);
-    swiglu_fwd(dev, &sc.z, &sc.u1, &sc.u2, nt * cfg.mlp_hidden, bf16)?;
+    let (u1, u2) = match act {
+        Some(a) => (a.u1.clone(), a.u2.clone()),
+        None => {
+            // ln_b feeds several projections: convert it once.
+            let ln_b_copy = bf16_operand(dev, bf16, &sc.ln_b, nt * d)?;
+            linear_fwd(
+                dev,
+                &sc.ln_b,
+                nt,
+                d,
+                &bo.gate_w.slice(w),
+                cfg.mlp_hidden,
+                &sc.u1,
+                &sc.tmp_g,
+                &sc.tmp_w,
+                bf16,
+                bf16,
+                true,
+            )?;
+            linear_fwd(
+                dev,
+                &sc.ln_b,
+                nt,
+                d,
+                &bo.up_w.slice(w),
+                cfg.mlp_hidden,
+                &sc.u2,
+                &sc.tmp_g,
+                &sc.tmp_w,
+                bf16,
+                bf16,
+                true,
+            )?;
+            drop(ln_b_copy);
+            (sc.u1.clone(), sc.u2.clone())
+        }
+    };
+    swiglu_fwd(dev, &sc.z, &u1, &u2, nt * cfg.mlp_hidden, bf16)?;
     // dW_down and dZ
     // dZ overwrites z in place: linear_bwd reads x for dW before writing dx.
     linear_bwd(
@@ -2709,13 +2842,13 @@ fn gqa_block_backward(
         true,
         true,
     )?;
-    swiglu_bwd(dev, &sc.u1, &sc.u2, &sc.z, nt * cfg.mlp_hidden, bf16)?;
+    swiglu_bwd(dev, &u1, &u2, &sc.z, nt * cfg.mlp_hidden, bf16)?;
     // gate/up backward accumulate dx into sc.dx2
     k_zero(dev, &sc.dx2, nt * d)?;
     let ln_b_copy = bf16_operand(dev, bf16, &sc.ln_b, nt * d)?;
     linear_bwd(
         dev,
-        &sc.u1,
+        &u1,
         nt,
         &sc.ln_b,
         d,
@@ -2733,7 +2866,7 @@ fn gqa_block_backward(
     )?;
     linear_bwd(
         dev,
-        &sc.u2,
+        &u2,
         nt,
         &sc.ln_b,
         d,
@@ -2756,7 +2889,7 @@ fn gqa_block_backward(
         dev,
         &dx1,
         &sc.dx2,
-        &sc.x1,
+        &x1,
         &sc.rstd_b,
         &bo.norm2_w.slice(w),
         film_m,
@@ -2776,7 +2909,7 @@ fn gqa_block_backward(
         &bo.norm2_w.slice(g),
         d_fm.as_ref(),
         &sc.dx2,
-        &sc.x1,
+        &x1,
         &sc.rstd_b,
         &bo.norm2_w.slice(w),
         film_m,
@@ -3080,6 +3213,7 @@ fn deltanet_block_backward(
     film_m: Option<&Buf>,
     film_a_g: Option<&Buf>,
     film_m_g: Option<&Buf>,
+    act: Option<&ActKeep>,
 ) -> Result<()> {
     let nt = b * t;
     let d = cfg.dim;
@@ -3104,99 +3238,113 @@ fn deltanet_block_backward(
         cfg.rms_eps,
         rmode,
     )?;
-    // ln_a feeds several projections: convert it once.
-    let ln_a_copy = bf16_operand(dev, bf16, &sc.ln_a, nt * d)?;
-    let q_flat = dev.alloc_uninit(nt * qd)?;
-    let k_flat = dev.alloc_uninit(nt * qd)?;
-    let v_flat = dev.alloc_uninit(nt * qd)?;
-    let g_flat = dev.alloc_uninit(nt * qd)?;
-    let alpha_flat = dev.alloc(nt * nh)?;
-    let beta_flat = dev.alloc(nt * nh)?;
-    linear_fwd(
-        dev,
-        &sc.ln_a,
-        nt,
-        d,
-        &bo.dn_q.unwrap().slice(w),
-        qd,
-        &q_flat,
-        &sc.tmp_g,
-        &sc.tmp_w,
-        bf16,
-        bf16,
-        true,
-    )?;
-    linear_fwd(
-        dev,
-        &sc.ln_a,
-        nt,
-        d,
-        &bo.dn_k.unwrap().slice(w),
-        qd,
-        &k_flat,
-        &sc.tmp_g,
-        &sc.tmp_w,
-        bf16,
-        bf16,
-        true,
-    )?;
-    linear_fwd(
-        dev,
-        &sc.ln_a,
-        nt,
-        d,
-        &bo.dn_v.unwrap().slice(w),
-        qd,
-        &v_flat,
-        &sc.tmp_g,
-        &sc.tmp_w,
-        bf16,
-        bf16,
-        true,
-    )?;
-    linear_fwd(
-        dev,
-        &sc.ln_a,
-        nt,
-        d,
-        &bo.dn_g.unwrap().slice(w),
-        qd,
-        &g_flat,
-        &sc.tmp_g,
-        &sc.tmp_w,
-        bf16,
-        bf16,
-        true,
-    )?;
-    linear_fwd_bias(
-        dev,
-        &sc.ln_a,
-        nt,
-        d,
-        &bo.dn_alpha_w.unwrap().slice(w),
-        &bo.dn_alpha_b.unwrap().slice(w),
-        nh,
-        &alpha_flat,
-        &sc.tmp_g,
-        &sc.tmp_w,
-        bf16,
-        bf16,
-    )?;
-    linear_fwd_bias(
-        dev,
-        &sc.ln_a,
-        nt,
-        d,
-        &bo.dn_beta_w.unwrap().slice(w),
-        &bo.dn_beta_b.unwrap().slice(w),
-        nh,
-        &beta_flat,
-        &sc.tmp_g,
-        &sc.tmp_w,
-        bf16,
-        bf16,
-    )?;
-    drop(ln_a_copy);
+    // With kept activations the projections are not recomputed.
+    let (q_flat, k_flat, v_flat, g_flat, alpha_flat, beta_flat) = match act {
+        Some(a) => (
+            a.proj[0].clone(),
+            a.proj[1].clone(),
+            a.proj[2].clone(),
+            a.proj[3].clone(),
+            a.proj[4].clone(),
+            a.proj[5].clone(),
+        ),
+        None => {
+            // ln_a feeds several projections: convert it once.
+            let ln_a_copy = bf16_operand(dev, bf16, &sc.ln_a, nt * d)?;
+            let q_flat = dev.alloc_uninit(nt * qd)?;
+            let k_flat = dev.alloc_uninit(nt * qd)?;
+            let v_flat = dev.alloc_uninit(nt * qd)?;
+            let g_flat = dev.alloc_uninit(nt * qd)?;
+            let alpha_flat = dev.alloc(nt * nh)?;
+            let beta_flat = dev.alloc(nt * nh)?;
+            linear_fwd(
+                dev,
+                &sc.ln_a,
+                nt,
+                d,
+                &bo.dn_q.unwrap().slice(w),
+                qd,
+                &q_flat,
+                &sc.tmp_g,
+                &sc.tmp_w,
+                bf16,
+                bf16,
+                true,
+            )?;
+            linear_fwd(
+                dev,
+                &sc.ln_a,
+                nt,
+                d,
+                &bo.dn_k.unwrap().slice(w),
+                qd,
+                &k_flat,
+                &sc.tmp_g,
+                &sc.tmp_w,
+                bf16,
+                bf16,
+                true,
+            )?;
+            linear_fwd(
+                dev,
+                &sc.ln_a,
+                nt,
+                d,
+                &bo.dn_v.unwrap().slice(w),
+                qd,
+                &v_flat,
+                &sc.tmp_g,
+                &sc.tmp_w,
+                bf16,
+                bf16,
+                true,
+            )?;
+            linear_fwd(
+                dev,
+                &sc.ln_a,
+                nt,
+                d,
+                &bo.dn_g.unwrap().slice(w),
+                qd,
+                &g_flat,
+                &sc.tmp_g,
+                &sc.tmp_w,
+                bf16,
+                bf16,
+                true,
+            )?;
+            linear_fwd_bias(
+                dev,
+                &sc.ln_a,
+                nt,
+                d,
+                &bo.dn_alpha_w.unwrap().slice(w),
+                &bo.dn_alpha_b.unwrap().slice(w),
+                nh,
+                &alpha_flat,
+                &sc.tmp_g,
+                &sc.tmp_w,
+                bf16,
+                bf16,
+            )?;
+            linear_fwd_bias(
+                dev,
+                &sc.ln_a,
+                nt,
+                d,
+                &bo.dn_beta_w.unwrap().slice(w),
+                &bo.dn_beta_b.unwrap().slice(w),
+                nh,
+                &beta_flat,
+                &sc.tmp_g,
+                &sc.tmp_w,
+                bf16,
+                bf16,
+            )?;
+            drop(ln_a_copy);
+            (q_flat, k_flat, v_flat, g_flat, alpha_flat, beta_flat)
+        }
+    };
     let out_flat = dev.alloc_uninit(nt * qd)?;
     let tmp_hm = dev.alloc_uninit(nt * qd)?;
     crate::dn::dn_forward(
@@ -3214,23 +3362,29 @@ fn deltanet_block_backward(
         &tmp_hm,
         bf16,
     )?;
-    // recompute proj residual and x1 = x_in + proj(out_flat)
-    let proj_out = dev.alloc_uninit(nt * d)?;
-    linear_fwd(
-        dev,
-        &out_flat,
-        nt,
-        qd,
-        &bo.dn_proj.unwrap().slice(w),
-        d,
-        &proj_out,
-        &sc.tmp_g,
-        &sc.tmp_w,
-        bf16,
-        true,
-        true,
-    )?;
-    k_add_inplace(dev, &proj_out, x_in, nt * d)?; // proj_out now x1
+    let proj_out = match act {
+        Some(a) => a.x1.clone(),
+        None => {
+            // recompute proj residual and x1 = x_in + proj(out_flat)
+            let proj_out = dev.alloc_uninit(nt * d)?;
+            linear_fwd(
+                dev,
+                &out_flat,
+                nt,
+                qd,
+                &bo.dn_proj.unwrap().slice(w),
+                d,
+                &proj_out,
+                &sc.tmp_g,
+                &sc.tmp_w,
+                bf16,
+                true,
+                true,
+            )?;
+            k_add_inplace(dev, &proj_out, x_in, nt * d)?; // proj_out now x1
+            proj_out
+        }
+    };
 
     // ---- MLP backward ----
     k_rmsnorm_fwd(
@@ -3245,38 +3399,44 @@ fn deltanet_block_backward(
         cfg.rms_eps,
         rmode,
     )?;
-    // ln_b feeds several projections: convert it once.
-    let ln_b_copy = bf16_operand(dev, bf16, &sc.ln_b, nt * d)?;
-    linear_fwd(
-        dev,
-        &sc.ln_b,
-        nt,
-        d,
-        &bo.gate_w.slice(w),
-        mlp,
-        &sc.u1,
-        &sc.tmp_g,
-        &sc.tmp_w,
-        bf16,
-        bf16,
-        true,
-    )?;
-    linear_fwd(
-        dev,
-        &sc.ln_b,
-        nt,
-        d,
-        &bo.up_w.slice(w),
-        mlp,
-        &sc.u2,
-        &sc.tmp_g,
-        &sc.tmp_w,
-        bf16,
-        bf16,
-        true,
-    )?;
-    drop(ln_b_copy);
-    swiglu_fwd(dev, &sc.z, &sc.u1, &sc.u2, nt * mlp, bf16)?;
+    let (u1, u2) = match act {
+        Some(a) => (a.u1.clone(), a.u2.clone()),
+        None => {
+            // ln_b feeds several projections: convert it once.
+            let ln_b_copy = bf16_operand(dev, bf16, &sc.ln_b, nt * d)?;
+            linear_fwd(
+                dev,
+                &sc.ln_b,
+                nt,
+                d,
+                &bo.gate_w.slice(w),
+                mlp,
+                &sc.u1,
+                &sc.tmp_g,
+                &sc.tmp_w,
+                bf16,
+                bf16,
+                true,
+            )?;
+            linear_fwd(
+                dev,
+                &sc.ln_b,
+                nt,
+                d,
+                &bo.up_w.slice(w),
+                mlp,
+                &sc.u2,
+                &sc.tmp_g,
+                &sc.tmp_w,
+                bf16,
+                bf16,
+                true,
+            )?;
+            drop(ln_b_copy);
+            (sc.u1.clone(), sc.u2.clone())
+        }
+    };
+    swiglu_fwd(dev, &sc.z, &u1, &u2, nt * mlp, bf16)?;
     // dZ overwrites z in place: linear_bwd reads x for dW before writing dx.
     linear_bwd(
         dev,
@@ -3296,12 +3456,12 @@ fn deltanet_block_backward(
         true,
         true,
     )?;
-    swiglu_bwd(dev, &sc.u1, &sc.u2, &sc.z, nt * mlp, bf16)?;
+    swiglu_bwd(dev, &u1, &u2, &sc.z, nt * mlp, bf16)?;
     k_zero(dev, &sc.dx2, nt * d)?;
     let ln_b_copy = bf16_operand(dev, bf16, &sc.ln_b, nt * d)?;
     linear_bwd(
         dev,
-        &sc.u1,
+        &u1,
         nt,
         &sc.ln_b,
         d,
@@ -3319,7 +3479,7 @@ fn deltanet_block_backward(
     )?;
     linear_bwd(
         dev,
-        &sc.u2,
+        &u2,
         nt,
         &sc.ln_b,
         d,
@@ -4412,6 +4572,7 @@ impl V17Engine {
                 dal.as_ref(),
                 None,
                 self.attn_keep.get(exit_base + ei).and_then(|o| o.as_ref()),
+                self.act_keep.get(exit_base + ei).and_then(|o| o.as_ref()),
             )?;
             prof.mark(&dev, "bwd GQA block")?;
             std::mem::swap(&mut cur, &mut other);
@@ -4449,6 +4610,9 @@ impl V17Engine {
                         fm.as_ref(),
                         fag.as_ref(),
                         fmg.as_ref(),
+                        self.act_keep
+                            .get(core_base + lp * cfg.num_core + ci)
+                            .and_then(|o| o.as_ref()),
                     )?;
                     prof.mark(&dev, "bwd DeltaNet block")?;
                 } else {
@@ -4475,6 +4639,9 @@ impl V17Engine {
                         dal.as_ref(),
                         None,
                         self.attn_keep
+                            .get(core_base + lp * cfg.num_core + ci)
+                            .and_then(|o| o.as_ref()),
+                        self.act_keep
                             .get(core_base + lp * cfg.num_core + ci)
                             .and_then(|o| o.as_ref()),
                     )?;
@@ -4578,6 +4745,7 @@ impl V17Engine {
                 dal.as_ref(),
                 if producer { Some(&dv0) } else { None },
                 self.attn_keep.get(i).and_then(|o| o.as_ref()),
+                self.act_keep.get(i).and_then(|o| o.as_ref()),
             )?;
             prof.mark(&dev, "bwd GQA block")?;
             std::mem::swap(&mut cur, &mut other);
@@ -4594,8 +4762,47 @@ impl V17Engine {
             self.attn_keep_planned = true;
             self.plan_attn_keep()?;
             self.plan_bf16_weights()?;
+            self.plan_act_keep()?;
         }
         Ok(total / ls)
+    }
+
+    /// Cap the device memory this engine holds: the buffers planned after
+    /// the first micro-step stay within it (see [`V17Engine::plan_budget`]).
+    pub fn set_mem_cap(&mut self, bytes: u64) {
+        self.mem_cap = Some(bytes);
+    }
+
+    /// Bytes the planners after the first micro-step may still allocate: the
+    /// driver's free memory less `CROWDGPT_ATTN_KEEP_MARGIN_MB` (default
+    /// 256). With memory shared with the host, less the optimizer state the
+    /// first window end has yet to allocate there; within the memory cap.
+    fn plan_budget(&self) -> u64 {
+        let margin_mb: u64 = std::env::var("CROWDGPT_ATTN_KEEP_MARGIN_MB")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(256);
+        let (free, total) = self.gpu.mem_info_driver();
+        let mut budget = free.saturating_sub(margin_mb << 20);
+        if self.gpu.unified_memory() {
+            let n = self.w_host.len() as u64 * 4;
+            let pending = [
+                self.g_host.is_empty(),
+                self.m_host.is_none(),
+                self.v_host.is_none(),
+            ];
+            budget = budget.saturating_sub(pending.iter().filter(|&&p| p).count() as u64 * n);
+        }
+        if let Some(cap) = self.mem_cap {
+            // What this process holds: the allocator's high-water mark, or
+            // else everything in use on the device.
+            let used = self
+                .gpu
+                .peak_reserved_bytes()
+                .unwrap_or(total.saturating_sub(free));
+            budget = budget.min(cap.saturating_sub(used));
+        }
+        budget
     }
 
     /// After the first micro-step, when the allocator's cache holds the
@@ -4630,12 +4837,7 @@ impl V17Engine {
         let n = if mode == "all" {
             gqa.len()
         } else {
-            let margin_mb: u64 = std::env::var("CROWDGPT_ATTN_KEEP_MARGIN_MB")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(256);
-            let (free, _) = self.gpu.mem_info_driver();
-            (free.saturating_sub(margin_mb << 20) / per).min(gqa.len() as u64) as usize
+            (self.plan_budget() / per).min(gqa.len() as u64) as usize
         };
         self.attn_keep = vec![None; n_eff];
         let mut kept = 0usize;
@@ -4653,6 +4855,62 @@ impl V17Engine {
                 "attention kept for {kept} of {} GQA layers ({:.0} MiB)",
                 gqa.len(),
                 (kept as u64 * per) as f64 / 1048576.0
+            );
+        }
+        Ok(())
+    }
+
+    /// After the first micro-step, keep the activations of as many blocks as
+    /// the free memory allows (about 205 MiB per GQA and 270 MiB per DeltaNet
+    /// block at batch 2 x 2048): their backward then skips the GEMMs of the
+    /// forward recompute, a quarter of the dense GEMM work. Runs after the
+    /// attention keep and the bf16 weight copies, which save more per byte.
+    /// `CROWDGPT_ACT_KEEP=0` turns it off, `=all` keeps every block.
+    fn plan_act_keep(&mut self) -> Result<()> {
+        let mode = std::env::var("CROWDGPT_ACT_KEEP").unwrap_or_default();
+        let mode = mode.trim().to_ascii_lowercase();
+        if matches!(mode.as_str(), "0" | "off" | "false" | "no") {
+            return Ok(());
+        }
+        let cfg = &self.cfg;
+        let n_eff = cfg.effective_layers();
+        // DeltaNet or not, per effective layer.
+        let mut kinds: Vec<bool> = vec![false; cfg.num_entry];
+        for _ in 0..cfg.num_loops {
+            kinds.extend(self.offs.core.iter().map(|bo| bo.use_deltanet));
+        }
+        kinds.extend(std::iter::repeat_n(false, cfg.num_exit));
+        debug_assert_eq!(kinds.len(), n_eff);
+        let mut budget = if mode == "all" {
+            u64::MAX
+        } else {
+            self.plan_budget()
+        };
+        self.act_keep = (0..n_eff).map(|_| None).collect();
+        let (mut kept, mut bytes) = (0usize, 0u64);
+        for (li, &deltanet) in kinds.iter().enumerate() {
+            let lens = ActKeep::lens(cfg, deltanet, self.nt);
+            let need: u64 = lens
+                .iter()
+                .map(|&n| (n * 4).div_ceil(512) as u64 * 512)
+                .sum();
+            if need > budget {
+                break;
+            }
+            match ActKeep::alloc(&self.gpu, &lens) {
+                Ok(a) => {
+                    self.act_keep[li] = Some(a);
+                    budget -= need;
+                    bytes += need;
+                    kept += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        if crate::env_flag("CROWDGPT_ATTN_KEEP_LOG") {
+            eprintln!(
+                "activations kept for {kept} of {n_eff} blocks ({:.0} MiB)",
+                bytes as f64 / 1048576.0
             );
         }
         Ok(())
@@ -4691,12 +4949,7 @@ impl V17Engine {
             .iter()
             .map(|p| ((p.len * 2).div_ceil(512) * 512) as u64)
             .sum();
-        let margin_mb: u64 = std::env::var("CROWDGPT_ATTN_KEEP_MARGIN_MB")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(256);
-        let (free, _) = self.gpu.mem_info_driver();
-        if free.saturating_sub(margin_mb << 20) >= need {
+        if self.plan_budget() >= need {
             for p in &params {
                 match self.gpu.bf16_copy(&p.slice(&self.w_gpu), p.len, false)? {
                     Some(c) => self.w_bf16.push(c),
@@ -4865,6 +5118,7 @@ impl V17Engine {
             b,
             t,
             false,
+            None,
             None,
             None,
             None,

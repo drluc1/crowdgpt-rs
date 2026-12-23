@@ -605,6 +605,9 @@ fn run_bench_v17(args: Args) -> Result<()> {
         precision,
     )
     .context("v1.7 engine init")?;
+    if args.vram_gb > 0.0 {
+        eng.set_mem_cap((args.vram_gb * 1024f64.powi(3)) as u64);
+    }
     drop(mb);
     drop(eb);
     eprintln!("loaded in {:.1}s", t0.elapsed().as_secs_f64());

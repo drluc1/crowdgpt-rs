@@ -451,6 +451,12 @@ pub trait Backend: Send + Sync {
         false
     }
 
+    /// True when the GPU says it shares the host's memory (an integrated GPU,
+    /// Apple silicon). See [`Device::unified_memory`].
+    fn integrated(&self) -> bool {
+        false
+    }
+
     /// Native bf16 GEMMs only: keep a bf16 copy of the `len` f32 values at
     /// `ptr`. A GEMM operand that lies inside it is read from the copy rather
     /// than converted again. With `now` the copy is made at once, otherwise
@@ -964,6 +970,18 @@ impl Device {
         self.inner.native_bf16_gemm()
     }
 
+    /// Whether device memory is host memory, so that host allocations take
+    /// from what [`Device::mem_info_driver`] reports free: an integrated GPU,
+    /// or one whose memory is at least 80% of the RAM (ROCm APUs expose most
+    /// of it as VRAM).
+    pub fn unified_memory(&self) -> bool {
+        if self.inner.integrated() {
+            return true;
+        }
+        let (_, total) = self.inner.mem_info_driver();
+        ram_total_bytes().is_some_and(|ram| total as f64 >= 0.8 * ram as f64)
+    }
+
     /// A bf16 copy of the first `len` values of `buf` for native bf16 GEMMs
     /// (see [`Backend::bf16_copy_add`]); it is dropped with the guard.
     pub fn bf16_copy(&self, buf: &Buf, len: usize, now: bool) -> Result<Option<Bf16Copy>> {
@@ -1242,6 +1260,19 @@ impl Device {
 }
 
 /// Number and total bytes of `Device::alloc` calls since start (profiling).
+/// Physical RAM from `/proc/meminfo` (Linux), if known.
+pub fn ram_total_bytes() -> Option<u64> {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()?
+        .lines()
+        .find(|l| l.starts_with("MemTotal:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse::<u64>()
+        .ok()
+        .map(|kb| kb * 1024)
+}
+
 pub static ALLOC_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static ALLOC_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

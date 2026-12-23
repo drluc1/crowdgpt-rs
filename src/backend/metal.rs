@@ -234,6 +234,10 @@ impl Backend for MetalBackend {
         true
     }
 
+    fn integrated(&self) -> bool {
+        self.device.has_unified_memory()
+    }
+
     fn version(&self) -> String {
         "metal".into()
     }

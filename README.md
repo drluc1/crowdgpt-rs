@@ -47,16 +47,36 @@ round-to-nearest-even at every point where autocast inserts a bf16 cast:
 - every micro-batch gradient contribution is rounded to bf16 before being added
   to the fp32 master gradient.
 
-Master weights, gradients and accumulation stay fp32. On Linux ROCm with
-hipBLAS 3.x, `CROWDGPT_BF16_GEMM=native` requests packed bf16 inputs for
-eligible GEMMs via `hipblasGemmEx`. Check the startup log for the selected
-path. Missing support or a failed startup probe falls back to fp32 SGEMM
-on rounded operands. `CROWDGPT_BF16_GEMM=emulate` forces that path.
-The automatic ROCm selection enables native GEMMs on gfx1201 only.
-`CROWDGPT_BF16_WEIGHT_COPY=0` disables the optional v1.7 weight cache
-and `CROWDGPT_BF16_COPIES=0` disables all registered copies.
-The native path still uses conversion scratch. The optimizer is unchanged.
-Different reduction orders can affect the low bits.
+The tensors the model keeps stay fp32, so the same code runs on every backend.
+The GPU determines how the bf16 matrix products run.
+
+- **Native (CUDA, compute capability 8.0 and newer: Ampere, Ada, Hopper,
+  Blackwell).** The linear layers and the LM head run on cuBLAS bf16 GEMMs
+  (tensor cores) with fp32 accumulation. An operand that several GEMMs read
+  is converted to packed bf16 once: dY once per linear backward, a normed input
+  once per group of projections, and the weight matrices once per optimizer
+  step when their bf16 copies fit in memory (about 1.3 GB for v1.7). Attention keeps the fp32 math on
+  bf16-rounded Q/K/V.
+- **Native (Linux ROCm, hipBLAS 3.x).** Automatic selection enables packed
+  bf16 GEMMs on gfx1201. Set `CROWDGPT_BF16_GEMM=native` to request them on
+  another ROCm GPU. Check the startup log for `hipblasGemmEx`. If support is
+  missing or the startup probe fails, the backend uses emulation.
+- **Emulated (older CUDA cards such as Pascal and Turing, other ROCm GPUs by
+  default, Metal).** The
+  operands are rounded to bf16 values in fp32 tensors and multiplied with fp32
+  GEMMs. On cards without bf16 tensor cores this is also the fastest path.
+
+With default attention, both paths round at the same points. Differences in
+fp32 accumulation order can affect the low bits. Check the bf16 mode by
+comparing model losses and per-parameter gradient norms against the official
+Python client on identical inputs.
+
+To compare the paths on one card, `CROWDGPT_BF16_GEMM=emulate` forces the
+emulated path. On CUDA, `=native` forces cuBLAS bf16 GEMMs, even on pre-Ampere
+cards where cuBLAS runs them without tensor cores. On the native path,
+`CROWDGPT_BF16_WEIGHT_COPY=0` drops the bf16 weight copies to save memory
+and converts the weights at each GEMM. `CROWDGPT_BF16_COPIES=0` turns off
+every bf16 copy, converting both operands at every GEMM.
 
 For offline v1.7 experiments, `CROWDGPT_BF16_ATTN=1` also enables native
 batched BF16 GEMMs for grouped-query attention on supported ROCm systems.
@@ -65,8 +85,8 @@ at startup. A missing symbol or failed probe keeps the original SGEMM path.
 The new path packs Q/K/V and the output gradient once per attention pass
 when the copy cache is available. It rounds attention probabilities and
 score gradients on input to the batched products. Accumulation, softmax
-and DeltaNet recurrence stay in fp32. This changes rounding and has not
-been qualified for cross-checks with other clients.
+and DeltaNet recurrence stay in fp32. This changes rounding. Test compatibility
+with peers on your hardware before enabling it in a shared pool.
 
 Run the ROCm checks on an idle GPU with
 `CROWDGPT_BACKEND=rocm CROWDGPT_BF16_GEMM=native CROWDGPT_BF16_ATTN=1 cargo test --release bf16 -- --ignored --test-threads=1`.
@@ -97,7 +117,7 @@ framework ships with the OS.
 - NVIDIA: GPU compute capability 5.0 or newer; kernels are compiled at start-up
   by NVRTC for the detected card, so the NVRTC library must know that
   architecture. Run on Pascal (sm_61) through Blackwell (sm_120). About
-  6–7 GB free VRAM for v1.6 at bs 2 × seq 2048; v1.7 needs more (its weights
+  6â€“7 GB free VRAM for v1.6 at bs 2 Ã— seq 2048; v1.7 needs more (its weights
   alone are ~2.6 GB in fp32), see `peakReservedGb` in the benchmark JSON.
 - AMD: ROCm 6 or 7 with HIP, hipBLAS and hipRTC (`libamdhip64`,
   `libhipblas`, `libhiprtc`). The kernels are compiled by hipRTC for the
@@ -145,7 +165,7 @@ for, and a delta it does not expect can be rejected.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `CROWDGPT_ORCHESTRATORS` | — | Comma-separated extra coordinator URLs, tried in turn when one fails |
+| `CROWDGPT_ORCHESTRATORS` | â€” | Comma-separated extra coordinator URLs, tried in turn when one fails |
 | `CROWDGPT_DELTA_CODEC` | from server, else `off` | Force the base delta codec: `off` (dense bf16), `sparse` or `ngd1` |
 | `CROWDGPT_SPARSE_FRAC` | from server, else `0.02` | Fraction of entries kept by the sparse codec |
 | `CROWDGPT_SPARSE_MIN_ENTRIES` | `1` | Minimum entries the sparse codec emits |
@@ -157,8 +177,8 @@ for, and a delta it does not expect can be rejected.
 | `CROWDGPT_EMB_SHARED` | `0.1` | Shared-embedding projection factor; `1` turns the projection off |
 | `CROWDGPT_EMB_SHARED_AT` | `2026-12-05T18:00:00Z` | Tasks created before this UTC time train without the projection |
 | `CROWDGPT_DILOCO_INNER` | `0` | Value reported as `dilocoInner` in the submit metadata |
-| `CROWDGPT_ROCM_VRAM_FRACTION` | — | `0.5`–`1.0`: scale the memory budget on discrete AMD GPUs |
-| `CROWDGPT_EMAIL` | — | Email for `--register` |
+| `CROWDGPT_ROCM_VRAM_FRACTION` | â€” | `0.5`â€“`1.0`: scale the memory budget on discrete AMD GPUs |
+| `CROWDGPT_EMAIL` | â€” | Email for `--register` |
 | `CROWDGPT_VENV_NVIDIA` | Python venv path | `run.sh`: `site-packages/nvidia` dir of the CrowdGPT venv |
 
 Settings that also have a command-line option or are described above:
@@ -172,6 +192,9 @@ anything but `0`, `false`, `no`, `off` or empty:
 | Variable | Effect |
 |---|---|
 | `CROWDGPT_DN_STREAMED` | v1.7: use the streamed DeltaNet path (one chunk at a time, less memory, slower) instead of the batched one |
+| `CROWDGPT_BF16_GEMM` | CUDA bf16 mode: `native` (or `1`/`true`/`yes`/`on`) forces cuBLAS bf16 GEMMs, `emulate` (or `0`/`false`/`no`/`off`) the fp32 emulation; default native on compute capability 8.0+ (see [bf16 mode](#bf16-mode)) |
+| `CROWDGPT_BF16_WEIGHT_COPY` | Native bf16, v1.7: on by default; `0` drops the bf16 copies of the weight matrices |
+| `CROWDGPT_BF16_COPIES` | Native bf16: on by default; `0` turns off every bf16 operand copy |
 | `CROWDGPT_NO_ALLOC_CACHE` | CUDA: free device memory immediately instead of caching freed blocks |
 | `CROWDGPT_TRACE_ALLOC` / `CROWDGPT_TRACE_ALLOC_ALL` | Log device allocations of 1 MiB and more / all of them |
 | `CROWDGPT_V17_PROF` | v1.7: print per-phase times (syncs the device at each phase) |
