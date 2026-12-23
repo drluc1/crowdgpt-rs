@@ -40,7 +40,10 @@ round-to-nearest-even at every point where autocast inserts a bf16 cast:
   in fp32 (`C = round_bf16(round_bf16(A) @ round_bf16(W)^T)`);
 - LayerNorm, softmax, embedding and cross-entropy stay fp32;
 - SwiGLU rounds its intermediate and output;
-- attention runs the fp32 math on bf16-rounded Q/K/V and rounds the result;
+- by default attention runs fp32 math on bf16-rounded Q/K/V and rounds the result;
+- in v1.7 the residual stream stays in fp32 across loop and MTP boundaries.
+  Fused RMSNorm rounds after scaling. Rotary embeddings follow the eager
+  PyTorch bf16 products in both forward and backward;
 - every micro-batch gradient contribution is rounded to bf16 before being added
   to the fp32 master gradient.
 
@@ -52,11 +55,21 @@ on rounded operands. `CROWDGPT_BF16_GEMM=emulate` forces that path.
 The automatic ROCm selection enables native GEMMs on gfx1201 only.
 `CROWDGPT_BF16_WEIGHT_COPY=0` disables the optional v1.7 weight cache
 and `CROWDGPT_BF16_COPIES=0` disables all registered copies.
-The native path still uses conversion scratch. Batched SGEMMs and the
-optimizer are unchanged. Different reduction orders can affect the low bits.
+The native path still uses conversion scratch. The optimizer is unchanged.
+Different reduction orders can affect the low bits.
+
+For offline v1.7 experiments, `CROWDGPT_BF16_ATTN=1` also enables native
+batched BF16 GEMMs for grouped-query attention on supported ROCm systems.
+The default is off. Look for `ROCm BF16 attention: hipblasGemmStridedBatchedEx`
+at startup. A missing symbol or failed probe keeps the original SGEMM path.
+The new path packs Q/K/V and the output gradient once per attention pass
+when the copy cache is available. It rounds attention probabilities and
+score gradients on input to the batched products. Accumulation, softmax
+and DeltaNet recurrence stay in fp32. This changes rounding and has not
+been qualified for cross-checks with other clients.
 
 Run the ROCm checks on an idle GPU with
-`CROWDGPT_BACKEND=rocm CROWDGPT_BF16_GEMM=native cargo test --release bf16 -- --ignored --test-threads=1`.
+`CROWDGPT_BACKEND=rocm CROWDGPT_BF16_GEMM=native CROWDGPT_BF16_ATTN=1 cargo test --release bf16 -- --ignored --test-threads=1`.
 
 ## Testing and build
 

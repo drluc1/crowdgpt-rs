@@ -34,6 +34,32 @@ pub(super) type GemmEx = unsafe extern "C" fn(
     c_int,
 ) -> c_int;
 
+pub(super) type GemmBatchEx = unsafe extern "C" fn(
+    HipblasHandle,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    *const c_void,
+    *const c_void,
+    c_int,
+    c_int,
+    i64,
+    *const c_void,
+    c_int,
+    c_int,
+    i64,
+    *const c_void,
+    *mut c_void,
+    c_int,
+    c_int,
+    i64,
+    c_int,
+    c_int,
+    c_int,
+) -> c_int;
+
 pub(super) fn is_v3(path: &Path) -> bool {
     path.canonicalize().ok().is_some_and(|p| {
         p.file_name()
@@ -62,6 +88,21 @@ impl RocmBackend {
                 Arc::get_mut(&mut backend)
                     .ok_or_else(|| anyhow!("probe retained a device handle"))?
                     .native = false;
+            }
+        }
+        if backend.fast_attention {
+            let dev = Device {
+                inner: backend.clone(),
+            };
+            let check = probe_attention(&dev);
+            drop(dev);
+            if let Err(e) = check {
+                eprintln!("ROCm BF16 attention unavailable ({e}), retaining SGEMM");
+                Arc::get_mut(&mut backend)
+                    .ok_or_else(|| anyhow!("probe retained a device handle"))?
+                    .fast_attention = false;
+            } else {
+                eprintln!("ROCm BF16 attention: hipblasGemmStridedBatchedEx (FP32 accumulate)");
             }
         }
         eprintln!(
@@ -100,6 +141,46 @@ fn probe(dev: &Device) -> Result<()> {
         ensure!(
             v == ((i % n) as f32 - 15.0) * k as f32 + 0.0625,
             "invalid BF16 probe result {v} at {i}"
+        );
+    }
+    Ok(())
+}
+
+fn probe_attention(dev: &Device) -> Result<()> {
+    ensure!(
+        dev.native_bf16_attention(),
+        "native hipBLAS 3.x BF16 batched GEMM required"
+    );
+    let (batch, m, n, k) = (2, 16, 32, 16);
+    let a = dev.clone_htod(&vec![1.001; batch * m * k])?;
+    let b = dev.clone_htod(
+        &(0..batch * n * k)
+            .map(|i| (i / k) as f32 - 15.0)
+            .collect::<Vec<_>>(),
+    )?;
+    let c = dev.clone_htod(&vec![0.125; batch * m * n])?;
+    dev.attention_gemm(
+        true,
+        batch,
+        false,
+        true,
+        m,
+        n,
+        k,
+        1.0,
+        &a,
+        m * k,
+        &b,
+        n * k,
+        0.5,
+        &c,
+        m * n,
+    )?;
+    for (i, v) in dev.clone_dtoh(&c)?.into_iter().enumerate() {
+        let col = i / (m * n) * n + i % n;
+        ensure!(
+            v == (col as f32 - 15.0) * k as f32 + 0.0625,
+            "invalid BF16 batched result {v} at {i}"
         );
     }
     Ok(())
@@ -195,7 +276,100 @@ fn span(rows: usize, cols: usize, ld: usize, len: usize) -> Result<usize> {
     Ok(n)
 }
 
+fn batch_span(batch: usize, rows: usize, cols: usize, stride: usize, len: usize) -> Result<usize> {
+    if batch == 0 {
+        return Ok(0);
+    }
+    let area = rows
+        .checked_mul(cols)
+        .ok_or_else(|| anyhow!("BF16 matrix size overflow"))?;
+    ensure!(
+        stride <= i64::MAX as usize && (batch <= 1 || stride >= area),
+        "invalid BF16 batch stride"
+    );
+    let count = (batch - 1)
+        .checked_mul(stride)
+        .and_then(|v| v.checked_add(area))
+        .ok_or_else(|| anyhow!("BF16 batch span overflow"))?;
+    ensure!(
+        count <= len,
+        "BF16 batch needs {count} elements, buffer has {len}"
+    );
+    Ok(count)
+}
+
 impl State {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn batch(
+        &mut self,
+        gpu: &RocmBackend,
+        batch: usize,
+        op_a: bool,
+        op_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &Buf,
+        stride_a: usize,
+        b: &Buf,
+        stride_b: usize,
+        beta: f32,
+        c: &Buf,
+        stride_c: usize,
+    ) -> Result<()> {
+        ensure!(gpu.native_bf16_attention(), "BF16 attention unavailable");
+        let call = gpu
+            .api
+            .blas_gemm_batch
+            .ok_or_else(|| anyhow!("hipBLAS 3.x batched GEMM unavailable"))?;
+        if batch == 0 || m == 0 || n == 0 {
+            return Ok(());
+        }
+        ensure!(
+            k > 0 && batch.max(m).max(n).max(k) <= c_int::MAX as usize,
+            "invalid BF16 batch dimensions"
+        );
+        let na = batch_span(batch, m, k, stride_a, a.len())?;
+        let nb = batch_span(batch, n, k, stride_b, b.len())?;
+        batch_span(batch, m, n, stride_c, c.len())?;
+        let pa = self.operand(gpu, 0, a.ptr(), na)?;
+        let pb = self.operand(gpu, 1, b.ptr(), nb)?;
+        // Row-major matrices become transposes in hipBLAS. Strides are in elements.
+        let status = unsafe {
+            call(
+                gpu.blas,
+                if op_b { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
+                if op_a { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
+                n as c_int,
+                m as c_int,
+                k as c_int,
+                (&raw const alpha).cast(),
+                pb as *const c_void,
+                HIP_R_16BF,
+                (if op_b { k } else { n }) as c_int,
+                stride_b as i64,
+                pa as *const c_void,
+                HIP_R_16BF,
+                (if op_a { m } else { k }) as c_int,
+                stride_a as i64,
+                (&raw const beta).cast(),
+                c.ptr() as *mut c_void,
+                HIP_R_32F,
+                n as c_int,
+                stride_c as i64,
+                batch as c_int,
+                HIPBLAS_COMPUTE_32F,
+                HIPBLAS_GEMM_DEFAULT,
+            )
+        };
+        ensure!(
+            status == HIPBLAS_STATUS_SUCCESS,
+            "hipblasGemmStridedBatchedEx BF16 {batch}x{m}x{n}x{k} failed: {status}"
+        );
+        Ok(())
+    }
+
     pub(super) fn add(
         &mut self,
         gpu: &RocmBackend,
@@ -352,6 +526,70 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bf16_attention_strides_cover_only_the_last_matrix() {
+        assert_eq!(batch_span(3, 5, 8, 48, 136).unwrap(), 136);
+        assert!(batch_span(3, 5, 8, 48, 135).is_err());
+        assert!(batch_span(3, 5, 8, 39, 136).is_err());
+        assert!(batch_span(3, usize::MAX, 8, 48, 136).is_err());
+        assert!(batch_span(usize::MAX, 5, 8, 48, usize::MAX).is_err());
+        assert_eq!(batch_span(0, 5, 8, 48, 0).unwrap(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires ROCm native BF16 and CROWDGPT_BF16_ATTN=1"]
+    fn rocm_native_bf16_attention_tiles() -> Result<()> {
+        let dev = Device::rocm()?;
+        ensure!(
+            dev.native_bf16_attention(),
+            "fallback cannot pass this test"
+        );
+        let (batch, m, n, k) = (3, 16, 32, 48);
+        let (sa, sb, sc) = (m * k + 80, n * k + 32, m * n + 16);
+        let round = |x| half::bf16::from_f32(x).to_f32();
+        let data = |size: usize| {
+            (0..size)
+                .map(|i| ((i * 7 % 23) as f32 - 11.0) * 0.125 + 0.001)
+                .collect::<Vec<_>>()
+        };
+        let a = data(batch * sa);
+        let b = data(batch * sb);
+        let da = dev.clone_htod(&a)?;
+        let db = dev.clone_htod(&b)?;
+        let _packed_a = dev.bf16_copy(&da, a.len(), true)?;
+        // A nonzero query offset, shared K/V prefixes, and a padded output stride.
+        let a_view = da.slice(64..(batch - 1) * sa + 64 + m * k);
+        let b_view = db.slice(0..(batch - 1) * sb + n * k);
+        for (ta, tb, beta) in [(false, true, 0.0), (false, false, 0.0), (true, false, 1.0)] {
+            let mut want = vec![0.125; batch * sc];
+            let dc = dev.clone_htod(&want)?;
+            dev.attention_gemm(
+                true, batch, ta, tb, m, n, k, 0.5, &a_view, sa, &b_view, sb, beta, &dc, sc,
+            )?;
+            for h in 0..batch {
+                for i in 0..m {
+                    for j in 0..n {
+                        let mut dot = 0.0;
+                        for p in 0..k {
+                            let ai = h * sa + 64 + if ta { p * m + i } else { i * k + p };
+                            let bi = h * sb + if tb { j * k + p } else { p * n + j };
+                            dot += round(a[ai]) * round(b[bi]);
+                        }
+                        let idx = h * sc + i * n + j;
+                        want[idx] = 0.5 * dot + beta * want[idx];
+                    }
+                }
+            }
+            for (i, (x, y)) in dev.clone_dtoh(&dc)?.into_iter().zip(want).enumerate() {
+                ensure!(
+                    (x - y).abs() < 2e-5,
+                    "batched A^T={ta} B^T={tb} at {i}: got {x} expected {y}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires ROCm"]

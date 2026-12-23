@@ -148,6 +148,7 @@ struct HipApi {
     blas_create: unsafe extern "C" fn(*mut HipblasHandle) -> c_int,
     blas_destroy: unsafe extern "C" fn(HipblasHandle) -> c_int,
     blas_gemm_ex: Option<bf16::GemmEx>,
+    blas_gemm_batch: Option<bf16::GemmBatchEx>,
     blas_sgemm: unsafe extern "C" fn(
         HipblasHandle,
         c_int,
@@ -244,6 +245,11 @@ impl HipApi {
                 } else {
                     None
                 },
+                blas_gemm_batch: if bf16::is_v3(&blas_path) {
+                    sym(&blas, "hipblasGemmStridedBatchedEx").ok()
+                } else {
+                    None
+                },
                 blas_sgemm: sym(&blas, "hipblasSgemm")?,
                 blas_sgemm_strided_batched: sym(&blas, "hipblasSgemmStridedBatched")?,
                 _hip: hip,
@@ -282,6 +288,7 @@ pub struct RocmBackend {
     cc: (i32, i32),
     gfx: String,
     native: bool,
+    fast_attention: bool,
     bf16: Mutex<bf16::State>,
 }
 
@@ -385,6 +392,7 @@ impl RocmBackend {
                 cc,
                 gfx,
                 native: false,
+                fast_attention: std::env::var("CROWDGPT_BF16_ATTN").as_deref() == Ok("1"),
                 bf16: Mutex::new(bf16::State::default()),
             })
         }
@@ -457,6 +465,33 @@ impl Backend for RocmBackend {
 
     fn native_bf16_gemm(&self) -> bool {
         self.native
+    }
+
+    fn native_bf16_attention(&self) -> bool {
+        self.native && self.api.blas_gemm_batch.is_some() && self.fast_attention
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bgemm_bf16(
+        &self,
+        batch: usize,
+        op_a: bool,
+        op_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &Buf,
+        stride_a: usize,
+        b: &Buf,
+        stride_b: usize,
+        beta: f32,
+        c: &Buf,
+        stride_c: usize,
+    ) -> Result<()> {
+        self.bf16.lock().unwrap().batch(
+            self, batch, op_a, op_b, m, n, k, alpha, a, stride_a, b, stride_b, beta, c, stride_c,
+        )
     }
 
     fn bf16_copy_add(&self, ptr: u64, len: usize, now: bool) -> Result<Option<u64>> {

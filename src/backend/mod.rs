@@ -492,6 +492,34 @@ pub trait Backend: Send + Sync {
         Err(anyhow!("bf16 GEMM is not available on this backend"))
     }
 
+    /// Optional BF16 accelerated attention with packed FP32 result buffers.
+    fn native_bf16_attention(&self) -> bool {
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bgemm_bf16(
+        &self,
+        batch: usize,
+        op_a: bool,
+        op_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &Buf,
+        stride_a: usize,
+        b: &Buf,
+        stride_b: usize,
+        beta: f32,
+        c: &Buf,
+        stride_c: usize,
+    ) -> Result<()> {
+        self.bgemm(
+            batch, op_a, op_b, m, n, k, alpha, a, stride_a, b, stride_b, beta, c, stride_c,
+        )
+    }
+
     /// Strided-batched GEMM with explicit leading dimensions; strides and
     /// leading dimensions are in elements.
     #[allow(clippy::too_many_arguments)]
@@ -1052,6 +1080,40 @@ impl Device {
         c: &Buf,
     ) -> Result<()> {
         self.gemm(true, false, m, n, k, alpha, a, b, beta, c)
+    }
+
+    pub(crate) fn native_bf16_attention(&self) -> bool {
+        self.inner.native_bf16_attention()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attention_gemm(
+        &self,
+        bf16: bool,
+        batch: usize,
+        op_a: bool,
+        op_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &Buf,
+        stride_a: usize,
+        b: &Buf,
+        stride_b: usize,
+        beta: f32,
+        c: &Buf,
+        stride_c: usize,
+    ) -> Result<()> {
+        if bf16 {
+            self.inner.bgemm_bf16(
+                batch, op_a, op_b, m, n, k, alpha, a, stride_a, b, stride_b, beta, c, stride_c,
+            )
+        } else {
+            self.bgemm(
+                batch, op_a, op_b, m, n, k, alpha, a, stride_a, b, stride_b, beta, c, stride_c,
+            )
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
