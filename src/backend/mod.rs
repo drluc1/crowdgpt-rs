@@ -451,6 +451,23 @@ pub trait Backend: Send + Sync {
         false
     }
 
+    /// Native bf16 GEMMs only: keep a bf16 copy of the `len` f32 values at
+    /// `ptr`. A GEMM operand that lies inside it is read from the copy rather
+    /// than converted again. With `now` the copy is made at once, otherwise
+    /// at its first use, and again at the first use after
+    /// [`Backend::bf16_copy_stale`]. The f32 values must not change while the
+    /// copy is in use and not stale. `None`: no copy (bf16 GEMMs are not
+    /// native, or there is no memory for it); GEMMs then convert as before.
+    fn bf16_copy_add(&self, _ptr: u64, _len: usize, _now: bool) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    /// The f32 values of copy `id` changed: make the copy again at its next use.
+    fn bf16_copy_stale(&self, _id: u64) {}
+
+    /// Drop copy `id`.
+    fn bf16_copy_remove(&self, _id: u64) {}
+
     /// Row-major C = alpha * op(bf16(A)) * op(bf16(B)) + beta * C: A and B are
     /// f32 buffers rounded to bf16 (round-to-nearest-even) on the way in, the
     /// products accumulate in f32 and C stays f32. That is an autocast matmul
@@ -544,6 +561,26 @@ pub trait Backend: Send + Sync {
 #[derive(Clone)]
 pub struct Device {
     pub(crate) inner: Arc<dyn Backend>,
+}
+
+/// A bf16 copy of device memory that native bf16 GEMMs read (see
+/// [`Device::bf16_copy`]). Dropping it frees the copy.
+pub struct Bf16Copy {
+    dev: Device,
+    id: u64,
+}
+
+impl Bf16Copy {
+    /// The f32 values changed: the copy is made again at its next use.
+    pub fn stale(&self) {
+        self.dev.inner.bf16_copy_stale(self.id);
+    }
+}
+
+impl Drop for Bf16Copy {
+    fn drop(&mut self) {
+        self.dev.inner.bf16_copy_remove(self.id);
+    }
 }
 
 #[allow(dead_code)]
@@ -899,6 +936,19 @@ impl Device {
         self.inner.native_bf16_gemm()
     }
 
+    /// A bf16 copy of the first `len` values of `buf` for native bf16 GEMMs
+    /// (see [`Backend::bf16_copy_add`]); it is dropped with the guard.
+    pub fn bf16_copy(&self, buf: &Buf, len: usize, now: bool) -> Result<Option<Bf16Copy>> {
+        assert!(len <= buf.len(), "bf16 copy longer than its buffer");
+        Ok(self
+            .inner
+            .bf16_copy_add(buf.ptr(), len, now)?
+            .map(|id| Bf16Copy {
+                dev: self.clone(),
+                id,
+            }))
+    }
+
     /// See [`Backend::gemm_bf16_ld`]; leading dimension 0 means tightly packed.
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_bf16_ld(
@@ -1131,3 +1181,96 @@ impl Device {
 /// Number and total bytes of `Device::alloc` calls since start (profiling).
 pub static ALLOC_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static ALLOC_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+mod bf16_copy_tests {
+    use super::Device;
+
+    fn rand_vec(n: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (0..n)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+            })
+            .collect()
+    }
+
+    /// GEMMs that read bf16 copies give the bits of GEMMs that convert their
+    /// operands, and a stale copy is made again. Needs a CUDA GPU:
+    /// `cargo test --release bf16_copies -- --ignored` (forces cuBLAS bf16
+    /// GEMMs, also on cards older than Ampere).
+    #[test]
+    #[ignore]
+    fn bf16_copies_match_converted_operands() {
+        // SAFETY: set before the device opens; no other test reads it.
+        unsafe { std::env::set_var("CROWDGPT_BF16_GEMM", "native") };
+        let Ok(dev) = Device::new() else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        if !dev.native_bf16_gemm() {
+            eprintln!("no native bf16 GEMM: skipped");
+            return;
+        }
+        let (m, n, k) = (192usize, 320usize, 256usize);
+        let up = |v: &[f32]| {
+            let b = dev.alloc(v.len()).unwrap();
+            dev.memcpy_htod(v, &b).unwrap();
+            b
+        };
+        let a = up(&rand_vec(m * k, 1));
+        let w_host = rand_vec(4 * n * k, 2);
+        let w = up(&w_host);
+        let c = dev.alloc(m * n).unwrap();
+        // y = a @ w[n0..n0+n]^T, w sliced like a vocab chunk of the embedding.
+        let gemm = |a: &super::Buf, wb: &super::Buf| {
+            dev.gemm_bf16_ld(false, true, m, n, k, 1.0, a, k, wb, k, 0.0, &c, n)
+                .unwrap();
+            dev.clone_dtoh(&c).unwrap()
+        };
+        let w1 = w.slice(n * k..2 * n * k);
+        let want = gemm(&a, &w1);
+
+        // Copy of a made now, copy of w made at first use; w used through a slice.
+        let ca = dev.bf16_copy(&a, m * k, true).unwrap().unwrap();
+        let cw = dev.bf16_copy(&w, 4 * n * k, false).unwrap().unwrap();
+        assert_eq!(gemm(&a, &w1), want, "GEMM through bf16 copies");
+
+        // The copy is what the GEMM reads: changing w without marking it
+        // stale keeps the old result; after stale() the new values count.
+        let w_new = rand_vec(4 * n * k, 3);
+        dev.memcpy_htod(&w_new, &w).unwrap();
+        assert_eq!(gemm(&a, &w1), want, "the GEMM read the copy");
+        cw.stale();
+        let got_new = gemm(&a, &w1);
+        drop(cw);
+        let want_new = gemm(&a, &w1);
+        assert_eq!(got_new, want_new, "stale copy made again");
+        assert_ne!(want_new, want);
+        drop(ca);
+
+        // A strided slice of a copied matrix, as the head reads the logits
+        // gradient: g[rows, vocab], GEMM over columns v0..v0+n.
+        let vocab = 4 * n;
+        let g = up(&rand_vec(m * vocab, 4));
+        let v0 = 2 * n;
+        let gs = g.slice(v0..(m - 1) * vocab + v0 + n);
+        let x = up(&rand_vec(m * k, 5));
+        let dw = dev.alloc(n * k).unwrap();
+        let tn = || {
+            dev.gemm_bf16_ld(true, false, n, k, m, 1.0, &gs, vocab, &x, k, 0.0, &dw, k)
+                .unwrap();
+            dev.clone_dtoh(&dw).unwrap()
+        };
+        let want = tn();
+        let cg = dev.bf16_copy(&g, m * vocab, true).unwrap().unwrap();
+        assert_eq!(tn(), want, "strided slice of a copy");
+        drop(cg);
+        assert_eq!(tn(), want, "after the copy is dropped");
+    }
+}
